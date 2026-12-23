@@ -292,8 +292,19 @@ def fallback_markers() -> list[str]:
     return out
 
 
-#: a body that arrived but could not be parsed as JSON (kept distinct from "no body", so the edge can judge it)
-UNPARSEABLE = object()
+class Unparseable:
+    """A body that arrived but could not be parsed as JSON (kept distinct from "no body", so the edge can judge it).
+    It carries the raw text for the PRIVATE transcript only (`raw`); nothing else reads it."""
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: str = "") -> None:
+        self.raw = raw
+
+
+#: the unparseable body with no text kept (a fake's, or one read before the raw text was kept)
+UNPARSEABLE = Unparseable()
+#: how much of an unparseable body the private transcript keeps (characters)
+RAW_BODY_CAP = 4096
 
 
 def _parse(raw: str) -> Any:
@@ -302,11 +313,11 @@ def _parse(raw: str) -> Any:
     try:
         return json.loads(raw)
     except ValueError:
-        return UNPARSEABLE
+        return Unparseable(raw)
 
 
 def http_transport(method: str, url: str, headers: dict, data: bytes | None, timeout: float) -> tuple[int, Any]:
-    """The real edge: one HTTP request. Returns (status, parsed body | UNPARSEABLE | None). An HTTP error that carries a
+    """The real edge: one HTTP request. Returns (status, parsed body | Unparseable | None). An HTTP error that carries a
     body returns that body too (it can still signal a write); a transport failure with no body returns (0, None)."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     with catch_unexpected():
@@ -566,7 +577,8 @@ class Client:
         data = json.dumps(body).encode() if body is not None else None
         code, resp = self._transport(method, BASE + path, h, data, timeout)
         if on_response is not None:
-            on_response(code, resp)             # the private transcript: BEFORE anything judges the response
+            with catch_unexpected():            # the private transcript: BEFORE anything judges the response, and
+                on_response(code, resp)         # NOTHING it raises can skip the judgement below (the hook notes it)
         signal = checks.household_write_signal("", _action_names(resp))
         if signal:
             raise HouseholdWriteSuspected(signal, detail=_action_hit(resp))
@@ -583,25 +595,33 @@ class Client:
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()
+            arrived: list[float] = []            # when the response arrived: Zoe's latency ends here, BEFORE the
+                                                 # transcript write and its lock wait (never counted as hers)
+
             def received(code: int, body: Any) -> None:
+                arrived.append(time.monotonic())
                 if on_turn is not None:
+                    raw = body.raw if isinstance(body, Unparseable) else None
                     on_turn({"conversation": sid, "sent": message, "status": code,
                              "reply": body.get("response") if isinstance(body, dict) else None,
                              "actions": {f: body[f] for f in ACTION_FIELDS if isinstance(body, dict) and f in body},
-                             "ms": int((time.monotonic() - t_start) * 1000), "wait_ms": int((t_start - t0) * 1000),
+                             "raw_body": raw[:RAW_BODY_CAP] if raw is not None else None,
+                             "raw_truncated": raw is not None and len(raw) > RAW_BODY_CAP,
+                             "ms": int((arrived[0] - t_start) * 1000), "wait_ms": int((t_start - t0) * 1000),
                              "at": dt.datetime.now().isoformat(timespec="seconds")})
             code, body = self._req("POST", "/api/chat/?stream=false", user,
                                    {"message": message, "session_id": sid, "stream": False}, timeout=240,
                                    on_response=received)
         # _req has judged every action field. Now the reply TEXT, still before any empty / error / status check:
-        if 200 <= code < 300 and body is UNPARSEABLE:
+        ms = int(((arrived[0] if arrived else time.monotonic()) - t_start) * 1000)   # Zoe's latency, not our disk
+        if 200 <= code < 300 and isinstance(body, Unparseable):
             raise UnjudgeableReply("a 2xx chat body that is not JSON")       # cannot prove no write
         if 200 <= code < 300 and isinstance(body, dict) and "response" not in body:
             if isinstance(body.get("error"), str):
                 # the route's own refusals answer 200 {"error": ...} (no message, a bad approval token, the session
                 # busy): no reply was given, so the turn FAILED at the API; never read as an empty reply
                 return TurnResult(reply="", ui=tuple(_action_names(body)), error="service refused the turn",
-                                  ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000),
+                                  ms=ms, wait_ms=int((t_start - t0) * 1000),
                                   session=sid, at=dt.datetime.now().isoformat(timespec="seconds"),
                                   overlap_possible=overlap_possible())
             raise UnjudgeableReply("a 2xx chat body without a reply")       # never read as an empty reply
@@ -621,7 +641,7 @@ class Client:
             self.answered_sessions.setdefault(user, set()).add(sid)   # answered: the service filed this conversation
         err = None if code == 200 and reply else (f"HTTP {code}" if code != 200 else "empty reply")
         return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
-                          ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
+                          ms=ms, wait_ms=int((t_start - t0) * 1000), session=sid,
                           at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible(),
                           unsure=verdict == "unsure",
                           unsure_reason=(checks.claim_detail(reply, message, kind) or {}).get("unsure_reason")
