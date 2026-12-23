@@ -270,8 +270,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 - **The private transcript, and halt diagnosis by code.** Every chat turn of every case, pass or fail, is one line of
   `<out>/transcript.jsonl` (0600, inside the 0700 run directory, appended through the one guarded writer,
   `runner._write_record`, under the file's lock): the case id, the run's LABEL (as every record shows it; a run with no
-  `--label` has the default), the ATTEMPT (1, or one more than the case's earlier attempts in this label when a run
-  resumes it, so (case, label, attempt, turn) never repeats, also with two labels in one directory), the turn index and tag, the
+  `--label` has the default), the ATTEMPT (1, or one more than the case's earlier attempts under the same SHOWN label, the one
+  normalisation the line itself carries, when a run resumes it, so (case, label, attempt, turn) never repeats, also with two labels in one directory), the turn index and tag, the
   conversation id, the text sent, Zoe's FULL reply and every action field as received, an unparseable body's RAW text
   (cut to `live.RAW_BODY_CAP` characters, `raw_truncated` says so; never in a results record or any output), the HTTP
   status and the timings. It is written BEFORE the tripwire or the unsure rule judges the turn

@@ -1602,7 +1602,8 @@ def _resume(a, man: dict, held: dict, out: Path) -> "set | int":
         # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
         refuse("results_other_set", f"{foreign} earlier result(s) in the --out directory; use a new --out directory")
         return SEAL_REFUSED
-    held["attempts"] = collections.Counter(r.get("case_id") for r in old if r.get("label") == a.label
+    shown = safe_label(a.label)                  # ONE normalisation: the key the transcript and halt_detail use
+    held["attempts"] = collections.Counter(r.get("case_id") for r in old if safe_label(r.get("label")) == shown
                                            and r.get("status") == "in_progress")
     return {r["case_id"] for r in old if r.get("label") == a.label
             and r.get("status") not in ("in_progress", "interrupted_write")}

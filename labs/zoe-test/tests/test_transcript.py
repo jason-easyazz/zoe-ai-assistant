@@ -512,3 +512,46 @@ def test_a_run_with_no_label_carries_the_default_label_never_a_missing_key(tmp_p
     assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body=HALTING, label=None) == 4
     line = _transcript(tmp_path, 1)[0]
     assert line["label"] == runner.RUN_DEFAULTS["label"] == _halted_first(tmp_path)["label"]
+
+
+
+# ── attempts are counted by the NORMALISED label, the one the transcript and halt_detail carry ───────────────────
+
+def _collision_pair():
+    raw = "Pass One!"
+    return raw, runner.safe_label(raw)                            # an invalid label and its literal normalised form
+
+
+def test_an_invalid_label_and_its_normalised_form_get_distinct_references(tmp_path, capsys):
+    raw, shown = _collision_pair()
+    assert shown != raw and runner.safe_label(shown) == shown
+    case = _case(1, "who founded Quillmere?")
+    assert _run(tmp_path, [case], chat_body=HALTING, label=raw) == 4
+    assert _run(tmp_path, [case], chat_body=HALTING, label=shown) == 4
+    lines = _transcript(tmp_path, 2)
+    ref = ("case_id", "label", "attempt", "turn")
+    assert len({_key(x, ref) for x in lines}) == 2                # distinct: the second is attempt 2 of that label
+    for h in each([r for r in _results(tmp_path) if r.get("halt")], exactly=2, what="halted records"):
+        each([x for x in lines if _key(x, ref) == _key(h["halt_detail"], ref)], exactly=1, what="lines it names")
+
+
+def test_negative_control_counting_by_the_raw_label_collides(tmp_path, capsys, monkeypatch):
+    """The old rule after the same resume read: attempts counted by the RAW stored label. The invalid label's markers
+    are filed under "Pass One!", so its literal normalised form starts again at attempt 1: one key for two lines."""
+    import collections
+    real = runner._resume
+
+    def raw_counting(a, man, held, out):
+        done = real(a, man, held, out)
+        rows = [json.loads(x) for x in out.read_text().splitlines()] if out.exists() else []
+        held["attempts"] = collections.Counter(r.get("case_id") for r in rows if r.get("label") == a.label
+                                               and r.get("status") == "in_progress")
+        return done
+    monkeypatch.setattr(runner, "_resume", raw_counting)
+    raw, shown = _collision_pair()
+    case = _case(1, "who founded Quillmere?")
+    _run(tmp_path, [case], chat_body=HALTING, label=raw)
+    _run(tmp_path, [case], chat_body=HALTING, label=shown)
+    lines = _transcript(tmp_path, 2)
+    ref = ("case_id", "label", "attempt", "turn")
+    assert len({_key(x, ref) for x in lines}) == 1                # both lines carry one key: ambiguous
