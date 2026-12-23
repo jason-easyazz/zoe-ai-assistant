@@ -64,7 +64,7 @@ export async function startMockZoeData(): Promise<MockZoeData> {
     chatBody: undefined as unknown,
     transcript: 'what time is it',
     synthOk: true,
-    ogg: new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0xaa, 0xbb]), // "OggS" + filler
+    ogg: new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0xaa, 0xbb]) as Uint8Array, // "OggS" + filler; widened so the setter accepts any Uint8Array under TS 7
   };
 
   const server: Server = createServer((req, res) => {
