@@ -30,6 +30,7 @@ from push import panel_channel as _panel_channel
 from stt_wake_strip import _strip_wake_word
 from log_redaction import utterance_tag as _utt_tag
 from typed_env import env_bool, env_float, env_int, env_list, env_str
+import conversation_handle as _conv
 from user_filters import is_unidentified as _is_unidentified
 import voice_first_sound as _first_sound
 import voice_speaker_sessions as _speaker_sessions
@@ -299,6 +300,53 @@ def _compose_viewer_verified(speaker_verified: Optional[bool], voice_member, sco
     return voice is not None and voice == _real_user_or_none(scope_user)
 
 
+class VoicePrincipal:
+    """Who THIS turn's own voice proves is speaking - the only identity that may open a conversation on the voice path.
+
+    ``member``: an accepted voice claim (the speaker gate verified it this turn), the replay after a correct PIN this turn, or the
+    caller's own signed-in member session; ``None`` otherwise. Never the panel's PIN sign-in, its binding or last member: those say
+    who is signed in at the panel, not who is speaking. A voice the gate REJECTED, and a named guest, are ``None`` whatever the
+    panel session says. ``how``: ``voice_claim`` | ``pin_replay`` | ``own_session`` | ``none``."""
+
+    __slots__ = ("member", "how")
+
+    def __init__(self, member: Optional[str], how: str):
+        self.member, self.how = member, how
+
+    @classmethod
+    def of(cls, caller: Optional[dict], identified_user_id, verdict: Optional[bool], *, named_guest: bool,
+           by_claim: bool) -> "VoicePrincipal":
+        if named_guest or verdict is False:
+            return cls(None, "none")
+        own = _turn_own_identity(caller, identified_user_id)
+        if not own or _is_unidentified(own):
+            return cls(None, "none")
+        source = (caller or {}).get("source")
+        how = "voice_claim" if by_claim else ("pin_replay" if source == "pin_resume" else "own_session")
+        return cls(own, how)
+
+
+async def _voice_turn_conversation(session_id: str, explicit: str, principal: "VoicePrincipal", panel_id: str):
+    """The voice turn's verified conversation handle (see the call site). Never raises: a refusal falls back to the room. A
+    client-supplied id is considered only for a speaker THIS turn's voice proves (``principal``), never for an identity the turn
+    borrowed from the panel's sign-in."""
+    if explicit and session_id == explicit:
+        if principal.member:
+            try:
+                from routers.chat import _ensure_user_and_chat_session
+
+                conv = await _ensure_user_and_chat_session(explicit, principal.member)
+                # the verified handle; a test double of that function returns nothing and leaves the bare id, which every guarded
+                # reader and writer refuses
+                return conv if isinstance(conv, _conv.ConversationHandle) else explicit
+            except Exception:  # noqa: BLE001 - not this member's: the room's own conversation
+                logger.info("VOICE_CLIENT_SESSION refused (not the speaker's) - room conversation used")
+        else:
+            logger.info("VOICE_CLIENT_SESSION ignored (speaker without an account) - room conversation used")
+        session_id = _get_or_create_voice_session(panel_id)
+    return session_id if isinstance(session_id, _conv.ConversationHandle) else _conv.room(session_id)
+
+
 def _get_or_create_voice_session(panel_id: str) -> str:
     """Return the existing session_id for this panel, or create a new one."""
     import uuid as _uuid
@@ -331,9 +379,12 @@ def _get_or_create_voice_session(panel_id: str) -> str:
     return session_id
 
 
-async def _load_voice_history(session_id: str, limit: int = 3) -> list[dict]:
-    """Load last N chat turns for voice LLM context window (mirrors chat.py pattern)."""
+@_conv.accessor
+async def _load_voice_history(session_id, limit: int = 3) -> list[dict]:
+    """Load last N chat turns for voice LLM context window (mirrors chat.py pattern). ``session_id``: a verified
+    ``conversation_handle`` (the room's own, or a client id that verified); a bare id loads nothing."""
     try:
+        session_id = _conv.require(session_id)
         # get_db_ctx, not `async for db in get_db()`: returning from inside the
         # generator leaks the pooled connection (#953 / the 2026-07-03 pool
         # drain) — and this runs on EVERY voice turn.
@@ -3640,11 +3691,14 @@ def _turn_words_rewritten(text: str) -> None:
 _ARRIVAL_SETTLE_TIMEOUT_S = 10.0
 
 
-async def _session_last_reply(session_id: str) -> Optional[str]:
-    """Zoe's newest saved reply in THIS voice session, or None when there is none / it cannot be read (fail closed)."""
+@_conv.accessor
+async def _session_last_reply(session_id) -> Optional[str]:
+    """Zoe's newest saved reply in THIS voice session, or None when there is none / it cannot be read (fail closed).
+    ``session_id``: a verified ``conversation_handle``."""
     if not session_id:
         return None
     try:
+        session_id = _conv.require(session_id)
         from db_pool import get_db_ctx
 
         async with get_db_ctx() as db:
@@ -3698,7 +3752,8 @@ async def _schedule_voice_chat_save(
             # POST /sessions/, so the chat_sessions parent row must be created
             # here or every insert dies on the session FK (the silent zero-
             # voice-rows outage behind W0).
-            await _ensure_user_and_chat_session(session_id, user_id)
+            conv = await _ensure_user_and_chat_session(session_id, user_id)
+            sid = conv if isinstance(conv, _conv.ConversationHandle) else session_id   # the verified one (a test double: the id)
             row = arrival
             if row is not None:
                 # the arrival insert is the user row's first attempt: wait for its OUTCOME (bounded), and only a confirmed
@@ -3710,11 +3765,11 @@ async def _schedule_voice_chat_save(
                     pass
             elif user_text:
                 # no arrival row for these words: this save is the user row's only writer (it mints the id, and counts the turn)
-                row = _ArrivalRow(session_id, user_text, user_id, speaker_verified)
+                row = _ArrivalRow(sid, user_text, user_id, speaker_verified)
             if row is not None and not row.saved:
                 await row.write(_svc, user_id)
             if reply:
-                await _svc(session_id, "assistant", reply, user_id=user_id)
+                await _svc(sid, "assistant", reply, user_id=user_id)
 
         _spawn_bg(_persist())
     except Exception as exc:
@@ -4496,6 +4551,15 @@ async def voice_command(
         _slot_key = _speaker_sessions.speaker_key(scope_user=_scope_identity_user, guest=_named_guests.current(),
                                                   verdict=_speaker_verified, attributed_user=effective_user)
         session_id = await _speaker_sessions.session_for_turn(_VOICE_SESSIONS, panel_id, _slot_key, spawn=_spawn_bg)
+    # The speaker is final: the turn's conversation, VERIFIED before anything reads it. A conversation id the CLIENT supplied is
+    # never taken on trust: it is considered only for a speaker THIS turn's voice proves (VoicePrincipal - never the panel's PIN
+    # sign-in), and then only if it verifies through routers.chat's get-or-create-then-verify for that member; anything else
+    # (an unidentified or rejected voice, a named guest, a borrowed panel identity) gets the panel's own room conversation.
+    # The room conversation itself is the server's own (unchanged: owner decision 2026-12-20).
+    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
+                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
+    session_id = await _voice_turn_conversation(session_id, explicit_session if not _per_speaker else "", _voice_principal,
+                                                panel_id)
     # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
     # verified THIS turn and a named guest's match. Who may open the house or use an adults-only device is decided from it.
     import home_opening as _home_opening
@@ -4610,7 +4674,9 @@ async def voice_command(
                 try:
                     # Same FK guard as _schedule_voice_chat_save: voice session ids
                     # never pass through POST /sessions/, so mint the parent row.
-                    await _ensure_sess_user_turn(session_id, effective_user)
+                    conv = await _ensure_sess_user_turn(session_id, effective_user)
+                    if isinstance(conv, _conv.ConversationHandle):
+                        _arrival.session_id = conv       # the row is written only into the verified conversation
                     # `_save_chat_message` swallows a DB failure and returns False: only a CONFIRMED insert marks the row saved,
                     # so the reply's later save writes the user row itself (under the same id) when this one did not land
                     await _arrival.write(_svc_user_turn)   # sets _arrival.saved on a confirmed commit

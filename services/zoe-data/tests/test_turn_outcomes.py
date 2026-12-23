@@ -62,7 +62,10 @@ def fresh(monkeypatch, tmp_path):
 
 
 def item(text, reply="Done.", *, user=A, session="chat-s1", channel="chat", ts=None, panel=""):
-    sid = session
+    import conversation_handle
+
+    # as observe() queues a real turn: the turn's verified conversation handle
+    sid = conversation_handle.verified(session, user, "owner") if session else session
     return (time.time() if ts is None else ts, channel, text, reply, user, sid, panel, False,
             sd._traffic(user, panel or sd._panel_from_session(sid)))
 
@@ -479,7 +482,10 @@ async def test_a_streamed_reply_is_rated_by_the_id_the_page_received(sql, monkey
 
     monkeypatch.setattr(chat_router, "_touch_chat_session", no_touch)
     q = "what's the capital of chad"
-    assert await chat_router._save_chat_message("web_1", "assistant", "Lyon.", user_id=A, message_id=page_id)
+    import conversation_handle
+
+    assert await chat_router._save_chat_message(conversation_handle.verified("web_1", A, "owner"), "assistant", "Lyon.", user_id=A,
+                                                message_id=page_id)
     await feed(item(q, "Lyon.", session="web_1"))
     assert (await to.get_backend().by_message(A, page_id))[0]["message_id"] == page_id
     assert await to.note_feedback(A, page_id, "thumbs_down") is True

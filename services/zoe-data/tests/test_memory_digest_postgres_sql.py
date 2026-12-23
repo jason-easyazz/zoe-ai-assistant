@@ -2,6 +2,7 @@ import pytest
 
 import db_pool
 import memory_digest
+import user_filters
 
 pytestmark = pytest.mark.ci_safe
 
@@ -111,8 +112,8 @@ async def test_load_todays_messages_uses_postgres_timestamp_cast():
     # literal `?` (comments included) to a bind slot, so a stray `?` anywhere in
     # the SQL silently shifts params ("could not determine data type of $N").
     assert db.sql[0].count("?") == len(db.params[0]) == 2
-    assert "cm.metadata ~ '^\\s*\\{'" in db.sql[0]
-    assert "substring(cm.metadata from" in db.sql[0]
+    assert user_filters.message_owner_expr() in db.sql[0]   # the server-recorded owner, never a row's own claim
+    assert "cm.metadata ~" not in db.sql[0]
     assert "::jsonb" not in db.sql[0]
     assert "CURRENT_DATE" not in db.sql[0]
     assert "DATE('now'" not in db.sql[0]
@@ -147,8 +148,8 @@ async def test_run_digest_for_all_active_users_uses_postgres_timestamp_cast(monk
     # clause binds exactly one interval param; a stray `?` (e.g. in a comment)
     # would shift it and break active-user detection.
     assert db.sql[0].count("?") == len(db.params[0]) == 1
-    assert "cm.metadata ~ '^\\s*\\{'" in db.sql[0]
-    assert "substring(cm.metadata from" in db.sql[0]
+    assert user_filters.message_owner_expr() in db.sql[0]   # the server-recorded owner, never a row's own claim
+    assert "cm.metadata ~" not in db.sql[0]
     assert "::jsonb" not in db.sql[0]
     assert "CURRENT_DATE" not in db.sql[0]
     assert "DATE('now'" not in db.sql[0]
@@ -174,7 +175,7 @@ async def test_extract_open_loops_uses_temporal_cast_for_mixed_text_timestamps(m
     assert "END > CURRENT_TIMESTAMP - INTERVAL '2 days'" in load_sql
     assert "datetime('now', '-2 days')" not in load_sql
     # Same owner rule as the dreaming user list (per-turn metadata owner first).
-    assert "substring(cm.metadata from" in load_sql
+    assert user_filters.message_owner_expr() in load_sql
     assert load_params == ("user-1",)
 
 
@@ -194,7 +195,7 @@ async def test_extract_open_loops_malformed_prefix_timestamp_does_not_reach_cast
 
 
 @pytest.mark.asyncio
-async def test_run_digest_for_all_active_users_uses_message_metadata_owner(monkeypatch):
+async def test_run_digest_for_all_active_users_uses_the_server_recorded_owner(monkeypatch):
     db = _FakeDb([("jason",)])
     seen = []
 
@@ -208,8 +209,8 @@ async def test_run_digest_for_all_active_users_uses_message_metadata_owner(monke
 
     assert [item["user_id"] for item in results] == ["jason"]
     assert seen == ["jason"]
-    assert "cm.metadata ~ '^\\s*\\{'" in db.sql[0]
-    assert "substring(cm.metadata from" in db.sql[0]
+    assert user_filters.message_owner_expr() in db.sql[0]   # the server-recorded owner, never a row's own claim
+    assert "cm.metadata ~" not in db.sql[0]
     assert "::jsonb" not in db.sql[0]
     assert "cs.user_id" in db.sql[0]
 
@@ -231,10 +232,10 @@ async def test_run_digest_for_all_active_users_guards_non_json_metadata(monkeypa
 
     assert [item["user_id"] for item in results] == ["legacy-owner"]
     assert seen == ["legacy-owner"]
-    assert "CASE WHEN cm.metadata ~ '^\\s*\\{'" in db.sql[0]
-    assert "THEN substring(cm.metadata from" in db.sql[0]
+    assert user_filters.message_owner_expr() in db.sql[0]
+    assert "cm.metadata" not in db.sql[0]          # a row's metadata (legacy non-JSON or not) no longer decides the owner
     assert "::jsonb" not in db.sql[0]
-    assert "WHEN COALESCE(cs.user_id" in db.sql[0]
+    assert "THEN cs.user_id" in db.sql[0]
 
 
 @pytest.mark.asyncio
@@ -291,8 +292,8 @@ async def test_run_weekly_consolidation_for_all_fallback_uses_get_db_ctx(monkeyp
     assert ctx.entered == 1 and ctx.exited == 1
     assert consolidated == ["alice", "bob"]
     assert [r["user_id"] for r in results] == ["alice", "bob"]
-    assert "cm.metadata ~ '^\\s*\\{'" in db.sql[0]
-    assert "substring(cm.metadata from" in db.sql[0]
+    assert user_filters.message_owner_expr() in db.sql[0]   # the server-recorded owner, never a row's own claim
+    assert "cm.metadata ~" not in db.sql[0]
     assert "::jsonb" not in db.sql[0]
 
 
@@ -327,8 +328,8 @@ async def test_run_dreaming_for_all_fallback_db_none_uses_get_db_ctx(monkeypatch
     # per-user cycles self-acquire (db=None passed through) — the listing
     # connection isn't held across per-user work.
     assert seen == [("alice", None), ("bob", None)]
-    assert "cm.metadata ~ '^\\s*\\{'" in db.sql[0]
-    assert "substring(cm.metadata from" in db.sql[0]
+    assert user_filters.message_owner_expr() in db.sql[0]   # the server-recorded owner, never a row's own claim
+    assert "cm.metadata ~" not in db.sql[0]
     assert "::jsonb" not in db.sql[0]
 
 

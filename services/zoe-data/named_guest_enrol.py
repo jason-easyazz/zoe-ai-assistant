@@ -91,9 +91,11 @@ async def _is_member_name(db, name: str) -> bool:
     import contacts_store as cs
 
     key = cs.fold(name)
-    async with db.execute("SELECT name FROM users") as cur:
+    async with db.execute("SELECT id, name, role FROM users") as cur:
         rows = await cur.fetchall()
-    for (n,) in rows:
+    from user_filters import real_member_rows
+
+    for (_uid, n, _role) in real_member_rows(rows, keep_guests=True):
         f = cs.fold(n or "")
         if key and f and (f == key or f.split(" ")[0] == key):
             return True

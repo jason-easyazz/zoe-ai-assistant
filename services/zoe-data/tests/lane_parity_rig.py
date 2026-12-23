@@ -328,7 +328,12 @@ class Rig:
             return True          # chat reads False as "the save failed" and takes its recovery path
 
         monkeypatch.setattr(chat_mod, "_save_chat_message", save_message)
-        monkeypatch.setattr(chat_mod, "_ensure_user_and_chat_session", noop)
+        async def ensure(session_id, user_id, **_k):     # the real one's answer: the verified conversation handle
+            import conversation_handle
+
+            return conversation_handle.verified(session_id, user_id, "owner")
+
+        monkeypatch.setattr(chat_mod, "_ensure_user_and_chat_session", ensure)
         monkeypatch.setattr(chat_mod, "_persist_memory_candidates", noop)
         monkeypatch.setattr(chat_mod, "_check_frustration", lambda *a, **k: None)
 

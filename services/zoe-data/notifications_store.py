@@ -560,7 +560,7 @@ async def orb_any(caller: Optional[dict], *, touch_on: Optional[bool] = None) ->
             cur = await db.execute(f"SELECT user_id, data FROM notifications WHERE delivered = 0{_receipts_out(touch_on)} "
                                    "ORDER BY created_at DESC LIMIT 500")
             rows = await cur.fetchall()
-        return any(_account(str(r[0])) and _member(str(r[0])) and not _parse(r[1]).get("sensitive") for r in rows)
+        return any(_panel_owner_ok(str(r[0]), _member) and not _parse(r[1]).get("sensitive") for r in rows)
     except Exception:  # noqa: BLE001
         return False
 
@@ -782,17 +782,27 @@ async def panel_card(panel_id: str, *, touch_on: Optional[bool] = None) -> Optio
     items: list = []
     from proactive.pull import _member
 
-    rows = [n for n in rows if not n["sealed"] and _account(n["user_id"]) and _member(n["user_id"])]
+    rows = [n for n in rows if not n["sealed"] and _panel_owner_ok(n["user_id"], _member)]
     for n in rows:
         if n["type"] not in PANEL_DEVICE_TYPES:        # only a device notice is shown, or can be acted on, from the panel
             continue
         key = f"n{len(items) + 1}"
         reg[key] = _reg_note(n, True)
         items.append(_device_item(key, n))
-    if await _any_private(_member):                    # decided over the whole table, not over the rows read above
+    if await _any_private(lambda u: _panel_owner_ok(u, _member)):   # decided over the whole table, not over the rows read above
         items.insert(min(len(items), MAX_CARD - 1),    # the locked row always fits
                      {"id": "locked", "text": LOCKED_TEXT, "meta": LOCKED_META, "open": "voice", "actions": []})
     return _frame(panel_id, PANEL_MEMBER, items, reg, private=False, touch=True)
+
+
+def _panel_owner_ok(user_id: str, member) -> bool:
+    """The panel card's owner test, ONE rule for its rows, its "some are private" row and its clear: a real member account
+    (``_account``), a member to the proactive selector (``member``), and a real member row (``user_filters.is_real_member_row``:
+    never a synthetic / test id) - not the role alone (``_OF_A_MEMBER`` only narrows the SQL)."""
+    from user_filters import is_real_member_row
+
+    u = str(user_id or "")
+    return bool(_account(u)) and member(u) and is_real_member_row(u)
 
 
 def _device_item(key: str, n: dict) -> dict:
@@ -815,7 +825,7 @@ async def _any_private(is_member) -> bool:
                                    f"{_OF_A_MEMBER} AND type NOT IN ({kinds}) ORDER BY created_at DESC, id LIMIT 200 OFFSET ?", (page,))
             batch = await cur.fetchall()
             for uid, data in batch:
-                if not _sealed(data) and _account(str(uid)) and is_member(str(uid)):
+                if not _sealed(data) and is_member(str(uid)):
                     return True
             if len(batch) < 200:
                 return False
@@ -849,7 +859,7 @@ async def clear_all(member: str) -> int:
 
             # the SAME owner test the card's rows pass (a real account, never a guest sentinel or ``guest-*``), not the role alone
             n = await _clear_plain(db, f"type IN ({kinds}) AND {_OF_A_MEMBER}", tuple(PANEL_DEVICE_TYPES), "cleared_panel",
-                                   lambda u: bool(_account(u)) and _member(u))
+                                   lambda u: _panel_owner_ok(u, _member))
         else:
             cur = await db.execute("UPDATE notifications SET delivered = 1, action_taken = 'cleared' WHERE user_id = ? AND delivered = 0 "
                                    "AND type <> ?", (member, WEARER_TYPE))

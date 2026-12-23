@@ -21,6 +21,14 @@ import pytest
 
 from routers import chat as chat_router
 
+import conversation_handle as _conversation_handle
+
+
+def _verified_conv(session_id):
+    """A turn is saved only into a verified conversation: the handle the chat route would hold for it."""
+    return _conversation_handle.verified(session_id, "member-test", "owner")
+
+
 
 def _quiet_common_gates(monkeypatch):
     """Neutralise everything between the generator's entry and the no-match
@@ -328,10 +336,10 @@ async def test_save_chat_message_returns_false_on_db_failure(monkeypatch):
     monkeypatch.setattr(fake_db_pool, "get_db_ctx", lambda: _Ctx(), raising=False)
     monkeypatch.setitem(sys.modules, "db_pool", fake_db_pool)
 
-    ok = await chat_router._save_chat_message("sess-1", "assistant", "reply", user_id="jason")
+    ok = await chat_router._save_chat_message(_verified_conv("sess-1"), "assistant", "reply", user_id="jason")
     assert ok is False
     # Empty content: nothing persisted → also False.
-    assert await chat_router._save_chat_message("sess-1", "assistant", "   ") is False
+    assert await chat_router._save_chat_message(_verified_conv("sess-1"), "assistant", "   ") is False
 
 
 @pytest.mark.asyncio
@@ -366,7 +374,7 @@ async def test_save_chat_message_records_truncated_in_metadata(monkeypatch):
     monkeypatch.setitem(sys.modules, "db_pool", fake_db_pool)
 
     await chat_router._save_chat_message(
-        "sess-1", "assistant", "partial reply", user_id="jason", truncated=True
+        _verified_conv("sess-1"), "assistant", "partial reply", user_id="jason", truncated=True
     )
 
     insert = next((sql, p) for sql, p in executed if "INSERT INTO chat_messages" in sql)

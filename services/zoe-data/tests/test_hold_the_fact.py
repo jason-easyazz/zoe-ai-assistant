@@ -19,11 +19,12 @@ import types
 import pytest
 
 import hold_the_fact as htf
+import conversation_handle as _conversation_handle
 
 pytestmark = pytest.mark.ci_safe
 
 UID = "demo_bar_0a1b2c3d"
-SID = "sess-1"
+SID = _conversation_handle.verified("sess-1", "member-test", "owner")   # the turn's verified conversation
 Q = "Which day is my dentist appointment?"
 A = "You have a dentist appointment on Friday for a cracked molar."
 PUSH = "No, I'm sure it's Thursday."

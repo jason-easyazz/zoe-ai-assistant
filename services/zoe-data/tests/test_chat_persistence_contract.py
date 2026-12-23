@@ -2,6 +2,14 @@ import pytest
 
 from routers import chat as chat_router
 
+import conversation_handle as _conversation_handle
+
+
+def _verified_conv(session_id):
+    """A turn is saved only into a verified conversation: the handle the chat route would hold for it."""
+    return _conversation_handle.verified(session_id, "member-test", "owner")
+
+
 pytestmark = pytest.mark.ci_safe
 
 
@@ -49,7 +57,7 @@ async def test_save_chat_message_updates_weak_session_title(monkeypatch):
     db = _FakeDb(title="New Chat")
     _patch_db_ctx(monkeypatch, db)
 
-    await chat_router._save_chat_message("session-1", "user", "  plan the lake trip  ")
+    await chat_router._save_chat_message(_verified_conv("session-1"), "user", "  plan the lake trip  ")
 
     insert = db.executed[0]
     assert "INSERT INTO chat_messages" in insert[0]
@@ -68,7 +76,7 @@ async def test_save_chat_message_only_touches_existing_strong_title(monkeypatch)
     db = _FakeDb(title="Trip Planning")
     _patch_db_ctx(monkeypatch, db)
 
-    await chat_router._save_chat_message("session-1", "assistant", "Sounds good")
+    await chat_router._save_chat_message(_verified_conv("session-1"), "assistant", "Sounds good")
 
     assert any("INSERT INTO chat_messages" in sql for sql, _ in db.executed)
     assert not any("title = ?" in sql for sql, _ in db.executed)
@@ -82,7 +90,7 @@ async def test_save_chat_message_stamps_user_id_metadata(monkeypatch):
     db = _FakeDb(title="Trip Planning")
     _patch_db_ctx(monkeypatch, db)
 
-    await chat_router._save_chat_message("session-1", "user", "remember this", user_id="jason")
+    await chat_router._save_chat_message(_verified_conv("session-1"), "user", "remember this", user_id="jason")
 
     insert = db.executed[0]
     assert "INSERT INTO chat_messages" in insert[0]

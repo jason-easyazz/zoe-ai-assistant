@@ -1280,14 +1280,15 @@ def test_both_neutralize_guards_run_on_replayed_content():
 def test_chat_persists_the_user_turn_BEFORE_it_loads_the_replayed_window():
     source = (_ZOE_DATA / "routers" / "chat.py").read_text(encoding="utf-8")
     persist = source.index('_save_chat_message(session_id, "user", message')
-    load = source.index("SELECT role, content FROM chat_messages ")
+    load = source.index("prior_history = await _load_chat_history(session_id, limit=12)")
     assert persist < load, (
         "chat.py no longer persists the current turn before loading prior_history — "
         "abilities.ts's seed roll-back (currentTurnIsReplayed) is now wrong"
     )
-    # The load takes the NEWEST rows, so truncation drops the oldest and the current
+    # The load (the verified-handle reader) takes the NEWEST rows, so truncation drops the oldest and the current
     # turn stays at the tail of what is replayed.
-    assert "ORDER BY created_at DESC LIMIT 12" in source[load:load + 400]
+    reader = source.index("async def _load_chat_history(")
+    assert "ORDER BY created_at DESC LIMIT ?" in source[reader:reader + 800]
 
 
 def test_the_role_guard_is_still_wired_in_the_extension_source():

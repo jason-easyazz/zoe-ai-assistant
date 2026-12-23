@@ -75,7 +75,9 @@ USERNAME_SHAPED_IDS = ["demo_user", "test_jason", "demo-tomb", "test-sec-b-4f9c0
 def test_harness_shaped_unregistered_ids_are_deleted(svc, uid):
     r = _post(uid, HDR)
     assert r.status_code == 200, r.text
-    assert r.json() == {"user_id": uid, "removed": 4, "mode": "synthetic"}
+    body = r.json()
+    assert {k: v for k, v in body.items() if k != "users_row"} == {"user_id": uid, "removed": 4, "mode": "synthetic"}
+    assert set(body["users_row"]) >= {"removed", "kept"}            # the users-row step's counts (test_forget_synthetic_users_row)
     assert svc.deleted == [(uid, "internal:forget-synthetic")]
     assert svc.looked_up == [uid]  # the registration check ran before the delete
 

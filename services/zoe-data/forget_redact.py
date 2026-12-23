@@ -60,21 +60,22 @@ async def _with_db(fn: Callable[..., Any]) -> "tuple[int, int]":
         return await fn(conn)
 
 
-def _owner_expr(db) -> str:
-    """The owner of a ``chat_messages cm JOIN chat_sessions cs`` row: the production expression (per-turn metadata first), or the
-    session owner on the SQLite the test suite runs these statements on (the production one uses Postgres regexes)."""
+def _owner_match(db) -> str:
+    """WHERE predicate (TWO placeholders, both the member's id) for the rows this member's forget reaches:
+    ``user_filters.message_forget_match_sql`` (every row a reader attributes to them, plus the per-turn rule's), or on the SQLite
+    the test suite runs these statements on (no Postgres regexes) the reader owner plus the session owner."""
+    from user_filters import message_forget_match_sql, message_owner_expr
     if type(db).__module__.startswith("aiosqlite"):
-        return "cs.user_id"
-    from user_filters import message_owner_expr
-    return message_owner_expr()
+        return f"(({message_owner_expr()}) = ? OR cs.user_id = ?)"
+    return message_forget_match_sql()
 
 
 async def _candidates(db, user_id: str, needle: str, after: str) -> list:
     """The owner's ``chat_messages`` rows (user and assistant) holding ``needle``, keyset-paged: ``(id, content, metadata)``."""
     sql = ("SELECT cm.id, cm.content, cm.metadata FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id "
-           "WHERE " + _owner_expr(db) + " = ? AND cm.id > ? "
+           "WHERE " + _owner_match(db) + " AND cm.id > ? "
            "AND (LOWER(cm.content) LIKE ? OR LOWER(COALESCE(cm.metadata, '')) LIKE ?) ORDER BY cm.id LIMIT " + str(_PAGE))
-    return [tuple(r) for r in await (await db.execute(sql, (user_id, after, f"%{needle}%", f"%{needle}%"))).fetchall()]
+    return [tuple(r) for r in await (await db.execute(sql, (user_id, user_id, after, f"%{needle}%", f"%{needle}%"))).fetchall()]
 
 
 async def _titles(db, user_id: str, needle: str) -> list:
@@ -133,11 +134,11 @@ async def sweep_transcripts(user_id: str, *, hours: int = 72, db=None, apply: bo
     # created_at is TEXT ("YYYY-MM-DD HH:MM:SS+TZ"): a 14 h margin covers any server offset, the exact window does not matter
     since = (_dt.datetime.utcnow() - _dt.timedelta(hours=hours + 14)).strftime("%Y-%m-%d %H:%M:%S")
     sql = ("SELECT cm.id, cm.content FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id "
-           "WHERE " + _owner_expr(db) + " = ? AND cm.created_at >= ? AND cm.id > ? ORDER BY cm.id LIMIT " + str(_PAGE * 5))
+           "WHERE " + _owner_match(db) + " AND cm.created_at >= ? AND cm.id > ? ORDER BY cm.id LIMIT " + str(_PAGE * 5))
     rows = spans = 0
     after = ""
     while True:
-        page = [tuple(r) for r in await (await db.execute(sql, (user_id, since, after))).fetchall()]
+        page = [tuple(r) for r in await (await db.execute(sql, (user_id, user_id, since, after))).fetchall()]
         for rid, content in page:
             found = await mf.spans(user_id, str(content or ""), near=False)
             if found:

@@ -24,6 +24,7 @@ import memory_forgotten as mf
 import memory_idle_consolidation as mic
 import turn_forget
 from forgotten_support import OTHER, USER, ledger_env  # noqa: F401 - fixture + inputs
+import conversation_handle as _conversation_handle
 
 pytestmark = pytest.mark.ci_safe
 
@@ -67,7 +68,7 @@ def _saved_meta(monkeypatch, rows):
         yield db
     monkeypatch.setattr(db_pool, "get_db_ctx", ctx)
     for role, text in rows:
-        run(chat._save_chat_message("sess-a", role, text, user_id=USER))
+        run(chat._save_chat_message(_conversation_handle.verified("sess-a", USER, "owner"), role, text, user_id=USER))
     inserts = [c.args[1] for c in db.execute.await_args_list if c.args[0].startswith("INSERT INTO chat_messages")]
     return [json.loads(p[4]) if p[4] else {} for p in inserts]
 
@@ -281,7 +282,7 @@ def test_fastpath_context_reads_the_metadata_and_filters_off_record_in_code(monk
     that restates it (``select_unseen``'s ``skip_reply``). Its production SQL must therefore return ``metadata``; the filter itself is
     the real ``select_unseen`` (driven above with the metadata ``_save_chat_message`` writes)."""
     rec = _recording_pool(monkeypatch)
-    run(ffc._fetch_rows("sess-a"))
+    run(ffc._fetch_rows(_conversation_handle.verified("sess-a", USER, "owner")))
     assert rec.sql and "metadata" in rec.sql[0]
     rows = [("user", QUESTION, json.dumps({"user_id": USER}), "r2"),
             ("user", TOPIC_FORGET, json.dumps({"user_id": USER, "off_record": True}), "r1")]
