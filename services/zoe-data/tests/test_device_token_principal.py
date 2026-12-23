@@ -43,7 +43,8 @@ class _BindingDb:
         self.reads = 0
 
     async def execute(self, sql, params=()):
-        self.reads += 1
+        if "panel_user_bindings" in sql:
+            self.reads += 1                  # a read of the member binding (the verified token's address stamp is not one)
         return _Cur({"user_id": "casey"} if "panel_user_bindings" in sql else None)
 
 
