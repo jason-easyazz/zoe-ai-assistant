@@ -142,7 +142,10 @@ async def members() -> list[dict]:
     from db_compat import get_compat_db
     async with get_compat_db() as db:
         rows = await _fetch(db, "SELECT id, name, role FROM users ORDER BY name, id")
-    return [{"user_id": r["id"], "name": r["name"]} for r in rows if r["role"] not in _GUEST_ROLES and r["id"] != "guest"]
+    from user_filters import is_real_member_row
+
+    return [{"user_id": r["id"], "name": r["name"]} for r in rows
+            if r["role"] not in _GUEST_ROLES and r["id"] != "guest" and is_real_member_row(r["id"], r["role"])]
 
 
 # --- the one-time seed -----------------------------------------------------------------------------------------------------------

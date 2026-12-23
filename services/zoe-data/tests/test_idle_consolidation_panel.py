@@ -46,7 +46,8 @@ def _ctx(conn):
 
 
 def _panel_rows(lines=None):
-    """Lowercase unpunctuated speech with per-turn metadata, as routers.chat._save_chat_message writes it."""
+    """Lowercase unpunctuated speech with per-turn metadata, as routers.chat._save_chat_message writes it. The session is the
+    member's own (the server files a voice turn under the speaker's session); its owner, not the metadata, decides (2026-12-22)."""
     meta = json.dumps({"user_id": "member-synth", "traffic_class": "household"})
     lines = lines or [("user", "turn on the kitchen light"), ("assistant", "Done."),
                       ("user", "my sister's name is ana and she lives in lisbon"), ("assistant", "Lovely.")]
@@ -84,7 +85,7 @@ def _wire(monkeypatch, seen):
 def test_panel_and_harness_sessions_both_store_a_durable_fact(monkeypatch, sid):
     seen: list = []
     _wire(monkeypatch, seen)
-    stored = _run(mic.consolidate_session(sid, "guest", get_ctx=_ctx(_FakeConn(_panel_rows()))))
+    stored = _run(mic.consolidate_session(sid, "member-synth", get_ctx=_ctx(_FakeConn(_panel_rows()))))
     assert stored == 1, "a panel-shaped session must reach the extractor and store, same as a harness one"
     assert ("ingest", "member-synth", sid) in seen
 
@@ -96,7 +97,7 @@ def test_all_zero_pass_is_a_warning_naming_the_reason(monkeypatch, caplog):
                               ("user", "what time is it"), ("assistant", "Nine.")])
     with caplog.at_level(logging.INFO, logger="memory_idle_consolidation"):
         for _ in range(2):
-            _run(mic.consolidate_session("voice-panel-zoe-touch-pi-ab12cd34", "guest",
+            _run(mic.consolidate_session("voice-panel-zoe-touch-pi-ab12cd34", "member-synth",
                                          get_ctx=_ctx(_FakeConn(cmds))))
     warns = [r for r in caplog.records if r.levelno == logging.WARNING and "MEMORY_IDLE_ALLZERO" in r.getMessage()]
     assert len(warns) == 2
@@ -110,7 +111,7 @@ def test_pass_with_a_store_is_not_a_zero_warning_and_resets_the_streak(monkeypat
     _wire(monkeypatch, [])
     mic._zero_streak = 5
     with caplog.at_level(logging.INFO, logger="memory_idle_consolidation"):
-        _run(mic.consolidate_session("voice-panel-zoe-touch-pi-ab12cd34", "guest",
+        _run(mic.consolidate_session("voice-panel-zoe-touch-pi-ab12cd34", "member-synth",
                                      get_ctx=_ctx(_FakeConn(_panel_rows()))))
     assert not [r for r in caplog.records if "MEMORY_IDLE_ALLZERO" in r.getMessage()]
     assert mic._zero_streak == 0
@@ -120,5 +121,5 @@ def test_assistant_only_pass_names_no_user_turns(monkeypatch, caplog):
     _wire(monkeypatch, [])
     rows = _panel_rows(lines=[("assistant", "Good morning."), ("assistant", "Anything else?")])
     with caplog.at_level(logging.WARNING, logger="memory_idle_consolidation"):
-        _run(mic.consolidate_session("voice-panel-zoe-touch-pi-ab12cd34", "guest", get_ctx=_ctx(_FakeConn(rows))))
+        _run(mic.consolidate_session("voice-panel-zoe-touch-pi-ab12cd34", "member-synth", get_ctx=_ctx(_FakeConn(rows))))
     assert any("reason=no_user_turns" in r.getMessage() for r in caplog.records)

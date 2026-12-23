@@ -7,6 +7,14 @@ import pytest
 
 import memory_idle_consolidation as mic
 
+import conversation_handle as _conversation_handle
+
+
+def _verified_conv(session_id):
+    """A turn is saved only into a verified conversation: the handle the chat route would hold for it."""
+    return _conversation_handle.verified(session_id, "member-test", "owner")
+
+
 pytestmark = pytest.mark.ci_safe
 
 
@@ -165,31 +173,35 @@ def test_saved_message_carries_user_id_in_metadata(monkeypatch):
 
     # Real user → metadata holds the user_id.
     captured.clear()
-    _run(_save_chat_message("sess-1", "user", "hello", user_id="jason"))
+    _run(_save_chat_message(_verified_conv("sess-1"), "user", "hello", user_id="jason"))
     insert = next(p for sql, p in captured if "INSERT INTO chat_messages" in sql)
     meta = insert[4]
     assert _json.loads(meta) == {"user_id": "jason", "traffic_class": "household"}
 
     # Guest → no user_id in metadata (we do not know whose memory it is); only the traffic class (P-2).
     captured.clear()
-    _run(_save_chat_message("sess-1", "user", "hello", user_id="guest"))
+    _run(_save_chat_message(_verified_conv("sess-1"), "user", "hello", user_id="guest"))
     insert = next(p for sql, p in captured if "INSERT INTO chat_messages" in sql)
     assert _json.loads(insert[4]) == {"traffic_class": "household"}
 
     # No user_id passed → no user_id in metadata (back-compat); only the traffic class.
     captured.clear()
-    _run(_save_chat_message("sess-1", "user", "hello"))
+    _run(_save_chat_message(_verified_conv("sess-1"), "user", "hello"))
     insert = next(p for sql, p in captured if "INSERT INTO chat_messages" in sql)
     assert _json.loads(insert[4]) == {"traffic_class": "household"}
 
 
-def test_resolve_owner_from_metadata_most_recent_nonguest():
+def test_resolve_owner_never_takes_a_rows_own_user_id():
+    """The owner is the server-recorded session owner: a per-turn metadata id (a client can write one) never decides it - not
+    for a shared-identity session, and not over a real, different owner. (Before 2026-12-22 the metadata id won.)"""
     rows = [
         _Row(metadata=None),
-        _Row(metadata='{"user_id": "jason"}'),
-        _Row(metadata='{"user_id": "jason"}'),
+        _Row(metadata='{"user_id": "member-x"}'),
+        _Row(metadata='{"user_id": "member-x"}'),
     ]
-    assert mic._resolve_owner(rows, session_user_id="guest") == "jason"
+    assert mic._resolve_owner(rows, session_user_id="guest") is None
+    assert mic._resolve_owner(rows, session_user_id="guest-7e1f") is None
+    assert mic._resolve_owner(rows, session_user_id="member-y") == "member-y"
 
 
 def test_resolve_owner_falls_back_to_real_session_user():
@@ -200,9 +212,9 @@ def test_resolve_owner_falls_back_to_real_session_user():
     assert mic._resolve_owner(rows, session_user_id="") is None
 
 
-def test_consolidate_resolves_user_from_metadata(monkeypatch):
-    """When turns carry metadata user_id, consolidation writes under THAT user even
-    if the caller passed 'guest' (the session fallback)."""
+def test_consolidate_uses_the_session_owner_not_a_rows_user_id(monkeypatch):
+    """Turns that carry a metadata user_id are consolidated under the SESSION's owner: a shared-identity session ('guest') is
+    skipped whatever its rows claim, and a member's session is filed under that member (control)."""
     turns = [
         _Row(role="user", content="My dog is named Rex",
              metadata='{"user_id": "jason"}', at="2026-06-23T09:00:00+00:00"),
@@ -231,8 +243,11 @@ def test_consolidate_resolves_user_from_metadata(monkeypatch):
 
     monkeypatch.setattr(expert_dispatch, "_ingest_or_supersede", _fake_ingest)
 
-    # caller passes 'guest' (session fallback) but metadata says jason
+    # the session is the shared identity's; its rows claim a member - nothing is filed
     stored = _run(mic.consolidate_session("sess-1", "guest", get_ctx=_ctx_factory(conn)))
+    assert stored == 0 and ingested == []
+    # control: the same turns in the member's own session are filed under that member
+    stored = _run(mic.consolidate_session("sess-1", "jason", get_ctx=_ctx_factory(_FakeConn(turns))))
     assert stored == 1
     assert ingested == [("Jason's dog is named Rex", "jason")]
 

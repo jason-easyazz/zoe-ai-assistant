@@ -38,6 +38,8 @@ AUTH_DEPENDENCIES = frozenset({
     # routers/rooms: an adult identified on the request (require_member_or_panel, then home_opening.full_adult); room writes:
     # that with the two home levels on, require_member with them off
     "require_adult", "require_room_editor",
+    # auth.resolve_chat_caller: THE identity of every conversation route (resolve_acting_user + the accountless sitting)
+    "resolve_chat_caller",
 })
 
 # (file, handler) -> why it authenticates without a declared dependency.
@@ -59,13 +61,15 @@ ALLOWLIST = {
 
 
 # Dependencies that establish a caller but ADMIT A GUEST (a credential-less LAN request resolves to ``guest``).
-GUEST_ADMITTING = frozenset({"get_current_user"})
+# ``resolve_chat_caller`` admits one: a caller without an account may chat, inside its own sitting only.
+GUEST_ADMITTING = frozenset({"get_current_user", "resolve_chat_caller"})
 
 # file -> handlers whose writes declare ONLY a guest-admitting dependency (reviewed 2026-10-19; each judges the caller in its
 # body: the role matrix, an owner check, the fridge rule, or "guests may do this"). Shrink it; never grow it without review.
 GUEST_ADMITTING_BASELINE = {
     "routers/auth.py": {"logout"},
-    "routers/chat.py": {"create_session", "delete_session", "save_message", "submit_feedback"},
+    # chat: an accountless caller may send, continuing only its own sitting; the session writes refuse it in the body
+    "routers/chat.py": {"chat", "create_session", "delete_session", "save_message", "submit_feedback"},
     "routers/dashboard.py": {"add_widgets", "remove_widget", "save_layout"},
     "routers/ha_ui.py": {"session"},  # panel_principal.member_or_panel in the body: a member or the strictly registered panel, else 403
     "routers/journal.py": {"create_entry", "delete_entry", "update_entry"},

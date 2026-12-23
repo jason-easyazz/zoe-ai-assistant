@@ -22,6 +22,7 @@ so the sidecar's stale-block elision handles it with no sidecar change).
 
 from __future__ import annotations
 
+import conversation_handle as _conv
 import json
 import logging
 import re
@@ -189,7 +190,10 @@ def render(pairs: list[tuple[str, str]]) -> str:
     return f"{_OPEN}\n" + "\n".join(lines) + f"\n{_CLOSE}"
 
 
-async def _fetch_rows(session_id: str) -> list:
+@_conv.accessor
+async def _fetch_rows(session_id) -> list:
+    """The session's newest rows. ``session_id``: a verified ``conversation_handle`` (a bare id is refused)."""
+    session_id = _conv.require(session_id)
     from db_pool import get_db_ctx
 
     async with get_db_ctx() as db:

@@ -24,6 +24,7 @@ turn; a matching turn adds one bounded read + one insert.
 """
 from __future__ import annotations
 
+import conversation_handle as _conv_handle
 import logging
 import re
 import uuid
@@ -122,8 +123,14 @@ async def record_feedback(user_id: str, interaction_id: str, feedback_type: str,
     return row_id
 
 
+@_conv_handle.accessor
 async def last_assistant_message_id(session_id: str) -> Optional[str]:
-    """The newest assistant reply of ``session_id`` - the answer a verdict is about. None when there is none."""
+    """The newest assistant reply of ``session_id`` - the answer a verdict is about. None when there is none. ``session_id``: a
+    verified ``conversation_handle`` (a bare id reads nothing)."""
+    import conversation_handle as _conv
+
+    if not _conv.is_verified(session_id, "conversation_feedback.last_assistant_message_id"):
+        return None
     sid = (session_id or "").strip()
     if not sid:
         return None

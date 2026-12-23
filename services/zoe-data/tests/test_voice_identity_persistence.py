@@ -186,7 +186,9 @@ async def test_bound_panel_guest_sentinel_saves_as_bound_user(monkeypatch) -> No
     assert "voice-guest" not in saved_users, (
         "guest-sentinel identity leaked into chat persistence: %r" % (chat_calls,)
     )
-    assert (SESSION_ID, "user", UTTERANCE, BOUND_USER) in chat_calls, (
+    # the supplied conversation id is not taken (this turn's voice proves no one): the turn lands in the panel's room conversation
+    assert any(c[1:] == ("user", UTTERANCE, BOUND_USER) and c[0] != SESSION_ID and str(c[0]).startswith("voice-panel-")
+               for c in chat_calls), (
         "user turn was not persisted under the panel-bound user: %r" % (chat_calls,)
     )
 

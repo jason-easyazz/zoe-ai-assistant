@@ -287,8 +287,11 @@ async def _subject_of(member: str, whose: str) -> Optional[str]:
         if str(p["name"]).lower() == name:
             return p["id"]
     async with rs._db() as db:                            # a pause by anyone: any member of the house by their name
-        rows = await rs._rows(db, "SELECT id, name FROM users")
-    hits = [uid for uid, n in rows if str(n or "").strip().lower() == name and not rs._guest(uid)]
+        rows = await rs._rows(db, "SELECT id, name, role FROM users")
+    from user_filters import real_member_rows
+
+    hits = [uid for uid, n, _r in real_member_rows(rows, role_of=lambda r: r[2])
+            if str(n or "").strip().lower() == name and not rs._guest(uid)]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -552,9 +555,12 @@ async def _named_member(name: str) -> list[str]:
     if (name or "").strip().lower() in PRONOUNS:
         return []                                         # a pronoun is never a name, whatever a pattern captured
     async with rs._db() as db:
-        rows = await rs._rows(db, "SELECT id, name FROM users")
+        rows = await rs._rows(db, "SELECT id, name, role FROM users")
+    from user_filters import real_member_rows
+
     n = name.lower()
-    return [uid for uid, nm in rows if str(nm or "").strip().lower() == n and not rs._guest(uid)]
+    return [uid for uid, nm, _r in real_member_rows(rows, role_of=lambda r: r[2])
+            if str(nm or "").strip().lower() == n and not rs._guest(uid)]
 
 
 async def _display(uid: str) -> str:

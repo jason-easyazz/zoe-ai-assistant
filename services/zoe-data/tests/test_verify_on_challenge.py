@@ -217,7 +217,10 @@ def test_previous_exchange_walks_past_the_stored_current_message(monkeypatch):
         yield _Db()
 
     monkeypatch.setattr(database, "get_db_ctx", ctx)
-    assert _run(voc._load_previous_exchange("s1")) == (TRIVIA_Q, TRIVIA_A)
+    import conversation_handle
+
+    assert _run(voc._load_previous_exchange(conversation_handle.verified("s1", "member-test", "owner"))) == (TRIVIA_Q, TRIVIA_A)
+    assert _run(voc._load_previous_exchange("s1")) == ("", "")              # a bare id reads nothing
     assert _run(voc._load_previous_exchange("")) == ("", "")
 
 

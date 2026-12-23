@@ -944,8 +944,11 @@ async def _known_member_ids() -> list:
     from db_pool import get_db_ctx
 
     async with get_db_ctx() as db:
-        rows = await db.fetch("SELECT id FROM users")
-    return [str(r["id"]) for r in rows if r["id"] is not None]
+        rows = await db.fetch("SELECT id, role FROM users")
+    from user_filters import real_member_rows
+
+    return [str(r["id"]) for r in real_member_rows(rows, id_of=lambda r: r["id"], keep_guests=True)
+            if r["id"] is not None]
 
 
 async def _owner_backfill_chain(backfill=None, members=None) -> bool:
