@@ -327,6 +327,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
         try:
             t = cli.chat(user, f"{case['id']}-{tag}", msg, kind=case["kind"], on_turn=keep)   # the sealed kind
         except HouseholdWriteSuspected as exc:        # the halting turn: pointed at by its index, never its text
+            _block_at_halt(_RUN)                      # FIRST, as at every halt: no stop may land before it is kept
+            _window("halt-annotate")
             exc.detail = {**(exc.detail or {}), "turn": n}
             raise
         turns.append({"tag": tag, "ms": t.ms, "error": t.error, "at": t.at,
@@ -1142,6 +1144,12 @@ class RunState:
 _STOP_SIGNALS = ("SIGINT", "SIGTERM")
 #: which of two stops pending at once is reported (_release): SIGINT first, deterministic, whatever the arrival order
 PENDING_ORDER = (("SIGINT", EXIT_INTERRUPTED), ("SIGTERM", EXIT_TERMINATED))
+
+
+def _block_at_halt(st: "RunState | None") -> None:
+    """_block, at the first statement of a handler that catches a halt to annotate it (a seam of its own, so a
+    real-process negative control can remove exactly this one block)."""
+    _block(st)
 
 
 def _window(name: str) -> None:

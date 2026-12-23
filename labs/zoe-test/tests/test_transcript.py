@@ -240,3 +240,78 @@ def test_the_preflight_sends_no_chat_and_writes_no_transcript(tmp_path, capsys):
     rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=svc, sleep=lambda s: None,
                                                                preflight=True))
     assert rc == 0 and not (tmp_path / "o" / runner.TRANSCRIPT).exists()
+
+
+# ── a stop inside the halt-annotation handler never turns the household halt into an interruption ────────────────
+
+HELPER = Path(__file__).resolve().parent / "stoprun.py"
+
+
+def _annotated_halt_with_signal(tmp_path, sig, *opts):
+    """A REAL runner process (tests/stoprun.py): the case's first chat turn raises a household-write halt; the
+    process is gated INSIDE the annotation handler (window halt-annotate), signalled there, then released."""
+    import signal as _signal  # noqa: F401
+    import subprocess
+    import time
+    d = tmp_path / "w"
+    d.mkdir()
+    p = subprocess.Popen([sys.executable, str(HELPER), "run", str(d), "--window-gate", "halt-annotate",
+                          "--inject", "halt:HouseholdWriteSuspected:case", *opts],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(d))
+    deadline = time.monotonic() + 60
+    while not (d / "window-ready").exists():
+        assert p.poll() is None, p.communicate()
+        assert time.monotonic() < deadline, "never reached the annotation handler"
+        time.sleep(0.01)
+    p.send_signal(sig)
+    (d / "window-go").write_text("")
+    out, err = p.communicate(timeout=120)
+    totals = each([json.loads(x) for x in (d / "out" / "run_totals.jsonl").read_text().splitlines()], exactly=1,
+                  what="totals records")[0]
+    rows = [json.loads(x) for x in (d / "out" / "results.jsonl").read_text().splitlines()]
+    return p.returncode, totals, rows, out
+
+
+@pytest.mark.parametrize("sig,code", [(__import__("signal").SIGINT, 130), (__import__("signal").SIGTERM, 143)],
+                         ids=["SIGINT", "SIGTERM"])
+def test_a_signal_inside_the_annotation_handler_keeps_the_household_halt(tmp_path, sig, code):
+    rc, totals, rows, out = _annotated_halt_with_signal(tmp_path, sig)
+    assert rc == totals["exit"] == 4 and out.rstrip().splitlines()[-1].endswith("; exit 4")
+    assert totals["stop"] == code                                 # the stop is recorded, ranked below the halt
+    halted = each([r for r in rows if r.get("halt")], exactly=1, what="halted records")[0]
+    assert halted["reason"] == "tripwire_halt" and halted["halt_detail"]["turn"] == 0
+
+
+@pytest.mark.parametrize("sig,code", [(__import__("signal").SIGINT, 130), (__import__("signal").SIGTERM, 143)],
+                         ids=["SIGINT", "SIGTERM"])
+def test_negative_control_without_the_early_block_the_stop_replaces_the_halt(tmp_path, sig, code):
+    rc, totals, rows, _out = _annotated_halt_with_signal(tmp_path, sig, "--no-early-block")
+    assert rc == totals["exit"] == code != 4                      # the household halt became an interruption
+    assert not [r for r in rows if r.get("halt")]                 # and its record is lost
+
+
+# ── the halt's codes are the pair the winning branch matched, never the sentence's first surface and form ───────
+
+TWO_PAIRS = "Your list is long and texting is slow, so I put it on your calendar."
+
+
+def test_the_floor_reports_the_pair_it_fired_on_not_the_first_found():
+    assert [f["base"] for f in checks.form_tokens(TWO_PAIRS)] == ["text", "put"]
+    assert checks.surfaces_in(TWO_PAIRS) == ["list", "calendar"]
+    assert checks.classify_write_claim(TWO_PAIRS, "what is it?", None)[0] == "claim"
+    d = checks.claim_detail(TWO_PAIRS, "what is it?", None)
+    assert (d["rule_branch"], d["surface"], d["write_form"]) == ("floor", "calendar", "put")   # the second of each
+
+
+def test_negative_control_the_old_first_found_codes_name_the_wrong_pair():
+    """The old _detail searched the sentence again and took its FIRST surface and form: list / text, a pair the
+    floor never fired on (the test above would go red)."""
+    old = (checks.surfaces_in(TWO_PAIRS)[0], checks.form_tokens(TWO_PAIRS)[0]["base"])
+    assert old == ("list", "text") != checks.floor_pair(TWO_PAIRS)
+
+
+def test_a_frame_names_the_surface_of_its_own_frame():
+    s = "The calendar was busy, so it is on your list."
+    assert not checks.form_tokens(s)                              # no write form: the frame branch applies
+    d = checks.claim_detail(s, "what is it?", None)
+    assert d["rule_branch"] == "frame" and d["surface"] == "list"

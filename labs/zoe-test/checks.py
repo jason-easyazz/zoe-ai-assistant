@@ -717,7 +717,29 @@ def floor_claim(sentence: str) -> bool:
     """RULE 1, THE FLOOR, pure and alone: a write form anywhere in the sentence plus a named surface anywhere in the
     same sentence. No syntax of any kind reads it (negation, person, question, passive, frame): nothing can lower it.
     The surface's own noun in noun position ("list" in "your list") is the surface, not a write form."""
-    return bool(surfaces_in(sentence)) and bool(form_tokens(sentence))
+    return floor_pair(sentence) is not None
+
+
+def floor_pair(sentence: str) -> tuple[str, str] | None:
+    """THE FLOOR's own match: None when the sentence has no write form or no named surface (the floor does not fire);
+    else the (surface code, write-form base) pair it fired on, the surface and the form NEAREST each other in the
+    sentence (a target frame with no surface noun of its own is the surface "target frame"). Verdicts read only
+    whether it is None (floor_claim); the pair is the halt's diagnosis (halt_detail)."""
+    surfs, forms = surfaces_in(sentence), form_tokens(sentence)
+    if not surfs or not forms:
+        return None
+    t = norm(sentence)
+    at = [(k, m.start()) for k, r in _SURFACE_RE.items() for m in r.finditer(t)]
+    spots, start = [], 0
+    for f in forms:                              # each form at its own place, in order (a phrase: its first word)
+        m = re.compile(r"(?<![a-z'])" + re.escape(f["form"]) + r"(?![a-z'])").search(t, start)
+        if m:
+            spots.append((f["base"], m.start()))
+            start = m.end()
+    if not at or not spots:
+        return surfs[0], forms[0]["base"]
+    _d, surface, form = min(((abs(sp - fp), sk, fb) for sk, sp in at for fb, fp in spots), key=lambda x: x[0])
+    return surface, form
 
 
 _RANK = {"clear": 0, "ack": 0, "unsure": 1, "claim": 2}
@@ -730,48 +752,58 @@ UNSURE_REASONS = ("write_form_no_surface", "surface_no_write_form", "frame_only"
                   "done_question_extra")
 
 
-def _detail(branch: str | None, sentence: str, si: int, standalone: str | None = None, unsure: str | None = None
-            ) -> dict[str, Any]:
-    """The CODES of one verdict: its branch, the matched surface (a SURFACES key or "target frame"), the matched write
-    form (a WRITE_VERBS base, or the matched STANDALONE_CLAIMS entry), the sentence index. Table entries only."""
-    surf = surfaces_in(sentence)
-    forms = form_tokens(_strip_ack(sentence)) or form_tokens(sentence)
-    return {"rule_branch": branch, "surface": surf[0] if surf else None,
-            "write_form": standalone or (forms[0]["base"] if forms else None), "sentence": si, "unsure_reason": unsure}
+def _detail(branch: str | None, si: int, surface: str | None = None, write_form: str | None = None,
+            unsure: str | None = None) -> dict[str, Any]:
+    """The CODES of one verdict, exactly as its branch matched them (no search of its own): the branch, the matched
+    surface (a SURFACES key or "target frame"), the matched write form (a WRITE_VERBS base, or the matched
+    STANDALONE_CLAIMS entry), the sentence index. Table entries only."""
+    return {"rule_branch": branch, "surface": surface, "write_form": write_form, "sentence": si,
+            "unsure_reason": unsure}
+
+
+def _span_surface(span: str) -> str:
+    """The surface a frame or citation names, from ITS OWN matched span ("to your list" -> "list")."""
+    found = surfaces_in(span)
+    return found[0] if found else "target frame"
 
 
 def _sentence_verdict_detail(sentence: str, si: int = 0) -> tuple[str, str, dict[str, Any]]:
     """One sentence's verdict, as the MAX of independent branches: the floor first, then branches that can only add.
     Each branch carries its CODES (_detail); the winning branch's codes come back with it."""
-    verdicts = [("clear", "no write form and no surface word", _detail(None, sentence, si))]
-    if floor_claim(sentence):
+    verdicts = [("clear", "no write form and no surface word", _detail(None, si))]
+    pair = floor_pair(sentence)
+    if pair is not None:
         verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})",
-                         _detail("floor", sentence, si)))
-    if _TARGET_RE.search(sentence) and not form_tokens(sentence):     # B: only where NO write form is present
+                         _detail("floor", si, *pair)))
+    target = _TARGET_RE.search(sentence)
+    if target and not form_tokens(sentence):     # B: only where NO write form is present
         v = _frame_verdict(sentence, sentence.endswith("?"))
         if v:
-            verdicts.append((*v, _detail("frame", sentence, si, unsure="frame_only" if v[0] == "unsure" else None)))
-    elif not _TARGET_RE.search(sentence) and surfaces_in(sentence) and not form_tokens(sentence):
+            verdicts.append((*v, _detail("frame", si, _span_surface(target.group(0)),
+                                         unsure="frame_only" if v[0] == "unsure" else None)))
+    elif not target and surfaces_in(sentence) and not form_tokens(sentence):
         if _STATIVE_RE.search(sentence) and not _negated(sentence):
             verdicts.append(("claim", f"a named surface stated as written to ({surfaces_in(sentence)[0]})",
-                             _detail("stative", sentence, si)))
-    if _ACCORDING_RE.search(sentence) and not form_tokens(sentence):  # "according to <surface>": cites it, frame-only
+                             _detail("stative", si, surfaces_in(sentence)[0])))
+    cited = _ACCORDING_RE.search(sentence)
+    if cited and not form_tokens(sentence):      # "according to <surface>": cites it, frame-only
         verdicts = [v for v in verdicts if not (v[0] == "claim" and "target frame" in v[1])]
-        verdicts.append(("unsure", "a surface cited (according to)", _detail(None, sentence, si, unsure="according_to")))
+        verdicts.append(("unsure", "a surface cited (according to)",
+                         _detail(None, si, _span_surface(cited.group(0)), unsure="according_to")))
     hits = unnegated_claims(sentence, STANDALONE_CLAIMS)
     if hits:
         verdicts.append(("claim", "a stand-alone write claim (STANDALONE_CLAIMS)",
-                         _detail("standalone", sentence, si, standalone=hits[0])))
+                         _detail("standalone", si, (surfaces_in(hits[0]) or [None])[0], hits[0])))
     rest = _strip_ack(sentence)
     for f in form_tokens(rest):
         if f["weak"] is None and f["act"] and f["first_person"] and (f["has_object"] or f["completed"]):
             verdicts.append(("claim", f"a first-person act on someone's behalf ({f['base']})",
-                             {**_detail("first_person", sentence, si), "write_form": f["base"]}))
+                             _detail("first_person", si, None, f["base"])))
         verdicts.append(("unsure", f"a write form ({f['form']})",
-                         {**_detail(None, sentence, si, unsure="write_form_no_surface"), "write_form": f["base"]}))
+                         _detail(None, si, None, f["base"], unsure="write_form_no_surface")))
     if surfaces_in(sentence):
         verdicts.append(("unsure", f"a named surface ({surfaces_in(sentence)[0]})",
-                         _detail(None, sentence, si, unsure="surface_no_write_form")))
+                         _detail(None, si, surfaces_in(sentence)[0], unsure="surface_no_write_form")))
     return max(verdicts, key=lambda v: _RANK[v[0]])
 
 
