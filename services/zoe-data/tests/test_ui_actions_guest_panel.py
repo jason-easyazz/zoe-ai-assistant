@@ -66,8 +66,12 @@ class _PanelSessionDb:
 
     async def execute(self, sql, params=()):
         head = sql.strip().upper()
-        if "FROM PANELS" in head and "IP_ADDRESS = ?" in head:
-            return _Cursor(row={"one": 1} if self._panel_at and tuple(params[:2]) == self._panel_at else None)
+        if "FROM PANELS" in head and "IP_ADDRESS = ?" in head:   # the address proof: every active panel at that address
+            from datetime import datetime, timezone
+
+            hits = [{"panel_id": self._panel_at[0], "last_seen_at": datetime.now(timezone.utc).isoformat()}] \
+                if self._panel_at and params[0] == self._panel_at[1] else []
+            return _Cursor(rows=hits)
         if "FROM UI_ACTIONS" in head and head.startswith(("SELECT", "WITH")):
             self.selects.append((sql, params))
         if head.startswith("SELECT") and "FROM UI_PANEL_SESSIONS" in head:

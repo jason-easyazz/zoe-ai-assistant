@@ -301,17 +301,118 @@ def panel_push_mode() -> str:
     return mode if mode in ("shadow", "off") else "enforce"
 
 
+# ── The address proof: ONE panel at that address, seen there recently with its own device token ─────────────────────────────
+#
+# A registered address is only a CLAIM: two panels can share one (NAT, a proxy, one host) and a lease can move to another
+# device while the registry still holds it. So the address proves ``panel_id`` only when (1) that address maps to exactly ONE
+# active panel - any ambiguity is no proof for any of them - and (2) that panel's own DEVICE TOKEN was seen calling from that
+# address within ``address_fresh_s()``: ``panels.last_seen_at``, written ONLY by ``note_credentialed_seen`` from a request whose
+# device token was verified (``auth._resolve_current_user``, the one place a device token becomes a principal), never by an
+# address-only or session-only request. The wall panel's voice daemon calls with its token every few seconds (its
+# announcement poll), so the kiosk browser on the same host stays fresh while the daemon runs. FAIL-CLOSED: if the daemon stops
+# for longer than the window, the address stops proving the panel until its next credentialed call; a browser-only kiosk with
+# no daemon needs a device token or the kiosk credential.
+
+ADDRESS_FRESH_S_DEFAULT = 600
+_SEEN_WRITE_EVERY_S = 60.0
+_seen_written: dict = {}
+
+
+def address_fresh_s() -> int:
+    """``ZOE_PANEL_ADDRESS_FRESH_S`` (default 600 = 10 min): how recently the panel's own device token must have been seen at
+    its registered address for that address to prove the panel. Read per call; a bad value is the default; floor 60 s."""
+    try:
+        return max(60, int(os.environ.get("ZOE_PANEL_ADDRESS_FRESH_S", str(ADDRESS_FRESH_S_DEFAULT))))
+    except ValueError:
+        return ADDRESS_FRESH_S_DEFAULT
+
+
+def _parse_seen(raw: Any):
+    """A ``panels.last_seen_at`` TEXT stamp (``NOW()::TEXT``) as an aware datetime, or None. Never raises."""
+    import re
+    from datetime import datetime, timezone
+
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    m = re.match(r"^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d(?::?\d\d)?)?$", str(raw).strip())
+    if not m:
+        return None
+    frac = (m.group(3) or "0")[:6].ljust(6, "0")
+    tz = m.group(4) or "+00:00"
+    tz = "+00:00" if tz == "Z" else (tz + ":00" if len(tz) == 3 else (tz[:3] + ":" + tz[3:] if ":" not in tz else tz))
+    try:
+        return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}.{frac}{tz}")
+    except ValueError:
+        return None
+
+
 async def _panel_at_address(db: Any, key: str) -> bool:
     panel_id, _, client_ip = key.partition("\n")
     if not panel_id or not client_ip:
         return False
     try:
-        cur = await db.execute(
-            "SELECT 1 FROM panels WHERE panel_id = ? AND ip_address = ? AND is_active = 1 LIMIT 1",
-            (panel_id, client_ip))
-        return await cur.fetchone() is not None
+        from datetime import datetime, timezone
+
+        cur = await db.execute("SELECT panel_id, last_seen_at FROM panels WHERE ip_address = ? AND is_active = 1", (client_ip,))
+        rows = await cur.fetchall()
+        if len(rows) > 1:
+            return _address_refused(panel_id, "ambiguous_address")   # more than one panel at that address: no proof for any
+        if len(rows) != 1 or str(rows[0]["panel_id"]) != panel_id:
+            return _address_refused(panel_id, "no_match")
+        seen = _parse_seen(rows[0]["last_seen_at"])
+        if seen is None or not (-60 <= (datetime.now(timezone.utc) - seen).total_seconds() <= address_fresh_s()):
+            return _address_refused(panel_id, "stale")              # its device token not seen there within the window
+        return True
     except Exception as exc:  # noqa: BLE001 - fail closed, but say so
         logger.warning("panel_principal: panel address lookup failed (%s) - treating the caller as not-the-panel", type(exc).__name__)
+        return False
+
+
+def _address_refused(panel_id: str, code: str) -> bool:
+    """Make a refused address proof observable: one line per panel and reason, rate-limited, a reason CODE only
+    (``ambiguous_address`` / ``no_match`` / ``stale``) - never an address. Returns False."""
+    log_throttled(logger, logging.WARNING, f"panel-address-proof:{panel_id}:{code}",
+                  "panel_principal: address proof refused panel=%s reason=%s", str(panel_id)[:64], code)
+    return False
+
+
+async def note_credentialed_seen(request: Any, panel_id: Optional[str], db: Any = None) -> bool:
+    """A request whose DEVICE TOKEN for ``panel_id`` was just verified arrived from ``panel_id``'s registered address: record it
+    (``panels.last_seen_at = NOW()``), the freshness the address proof needs. Called only by ``auth._resolve_current_user`` on a
+    verified token; never for an address-only or session-only request. Throttled per process (about once a minute per panel):
+    the throttle only saves writes, correctness never depends on it (several workers may each write). Never raises."""
+    import time
+
+    try:
+        pid = str(panel_id or "").strip()
+        if not pid or request is None or _via_public_tunnel(request):
+            return False
+        client_ip = trusted_client_ip(request)
+        if not client_ip:
+            return False
+        now = time.monotonic()
+        if now - _seen_written.get(pid, -1e9) < _SEEN_WRITE_EVERY_S:
+            return False
+        _seen_written[pid] = now
+
+        async def _write(handle):
+            await handle.execute(
+                "UPDATE panels SET last_seen_at = NOW() WHERE panel_id = ? AND ip_address = ? AND is_active = 1", (pid, client_ip))
+            commit = getattr(handle, "commit", None)
+            if commit is not None:
+                await commit()
+            return True
+
+        if db is not None:
+            return await _write(db)
+        from db_pool import get_db_ctx
+
+        async with get_db_ctx() as pooled:
+            return await _write(pooled)
+    except Exception as exc:  # noqa: BLE001 - a missed stamp only shortens the freshness; never costs the request
+        logger.warning("panel_principal: panel seen-stamp failed (%s)", type(exc).__name__)
         return False
 
 

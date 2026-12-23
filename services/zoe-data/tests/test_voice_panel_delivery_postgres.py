@@ -94,8 +94,9 @@ def world(monkeypatch):
         for table in ("ui_panel_sessions", "ui_actions", "ui_action_ledger", "panels", "panel_user_bindings"):
             await c.execute(_create_sql(table))
         for pid, ip in ((P1, P1_IP), (P2, P2_IP)):                     # the registered panels (the kiosk's address proof)
-            await c.execute("INSERT INTO panels (panel_id, name, ip_address, is_active, allow_guest) VALUES ($1, $1, $2, 1, 1)",
-                            pid, ip)
+            # last_seen_at: the panel's own device token was seen at that address just now (what the daemon's poll keeps fresh)
+            await c.execute("INSERT INTO panels (panel_id, name, ip_address, is_active, allow_guest, last_seen_at)"
+                            " VALUES ($1, $1, $2, 1, 1, NOW()::TEXT)", pid, ip)
         for uid in (HOLDER, CHILD):                                    # both members are bound to P1 (allowed to use it)
             await c.execute("INSERT INTO panel_user_bindings (panel_id, user_id) VALUES ($1, $2)", P1, uid)
         # a fresh sign-in. last_seen_at is written with a 6-digit fraction: NOW()::TEXT drops trailing zeros, which the
@@ -803,3 +804,213 @@ def test_negative_control_blocker_2_the_old_guest_mailbox_serves_an_unproven_gue
     assert w.run(_old_selects(w, ids["guest_p1"], P1, mailbox))          # old rule: any guest naming P1 drains it ...
     assert ids["guest_p1"] not in _read(w, GUEST, ELSEWHERE)             # ... the new rule serves it nothing
     assert w.ack(ids["guest_p1"], GUEST, P1, ELSEWHERE)["status"] == "already_acked"
+
+
+
+# -- the address proof itself: exactly ONE panel at the address, seen there recently with its own device token ---------------
+
+SHARED_IP = "10.20.30.50"
+P3, P4 = "panel-three", "panel-four"
+
+
+async def _add_panel(w, pid, ip, seen_age_s=0):
+    async with w.ctx() as db:
+        await db.execute("INSERT INTO panels (panel_id, name, ip_address, is_active, allow_guest, last_seen_at)"
+                         " VALUES (?, ?, ?, 1, 1, (NOW() - (?::int * INTERVAL '1 second'))::TEXT)", (pid, pid, ip, seen_age_s))
+        await db.commit()
+
+
+async def _set_seen(w, pid, age_s):
+    async with w.ctx() as db:
+        await db.execute("UPDATE panels SET last_seen_at = (NOW() - (?::int * INTERVAL '1 second'))::TEXT WHERE panel_id = ?",
+                         (age_s, pid))
+        await db.commit()
+
+
+def _proves(w, req, pid):
+    import panel_principal
+
+    async def go():
+        async with w.ctx() as db:
+            return await panel_principal.request_is_this_panel(req, pid, db)
+    return w.run(go())
+
+
+def _push_admits(w, req, pid, monkeypatch):
+    """The panel push channel's admission (main._panel_push_proven), on the fixture's database."""
+    import db_pool
+    import main
+
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    monkeypatch.setenv("ZOE_PANEL_PUSH_PROOF", "enforce")
+    return w.run(main._panel_push_proven(req, pid))
+
+
+def test_two_panels_on_one_address_prove_neither_and_a_token_still_works(world, monkeypatch):
+    w = world
+    w.run(_add_panel(w, P3, SHARED_IP))
+    w.run(_add_panel(w, P4, SHARED_IP))
+    shared = _Req(SHARED_IP)
+    assert not _proves(w, shared, P3) and not _proves(w, shared, P4)          # ambiguity: no proof for either
+    assert not _push_admits(w, shared, P3, monkeypatch) and not _push_admits(w, shared, P4, monkeypatch)
+    w.deliver(P3, CHILD, "p3")
+    p3_card = _card_rows(w, P3)[0]["id"]
+
+    async def poll(pid, user, req):
+        async with w.ctx() as db:
+            return [a["id"] for a in (await ui_actions.get_pending_ui_actions(panel_id=pid, limit=50, user=user, db=db,
+                                                                              request=req))["actions"]]
+    assert w.run(poll(P3, GUEST, shared)) == [] and w.run(poll(P4, GUEST, shared)) == []   # neither its own nor the other's
+    assert w.ack(p3_card, GUEST, P3, shared)["status"] == "already_acked"
+    assert w.run(poll(P3, _device(P3, HOLDER), shared)) == [p3_card]          # the device token still proves P3
+
+
+def test_a_stale_registration_and_a_new_device_on_that_address_gets_nothing(world, monkeypatch):
+    w = world
+    w.run(_set_seen(w, P1, 7200))                                              # the panel's token last seen two hours ago
+    newcomer = KIOSK(P1)                                                       # some other device now holds that address
+    assert not _proves(w, newcomer, P1) and not _push_admits(w, newcomer, P1, monkeypatch)
+    w.deliver(P1, CHILD, "t1")
+    w.run(_age_session(w, 3600))
+    assert w.poll(P1, GUEST, newcomer)["actions"] == []
+    assert [a["action_type"] for a in w.poll(P1, _device(P1, HOLDER))["actions"]] == ["show_card"]   # its token still works
+
+
+def test_the_real_panel_with_a_fresh_registration_gets_its_rows_and_its_push(world, monkeypatch):
+    w = world
+    assert _proves(w, KIOSK(P1), P1) and _push_admits(w, KIOSK(P1), P1, monkeypatch)
+    w.deliver(P1, CHILD, "t1")
+    w.run(_age_session(w, 3600))
+    assert [a["action_type"] for a in w.poll(P1, GUEST, KIOSK(P1))["actions"]] == ["show_card"]       # the touch page
+    w.run(_set_seen(w, P1, 3600))
+    assert not _proves(w, KIOSK(P1), P1)                                       # past the window: no longer
+
+
+def test_only_a_verified_device_token_refreshes_the_address_and_an_address_only_request_cannot(world, monkeypatch):
+    import auth
+    import db_pool
+    import panel_principal
+    from routers import panel_auth
+
+    w = world
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    monkeypatch.setattr(panel_principal, "_seen_written", {})
+    w.run(_set_seen(w, P1, 7200))
+
+    class _HttpReq(_Req):
+        def __init__(self, ip, headers):
+            super().__init__(ip)
+            self.headers = {**self.headers, **headers}
+            self.url = types.SimpleNamespace(path="/api/voice/announcements")
+            self.method = "GET"
+
+    async def resolve(headers, ip):
+        return await auth._resolve_current_user(_HttpReq(ip, headers))
+
+    w.run(resolve({}, P1_IP))                                                  # at the address, no token: a guest
+    w.run(resolve({"x-session-id": ""}, P1_IP))
+    assert not _proves(w, KIOSK(P1), P1)                                       # cannot make itself fresh
+
+    async def verified(raw):
+        return {"user_id": "guest", "role": "guest", "panel_id": P1} if raw == "tok-p1" else None
+    monkeypatch.setattr(panel_auth, "_resolve_device_token_user", verified)
+    w.run(resolve({"X-Device-Token": "tok-bad"}, P1_IP))                       # an unverified token: nothing
+    assert not _proves(w, KIOSK(P1), P1)
+    w.run(resolve({"X-Device-Token": "tok-p1"}, ELSEWHERE.headers["x-real-ip"]))   # the token from ANOTHER address: nothing
+    monkeypatch.setattr(panel_principal, "_seen_written", {})
+    assert not _proves(w, KIOSK(P1), P1)
+    w.run(resolve({"X-Device-Token": "tok-p1"}, P1_IP))                        # the verified token from its address: fresh
+    assert _proves(w, KIOSK(P1), P1)
+
+
+def test_voice_grant_needs_the_same_proof(world, monkeypatch):
+    import db_pool
+    import panel_principal
+
+    w = world
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    calls = []
+    real = panel_principal.request_is_this_panel
+
+    async def spy(request, panel_id, db=None):
+        got = await real(request, panel_id, db)
+        calls.append((panel_id, got))
+        return got
+
+    monkeypatch.setattr(panel_principal, "request_is_this_panel", spy)
+    import voice_grant  # noqa: F401 - it calls panel_principal.request_is_this_panel by attribute (one helper for all three)
+    w.run(_add_panel(w, P3, SHARED_IP))
+    w.run(_add_panel(w, P4, SHARED_IP))
+    assert w.run(panel_principal.request_is_this_panel(_Req(SHARED_IP), P3)) is False
+    assert w.run(panel_principal.request_is_this_panel(KIOSK(P1), P1)) is True
+    assert calls == [(P3, False), (P1, True)]
+
+
+# -- negative controls as tests: the old address lookup (panel id + address, nothing else) serves the forbidden cells ------
+
+async def _old_lookup(w, pid, ip):
+    async with w.ctx() as db:
+        cur = await db.execute("SELECT 1 FROM panels WHERE panel_id = ? AND ip_address = ? AND is_active = 1 LIMIT 1", (pid, ip))
+        return (await cur.fetchone()) is not None
+
+
+def test_negative_control_the_old_lookup_proves_a_shared_address_and_a_stale_one(world):
+    w = world
+    w.run(_add_panel(w, P3, SHARED_IP))
+    w.run(_add_panel(w, P4, SHARED_IP))
+    assert w.run(_old_lookup(w, P3, SHARED_IP)) and w.run(_old_lookup(w, P4, SHARED_IP))   # old: both proven by one address
+    assert not _proves(w, _Req(SHARED_IP), P3) and not _proves(w, _Req(SHARED_IP), P4)
+    w.run(_set_seen(w, P1, 7200))
+    assert w.run(_old_lookup(w, P1, P1_IP))                                    # old: a stale lease still proves the panel
+    assert not _proves(w, KIOSK(P1), P1)
+
+
+def test_a_token_for_one_panel_from_another_panels_address_refreshes_neither(world, monkeypatch):
+    import auth
+    import db_pool
+    import panel_principal
+    from routers import panel_auth
+
+    w = world
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    w.run(_set_seen(w, P1, 7200))
+    w.run(_set_seen(w, P2, 7200))
+    before = {r["panel_id"]: r["last_seen_at"] for r in w.fetch("SELECT panel_id, last_seen_at FROM panels")}
+
+    async def verified(raw):
+        return {"user_id": "guest", "role": "guest", "panel_id": P1} if raw == "tok-p1" else None
+    monkeypatch.setattr(panel_auth, "_resolve_device_token_user", verified)
+
+    class _HttpReq(_Req):
+        def __init__(self, ip):
+            super().__init__(ip)
+            self.headers = {**self.headers, "X-Device-Token": "tok-p1"}
+            self.url = types.SimpleNamespace(path="/api/voice/announcements")
+            self.method = "GET"
+
+    for ip in (P2_IP, "10.20.30.77"):                                          # P2's registered address; an unregistered one
+        monkeypatch.setattr(panel_principal, "_seen_written", {})
+        w.run(auth._resolve_current_user(_HttpReq(ip)))
+    after = {r["panel_id"]: r["last_seen_at"] for r in w.fetch("SELECT panel_id, last_seen_at FROM panels")}
+    assert after == before, (before, after)                                    # neither P1 nor P2 (nor anything) refreshed
+    assert not _proves(w, KIOSK(P1), P1) and not _proves(w, KIOSK(P2), P2)
+
+
+def test_a_refused_address_proof_logs_a_reason_code_and_no_address(world, caplog, monkeypatch):
+    import logging
+
+    import log_throttle
+
+    monkeypatch.setattr(log_throttle, "_state", {})                         # earlier tests may have used these keys
+    w = world
+    w.run(_add_panel(w, P3, SHARED_IP))
+    w.run(_add_panel(w, P4, SHARED_IP))
+    with caplog.at_level(logging.WARNING, logger="panel_principal"):
+        assert not _proves(w, _Req(SHARED_IP), P3)
+        w.run(_set_seen(w, P1, 7200))
+        assert not _proves(w, KIOSK(P1), P1)
+        assert not _proves(w, _Req("10.20.30.88"), P2)
+    lines = [r.getMessage() for r in caplog.records if "address proof refused" in r.getMessage()]
+    assert any("reason=ambiguous_address" in m for m in lines) and any("reason=stale" in m for m in lines)
+    assert any("reason=no_match" in m for m in lines)
+    assert not any(ip in m for m in lines for ip in (SHARED_IP, P1_IP, "10.20.30.88")), lines
