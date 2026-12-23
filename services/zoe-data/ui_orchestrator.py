@@ -40,26 +40,31 @@ VOICE_PANEL_SERVE_S = 120
 GUEST_MAILBOX = "guest"
 
 
-def served_to_poll_sql(proven: bool) -> str:
+def served_to_poll_sql(proven: bool, credential: bool = False) -> str:
     """THE rule for which of one panel's ``ui_actions`` rows a poll may read - and so acknowledge as DELIVERED ("the screen
     showed it"). Decided once per request by ``routers/ui_actions._poll_scope``; ``owner`` below comes from it:
       * a caller that does NOT prove it is that panel: rows owned by the caller's OWN authenticated identity only (``owner`` =
         that identity, or "" for a caller with none - a bare guest - which matches nothing);
-      * the PROVEN panel (its device token, kiosk credential or registered address): rows addressed to it - ``owner``'s rows
-        (the panel's mailbox, chosen by the existing panel-session rule), guest rows for this panel, and a voice delivery
-        marked for this panel within ``VOICE_PANEL_SERVE_S``.
+      * the panel proven by its ADDRESS (unique, recently seen with its token): rows addressed to it - ``owner``'s rows (the
+        panel's mailbox, chosen by the existing panel-session rule) and guest rows for this panel;
+      * the panel proven by a CREDENTIAL (its device token, or its kiosk credential): those, plus another owner's voice
+        delivery marked for this panel within ``VOICE_PANEL_SERVE_S``. An address never reaches another person's row.
     Every row is addressed to the panel (``panel_id = ?``). Nothing about a card's CONTENT rides on this. Postgres."""
     if not proven:
         return "panel_id = ? AND user_id = ? AND user_id <> ''"
+    if not credential:
+        return "panel_id = ? AND (user_id = ? OR user_id = '" + GUEST_MAILBOX + "')"
     types = ", ".join("'" + t + "'" for t in VOICE_PANEL_ACTION_TYPES)
     return ("panel_id = ? AND (user_id = ? OR user_id = '" + GUEST_MAILBOX + "' OR (requested_by = 'voice' AND action_type IN ("
             + types + ") AND payload::jsonb->>'" + VOICE_PANEL_KEY
             + "' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))")
 
 
-def served_to_poll_params(panel_id: str, owner: str, proven: bool) -> tuple:
+def served_to_poll_params(panel_id: str, owner: str, proven: bool, credential: bool = False) -> tuple:
     if not proven:
         return (panel_id, owner or "")
+    if not credential:
+        return (panel_id, owner)
     return (panel_id, owner, panel_id, VOICE_PANEL_SERVE_S)
 
 

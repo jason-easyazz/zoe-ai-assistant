@@ -566,3 +566,14 @@ def test_the_verdict_names_exactly_the_jobs_the_aggregator_needs():
     m = re.search(r"expected = \{([^}]*)\}", _verdict_script())
     assert m
     assert set(re.findall(r'"([^"]+)"', m.group(1))) == set(_validate_jobs()["validate"]["needs"])
+
+
+def test_the_postgres_steps_fail_on_any_skipped_test():
+    """ZOE_REQUIRE_PG_TESTS only turns a missing database / driver into a failure; a test skipped for any other reason would
+    leave the step green with nothing proven. Both real-PostgreSQL steps fail the step when pytest reports a skip."""
+    steps = {s.get("name"): s for s in _load("validate.yml")["jobs"]["checks"]["steps"]}
+    for name in ("People graph invariants on CI PostgreSQL", "Panel action queue rules on CI PostgreSQL"):
+        run = steps[name]["run"]
+        assert steps[name]["env"]["ZOE_REQUIRE_PG_TESTS"] == "1", name
+        assert "-rs" in run and "| tee /tmp/" in run and "rc=${PIPESTATUS[0]}" in run, name
+        assert 'grep -Eq "[0-9]+ skipped"' in run and "exit 1" in run and 'exit "$rc"' in run, name

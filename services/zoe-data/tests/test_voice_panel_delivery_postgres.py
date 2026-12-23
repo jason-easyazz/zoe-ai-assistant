@@ -65,6 +65,14 @@ def KIOSK(panel):
 
 ELSEWHERE = _Req("10.20.30.99")      # a LAN caller that merely NAMES the panel id
 
+
+def KIOSK_CRED(panel):
+    """THE panel's kiosk browser carrying its kiosk CREDENTIAL (the cookie minted from the panel's device token; its own
+    verification is pinned in test_panel_kiosk_credential.py - here ``credential_panel_id`` reads it from the fixture)."""
+    r = KIOSK(panel)
+    r.cookies = {"zoe_panel_kiosk": "panel:" + panel}
+    return r
+
 _TS = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"
 HOLDER, CHILD = "member-holder", "member-kid"
 
@@ -143,6 +151,11 @@ def world(monkeypatch):
 
     monkeypatch.setattr(ui_actions, "require_feature_access", allow)
     monkeypatch.setattr(ui_actions, "broadcaster", _Bc())
+    import panel_kiosk_credential
+
+    monkeypatch.setattr(panel_kiosk_credential, "credential_panel_id",
+                        lambda req: (str((getattr(req, "cookies", None) or {}).get("zoe_panel_kiosk", "")).partition("panel:")[2]
+                                     or None))
 
     def run(coro):
         return loop.run_until_complete(coro)
@@ -328,10 +341,10 @@ def test_a_guest_at_the_panel_never_drains_a_members_backlog(world):
     w.deliver(P1, CHILD, "t1")                                           # a recognised child at the panel, just now
     w.run(_age_session(w, 3600))                                         # the holder's sign-in has gone stale
     guest = {"user_id": "guest", "role": "guest"}
-    got = w.poll(P1, guest, KIOSK(P1))
+    got = w.poll(P1, guest, KIOSK_CRED(P1))
     assert [a["action_type"] for a in got["actions"]] == ["show_card"], got          # the child's card, not the holder's work
     w.run(_age_rows(w, 600))
-    assert w.poll(P1, guest, KIOSK(P1))["actions"] == []                             # past the window: nobody else's rows
+    assert w.poll(P1, guest, KIOSK_CRED(P1))["actions"] == []                        # past the window: nobody else's rows
 
 
 
@@ -347,12 +360,14 @@ def test_a_guest_poll_acks_the_speakers_card_and_it_is_gone_for_every_poller(wor
     w = world
     w.deliver(P1, CHILD, "t1")
     w.run(_age_session(w, 3600))                                         # the holder's sign-in is stale: the kiosk polls as guest
-    served = w.poll(P1, GUEST, KIOSK(P1))["actions"]
+    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []                     # by ADDRESS alone: another person's row, no
+    served = w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"]
     assert [a["action_type"] for a in served] == ["show_card"], served
     card = served[0]["id"]
-    assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "ok", "action_id": card, "state": "success"}
+    assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "already_acked", "action_id": card}   # nor its ack
+    assert w.ack(card, GUEST, P1, KIOSK_CRED(P1)) == {"status": "ok", "action_id": card, "state": "success"}
     assert _status(w, card) == "success"
-    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == [] and w.poll(P1, _device(P1, HOLDER))["actions"] == []
+    assert w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"] == [] and w.poll(P1, _device(P1, HOLDER))["actions"] == []
     w.run(_sign_in(w, P1, CHILD))
     assert w.poll(P1, _device(P1, CHILD))["actions"] == []             # gone for its own owner too
 
@@ -380,9 +395,10 @@ def test_a_guest_may_ack_the_delivery_but_may_not_act_on_the_cards_content(world
     w.run(voice_tts._broadcast_action_form_panel(panel_id=P1, panel_type="shopping_list", data={"items": ["milk"]},
                                                  title="List", turn_key="f1", owner_user_id=CHILD, deliver_to=CHILD))
     w.run(_age_session(w, 3600))
-    served = w.poll(P1, GUEST, KIOSK(P1))["actions"]
+    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []                     # the address alone never reaches it
+    served = w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"]
     assert [a["action_type"] for a in served] == ["panel_show_action_form"], served
-    assert w.ack(served[0]["id"], GUEST, P1, KIOSK(P1))["status"] == "ok"
+    assert w.ack(served[0]["id"], GUEST, P1, KIOSK_CRED(P1))["status"] == "ok"
 
     class _Req:
         async def json(self):
@@ -609,9 +625,10 @@ def test_a_public_action_carrying_the_mark_is_stored_without_it_and_never_served
 def test_control_a_real_voice_delivery_to_that_panel_is_still_served(world):
     w = world
     w.deliver(P2, CHILD, "real")
-    served = w.poll(P2, GUEST, KIOSK(P2))["actions"]
+    assert w.poll(P2, GUEST, KIOSK(P2))["actions"] == []                     # (not by address alone)
+    served = w.poll(P2, GUEST, KIOSK_CRED(P2))["actions"]
     assert [a["action_type"] for a in served] == ["show_card"], served       # the server-set mark: served, and ackable
-    assert w.ack(served[0]["id"], GUEST, P2, KIOSK(P2))["status"] == "ok"
+    assert w.ack(served[0]["id"], GUEST, P2, KIOSK_CRED(P2))["status"] == "ok"
 
 
 
@@ -636,12 +653,13 @@ def test_the_real_panel_gets_the_row_inside_the_window_and_not_outside(world):
     w.deliver(P1, CHILD, "t1")
     card = _card_rows(w, P1)[0]["id"]
     w.run(_age_session(w, 3600))
-    assert [a["id"] for a in w.poll(P1, GUEST, KIOSK(P1))["actions"]] == [card]   # its registered address: the panel
+    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []                           # its ADDRESS alone: never another's row
+    assert [a["id"] for a in w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"]] == [card]  # its kiosk credential: the panel
     assert [a["id"] for a in w.poll(P1, _device(P1, HOLDER))["actions"]] == [card]  # its device token: the panel
-    assert w.poll(P1, GUEST, KIOSK(P2))["actions"] == []                           # another panel's proof is not this one's
+    assert w.poll(P1, GUEST, KIOSK_CRED(P2))["actions"] == []                      # another panel's proof is not this one's
     w.run(_age_rows(w, 600))
-    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []
-    assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "already_acked", "action_id": card}
+    assert w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"] == []
+    assert w.ack(card, GUEST, P1, KIOSK_CRED(P1)) == {"status": "already_acked", "action_id": card}
 
 
 
@@ -659,9 +677,14 @@ _MEMBER = lambda uid: {"user_id": uid, "role": "member"}               # noqa: E
 _MATRIX = {
     "panel_device_token":   (lambda: _device(P1, HOLDER), None, "fresh", {"own", "marked_in", "guest_p1"},
                              {"own", "marked_in", "guest_p1"}),
-    "panel_kiosk_member":   (lambda: _MEMBER(HOLDER), lambda: KIOSK(P1), "fresh", {"own", "marked_in", "guest_p1"},
-                             {"own", "marked_in", "guest_p1"}),
-    "panel_kiosk_guest":    (lambda: GUEST, lambda: KIOSK(P1), "stale", {"marked_in", "guest_p1"}, {"marked_in", "guest_p1"}),
+    # the kiosk proven by its ADDRESS only: the rows addressed to the panel, never another person's marked row
+    "panel_kiosk_member":   (lambda: _MEMBER(HOLDER), lambda: KIOSK(P1), "fresh", {"own", "guest_p1"}, {"own", "guest_p1"}),
+    "panel_kiosk_guest":    (lambda: GUEST, lambda: KIOSK(P1), "stale", {"guest_p1"}, {"guest_p1"}),
+    # the kiosk proven by its CREDENTIAL: those, plus the marked row inside the window
+    "panel_kiosk_cred_member": (lambda: _MEMBER(HOLDER), lambda: KIOSK_CRED(P1), "fresh", {"own", "marked_in", "guest_p1"},
+                                {"own", "marked_in", "guest_p1"}),
+    "panel_kiosk_cred_guest":  (lambda: GUEST, lambda: KIOSK_CRED(P1), "stale", {"marked_in", "guest_p1"},
+                                {"marked_in", "guest_p1"}),
     "member_owner_phone":   (lambda: _MEMBER(HOLDER), lambda: ELSEWHERE, "fresh", {"own"}, {"own"}),
     "other_bound_member":   (lambda: _MEMBER(CHILD), lambda: ELSEWHERE, "fresh", {"other_plain", "marked_in", "marked_out"},
                              {"other_plain", "marked_in", "marked_out"}),
@@ -739,7 +762,8 @@ def test_named_a_guest_elsewhere_gets_no_guest_row_and_the_real_panel_gets_both(
     ids = _seed_matrix(w)
     assert _read(w, GUEST, ELSEWHERE) == set()
     assert w.ack(ids["guest_p1"], GUEST, P1, ELSEWHERE)["status"] == "already_acked"
-    assert {ids["guest_p1"], ids["marked_in"]} <= _read(w, GUEST, KIOSK(P1))          # the panel itself: both
+    assert ids["guest_p1"] in _read(w, GUEST, KIOSK(P1))                            # the panel by address: its guest row
+    assert {ids["guest_p1"], ids["marked_in"]} <= _read(w, GUEST, KIOSK_CRED(P1))     # by its credential: both
 
 
 # -- the touch page itself: it polls from the panel's REGISTERED ADDRESS, so it is the proven panel and never goes blank -------
@@ -751,7 +775,7 @@ def test_named_the_touch_page_signed_in_by_pin_gets_the_members_and_the_guest_ro
     w = world
     ids = _seed_matrix(w)                                                # HOLDER signed in (fresh) at P1
     got = _read(w, _MEMBER(HOLDER), KIOSK(P1))
-    assert {ids["own"], ids["guest_p1"], ids["marked_in"]} == got & set(ids.values()), got
+    assert {ids["own"], ids["guest_p1"]} == got & set(ids.values()), got            # by address: not another's marked row
 
 
 def test_named_the_touch_page_as_a_bare_guest_gets_the_guest_rows_addressed_to_it(world):
@@ -763,7 +787,7 @@ def test_named_the_touch_page_as_a_bare_guest_gets_the_guest_rows_addressed_to_i
     w.run(no_signed_in_member())                                         # an unclaimed panel: the kiosk polls as a bare guest
     ids = _seed_matrix(w)
     got = _read(w, GUEST, KIOSK(P1))
-    assert got & set(ids.values()) == {ids["guest_p1"], ids["marked_in"]}, got   # not blank: its guest rows and the mark
+    assert got & set(ids.values()) == {ids["guest_p1"]}, got                     # not blank: the guest rows addressed to it
     assert _read(w, GUEST, None) == set() and _read(w, GUEST, ELSEWHERE) == set()  # the same guest, unproven: nothing
 
 
@@ -880,7 +904,7 @@ def test_a_stale_registration_and_a_new_device_on_that_address_gets_nothing(worl
 def test_the_real_panel_with_a_fresh_registration_gets_its_rows_and_its_push(world, monkeypatch):
     w = world
     assert _proves(w, KIOSK(P1), P1) and _push_admits(w, KIOSK(P1), P1, monkeypatch)
-    w.deliver(P1, CHILD, "t1")
+    w.deliver(P1, None, "t1")                                                  # an unplaced voice: filed under the panel's guest
     w.run(_age_session(w, 3600))
     assert [a["action_type"] for a in w.poll(P1, GUEST, KIOSK(P1))["actions"]] == ["show_card"]       # the touch page
     w.run(_set_seen(w, P1, 3600))
@@ -924,27 +948,76 @@ def test_only_a_verified_device_token_refreshes_the_address_and_an_address_only_
     assert _proves(w, KIOSK(P1), P1)
 
 
-def test_voice_grant_needs_the_same_proof(world, monkeypatch):
+def _grant_rig(w, monkeypatch, panel):
+    """A real open voice session on ``panel`` for an adult member, and its screens grant (voice_session as the service runs it)."""
     import db_pool
-    import panel_principal
+    import manner_block
+    import voice_session as vs
+
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    monkeypatch.setenv("ZOE_VOICE_SESSION", "1")
+    monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "1")
+
+    async def adult(member_id, db=None, *, quiet=False):
+        return member_id == HOLDER
+    monkeypatch.setattr(manner_block, "is_adult", adult)
+    vs.reset()
+    vs.observe_turn(panel_id=panel, caller_source="device", verdict=True, claimed=HOLDER, pin_user=None,
+                    model_ok=True, model_reason="resnet34", text="what's on my calendar")
+    grant = vs.grant_for(panel, HOLDER)
+    assert grant
+    return grant
+
+
+class _GrantReq(_Req):
+    """A GET on an allowlisted read, as the kiosk browser sends it with the screens grant."""
+
+    def __init__(self, ip, grant):
+        super().__init__(ip)
+        self.headers = {**self.headers, "X-Voice-Grant": grant}
+        self.method = "GET"
+        self.scope = {"route": types.SimpleNamespace(path="/api/reminders/")}
+
+
+@pytest.mark.parametrize("case,panel,ip,granted", [
+    ("unique_fresh", P1, P1_IP, True),
+    ("ambiguous", P3, SHARED_IP, False),
+    ("stale", P1, P1_IP, False),
+    ("another_panels_address", P1, P2_IP, False),
+])
+def test_voice_grant_upgrades_only_from_a_unique_fresh_address(world, monkeypatch, case, panel, ip, granted):
+    import voice_grant
 
     w = world
-    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
-    calls = []
-    real = panel_principal.request_is_this_panel
+    if panel == P3:
+        w.run(_add_panel(w, P3, SHARED_IP))
+        w.run(_add_panel(w, P4, SHARED_IP))
+    if case == "stale":
+        w.run(_set_seen(w, P1, 7200))
+    grant = _grant_rig(w, monkeypatch, panel)
+    got = w.run(voice_grant.upgrade(_GrantReq(ip, grant), {"user_id": "guest", "role": "guest"}))
+    assert (got["user_id"] == HOLDER) is granted, (case, got)
+    assert got["user_id"] in (HOLDER, "guest")
 
-    async def spy(request, panel_id, db=None):
-        got = await real(request, panel_id, db)
-        calls.append((panel_id, got))
-        return got
 
-    monkeypatch.setattr(panel_principal, "request_is_this_panel", spy)
-    import voice_grant  # noqa: F401 - it calls panel_principal.request_is_this_panel by attribute (one helper for all three)
+def test_negative_control_voice_grant_without_its_panel_check_would_upgrade_the_refused_cases(world, monkeypatch):
+    """With the panel check taken out of voice_grant (it always says "this is the panel"), the ambiguous, stale and other-address
+    requests are upgraded - so the parametrised test above would fail without that check."""
+    import panel_principal
+    import voice_grant
+
+    w = world
     w.run(_add_panel(w, P3, SHARED_IP))
     w.run(_add_panel(w, P4, SHARED_IP))
-    assert w.run(panel_principal.request_is_this_panel(_Req(SHARED_IP), P3)) is False
-    assert w.run(panel_principal.request_is_this_panel(KIOSK(P1), P1)) is True
-    assert calls == [(P3, False), (P1, True)]
+    w.run(_set_seen(w, P1, 7200))
+
+    async def yes(*_a, **_k):
+        return True
+    monkeypatch.setattr(panel_principal, "request_is_this_panel", yes)
+    for panel, ip in ((P3, SHARED_IP), (P1, P1_IP), (P1, P2_IP)):
+        grant = _grant_rig(w, monkeypatch, panel)
+        got = w.run(voice_grant.upgrade(_GrantReq(ip, grant), {"user_id": "guest", "role": "guest"}))
+        assert got["user_id"] == HOLDER, (panel, got)
 
 
 # -- negative controls as tests: the old address lookup (panel id + address, nothing else) serves the forbidden cells ------
@@ -1015,3 +1088,132 @@ def test_a_refused_address_proof_logs_a_reason_code_and_no_address(world, caplog
     assert any("reason=ambiguous_address" in m for m in lines) and any("reason=stale" in m for m in lines)
     assert any("reason=no_match" in m for m in lines)
     assert not any(ip in m for m in lines for ip in (SHARED_IP, P1_IP, "10.20.30.88")), lines
+
+
+# -- observability at landing: PANEL_ADDRESS_PROOF lines (codes only, never an address or a token) ---------------------------
+
+def _auth_as(w, monkeypatch, panel, ip, token="tok-canary-9f3e"):
+    """A verified device token for ``panel`` arriving from ``ip``, through the real choke point (auth._resolve_current_user)."""
+    import auth
+    from routers import panel_auth
+
+    async def verified(raw):
+        return {"user_id": "guest", "role": "guest", "panel_id": panel} if raw == token else None
+    monkeypatch.setattr(panel_auth, "_resolve_device_token_user", verified)
+
+    class _HttpReq(_Req):
+        def __init__(self):
+            super().__init__(ip)
+            self.headers = {**self.headers, "X-Device-Token": token}
+            self.url = types.SimpleNamespace(path="/api/voice/announcements")
+            self.method = "GET"
+
+    return w.run(auth._resolve_current_user(_HttpReq()))
+
+
+def _proof_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("PANEL_ADDRESS_PROOF")]
+
+
+@pytest.mark.parametrize("case,panel,ip_of,setup,expect", [
+    ("match_unique_fresh", P1, "p1", None, "source_matches_registered=yes address_unique=yes last_seen_fresh=yes"),
+    ("no_match_stale", P1, "elsewhere", "stale_p1", "source_matches_registered=no address_unique=no last_seen_fresh=no"),
+    ("no_match_fresh", P1, "elsewhere", None, "source_matches_registered=no address_unique=no last_seen_fresh=yes"),
+    ("other_panels_address", P1, "p2", "stale_p1", "source_matches_registered=no address_unique=yes last_seen_fresh=no"),
+    ("ambiguous", P3, "shared", "shared", "source_matches_registered=yes address_unique=no last_seen_fresh=yes"),
+])
+def test_the_choke_point_logs_one_address_proof_line_per_window(world, monkeypatch, caplog, case, panel, ip_of, setup, expect):
+    import logging
+
+    import db_pool
+    import panel_principal
+
+    w = world
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    monkeypatch.setattr(panel_principal, "_seen_written", {})
+    if setup == "stale_p1":
+        w.run(_set_seen(w, P1, 7200))
+    if setup == "shared":
+        w.run(_add_panel(w, P3, SHARED_IP))
+        w.run(_add_panel(w, P4, SHARED_IP))
+    ip = {"p1": P1_IP, "p2": P2_IP, "shared": SHARED_IP, "elsewhere": "10.20.30.99"}[ip_of]
+    with caplog.at_level(logging.INFO, logger="panel_principal"):
+        user = _auth_as(w, monkeypatch, panel, ip)
+        user2 = _auth_as(w, monkeypatch, panel, ip)                          # inside the throttle window: no second line
+    assert user["panel_id"] == panel and user2["panel_id"] == panel          # authentication unaffected
+    lines = _proof_lines(caplog)
+    assert lines == [f"PANEL_ADDRESS_PROOF panel={panel} {expect}"], lines
+    every = " ".join(r.getMessage() for r in caplog.records)
+    for canary in (P1_IP, P2_IP, SHARED_IP, "10.20.30.99", "tok-canary-9f3e"):  # no address or token text in ANY line
+        assert canary not in every, canary
+
+
+def test_the_startup_line_reports_whether_each_active_panel_has_a_registered_address(world, caplog):
+    import logging
+
+    import panel_principal
+
+    w = world
+
+    async def no_address_panel():
+        async with w.ctx() as db:
+            await db.execute("INSERT INTO panels (panel_id, name, is_active) VALUES ('panel-noaddr', 'x', 1)")
+            await db.execute("INSERT INTO panels (panel_id, name, ip_address, is_active) VALUES ('panel-off', 'x', '10.9.9.9', 0)")
+            await db.commit()
+    w.run(no_address_panel())
+
+    async def go():
+        async with w.ctx() as db:
+            return await panel_principal.log_registered_addresses(db)
+
+    with caplog.at_level(logging.INFO, logger="panel_principal"):
+        assert w.run(go()) == 3                                              # the active ones only
+    assert sorted(_proof_lines(caplog)) == sorted([f"PANEL_ADDRESS_PROOF panel={P1} registered_address_set=yes",
+                                                   f"PANEL_ADDRESS_PROOF panel={P2} registered_address_set=yes",
+                                                   "PANEL_ADDRESS_PROOF panel=panel-noaddr registered_address_set=no"])
+    assert not any(ip in m for m in _proof_lines(caplog) for ip in (P1_IP, P2_IP, "10.9.9.9"))
+
+
+def test_a_logging_failure_never_affects_the_authentication_result(world, monkeypatch):
+    import db_pool
+    import panel_principal
+
+    w = world
+    monkeypatch.setattr(db_pool, "get_db_ctx", w.ctx)
+    monkeypatch.setattr(panel_principal, "_seen_written", {})
+
+    class _Boom:
+        def info(self, *_a, **_k):
+            raise RuntimeError("log sink down")
+
+        warning = info
+
+    monkeypatch.setattr(panel_principal, "logger", _Boom())
+    user = _auth_as(w, monkeypatch, P1, P1_IP)
+    assert user == {"user_id": "guest", "role": "guest", "panel_id": P1}
+    assert _proves(w, KIOSK(P1), P1) is True                                  # the stamp still landed despite the log failure
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("stamp failed")
+    monkeypatch.setattr(panel_principal, "note_credentialed_seen", boom)
+    assert _auth_as(w, monkeypatch, P1, P1_IP) == {"user_id": "guest", "role": "guest", "panel_id": P1}
+
+
+
+def test_negative_control_address_proof_serving_a_marked_row_is_what_the_matrix_forbids(world):
+    """The previous decision treated an address like a credential: the credential branch of the predicate, for the kiosk
+    proven only by its address, selects another member's marked row - the cell the truth table now forbids."""
+    w = world
+    w.run(_age_session(w, 3600))
+    ids = _seed_matrix(w)
+
+    async def with_branch(credential):
+        async with w.ctx() as db:
+            mailbox = await ui_actions._poll_mailbox(db, GUEST, P1)
+            cur = await db.execute("SELECT id FROM ui_actions WHERE " + ui_orchestrator.served_to_poll_sql(True, credential),
+                                   ui_orchestrator.served_to_poll_params(P1, mailbox, True, credential))
+            return {r["id"] for r in await cur.fetchall()}
+
+    assert ids["marked_in"] in w.run(with_branch(True))                        # old: address == credential -> served
+    assert ids["marked_in"] not in w.run(with_branch(False))                   # the address branch never reaches it
+    assert ids["marked_in"] not in _read(w, GUEST, KIOSK(P1))                  # and the real decision picks the latter

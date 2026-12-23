@@ -369,6 +369,49 @@ async def _panel_at_address(db: Any, key: str) -> bool:
         return False
 
 
+def _seen_is_fresh(raw: Any) -> bool:
+    from datetime import datetime, timezone
+
+    seen = _parse_seen(raw)
+    return seen is not None and -60 <= (datetime.now(timezone.utc) - seen).total_seconds() <= address_fresh_s()
+
+
+def _log_address_proof(panel_id: str, *, matches: bool, unique: bool, fresh: bool) -> None:
+    """One line per panel per throttle window, from the device-token choke point, ``no`` cases included: whether the verified
+    token's address IS the panel's registered one, whether that address is unique, and whether the proof is now fresh.
+    Codes only - never an address or a token. Never raises."""
+    try:
+        yn = lambda b: "yes" if b else "no"  # noqa: E731
+        logger.info("PANEL_ADDRESS_PROOF panel=%s source_matches_registered=%s address_unique=%s last_seen_fresh=%s",
+                    str(panel_id)[:64], yn(matches), yn(unique), yn(fresh))
+    except Exception:  # noqa: BLE001 - a log line never costs authentication
+        pass
+
+
+async def log_registered_addresses(db: Any = None) -> int:
+    """At service start: ``PANEL_ADDRESS_PROOF panel=<id> registered_address_set=yes|no`` for every active panel (codes only, no
+    address). Returns how many lines it wrote. Never raises."""
+    async def _go(handle):
+        cur = await handle.execute("SELECT panel_id, ip_address FROM panels WHERE is_active = 1 ORDER BY panel_id")
+        n = 0
+        for r in await cur.fetchall():
+            logger.info("PANEL_ADDRESS_PROOF panel=%s registered_address_set=%s", str(r["panel_id"])[:64],
+                        "yes" if str(r["ip_address"] or "").strip() else "no")
+            n += 1
+        return n
+
+    try:
+        if db is not None:
+            return await _go(db)
+        from db_pool import get_db_ctx
+
+        async with get_db_ctx() as pooled:
+            return await _go(pooled)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("panel_principal: startup address report failed (%s)", type(exc).__name__)
+        return 0
+
+
 def _address_refused(panel_id: str, code: str) -> bool:
     """Make a refused address proof observable: one line per panel and reason, rate-limited, a reason CODE only
     (``ambiguous_address`` / ``no_match`` / ``stale``) - never an address. Returns False."""
@@ -397,12 +440,24 @@ async def note_credentialed_seen(request: Any, panel_id: Optional[str], db: Any 
         _seen_written[pid] = now
 
         async def _write(handle):
-            await handle.execute(
-                "UPDATE panels SET last_seen_at = NOW() WHERE panel_id = ? AND ip_address = ? AND is_active = 1", (pid, client_ip))
-            commit = getattr(handle, "commit", None)
-            if commit is not None:
-                await commit()
-            return True
+            # ONE read (inside the throttle, so at most once a window per panel): every active panel at this address, and this
+            # panel's own row - enough for the stamp decision AND the observability line below. No address is ever logged.
+            cur = await handle.execute(
+                "SELECT panel_id, ip_address, last_seen_at FROM panels WHERE is_active = 1 AND (ip_address = ? OR panel_id = ?)",
+                (client_ip, pid))
+            rows = await cur.fetchall()
+            at_address = [r for r in rows if str(r["ip_address"] or "") == client_ip]
+            own = next((r for r in rows if str(r["panel_id"]) == pid), None)
+            matches = own is not None and str(own["ip_address"] or "") == client_ip
+            if matches:
+                await handle.execute(
+                    "UPDATE panels SET last_seen_at = NOW() WHERE panel_id = ? AND ip_address = ? AND is_active = 1", (pid, client_ip))
+                commit = getattr(handle, "commit", None)
+                if commit is not None:
+                    await commit()
+            _log_address_proof(pid, matches=matches, unique=len(at_address) == 1,
+                               fresh=matches or _seen_is_fresh(own["last_seen_at"] if own is not None else None))
+            return matches
 
         if db is not None:
             return await _write(db)
@@ -419,23 +474,33 @@ async def _panel_is_active(db: Any, panel_id: str) -> bool:
     return await _registry_has(db, "SELECT 1 FROM panels WHERE panel_id = ? AND is_active = 1 LIMIT 1", panel_id)
 
 
+async def request_proof(request: Any, panel_id: str, db: Any = None) -> str:
+    """HOW ``request`` proves it is the panel ``panel_id``: ``"credential"`` (its kiosk credential names it - minted from the
+    panel's device token), ``"address"`` (its trusted client address is that panel's alone and recently seen with its token),
+    or ``""`` (not proven). A caller that must not rest on an address (another owner's queued voice row) asks for the
+    credential; ``request_is_this_panel`` accepts either. Never over the Cloudflare tunnel. Never raises."""
+    try:
+        pid = str(panel_id or "").strip()
+        if not pid or request is None or _via_public_tunnel(request):
+            return ""
+        kiosk_panel = panel_kiosk_credential.credential_panel_id(request)
+        if kiosk_panel and kiosk_panel == pid and await _with_registry(db, _panel_is_active, pid):
+            return "credential"
+        client_ip = trusted_client_ip(request)
+        if client_ip and await _with_registry(db, _panel_at_address, f"{pid}\n{client_ip}"):
+            return "address"
+        return ""
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.warning("panel_principal: panel proof failed (%s) - refusing", type(exc).__name__)
+        return ""
+
+
 async def request_is_this_panel(request: Any, panel_id: str, db: Any = None) -> bool:
     """True only when ``request`` (an HTTP request or a WebSocket handshake) is demonstrably the panel ``panel_id`` itself - not
     merely "a panel": its kiosk credential names ``panel_id``, or its trusted client address is ``panel_id``'s registered
     ``ip_address``; the row must be active. Never over the Cloudflare tunnel. Never raises. This is IDENTITY only: whether a
     guest may use the panel (``allow_guest``) stays the caller's policy (a guest bound to a members-only panel still proves it)."""
-    try:
-        pid = str(panel_id or "").strip()
-        if not pid or request is None or _via_public_tunnel(request):
-            return False
-        kiosk_panel = panel_kiosk_credential.credential_panel_id(request)
-        if kiosk_panel and kiosk_panel == pid and await _with_registry(db, _panel_is_active, pid):
-            return True
-        client_ip = trusted_client_ip(request)
-        return bool(client_ip) and await _with_registry(db, _panel_at_address, f"{pid}\n{client_ip}")
-    except Exception as exc:  # noqa: BLE001 - fail closed
-        logger.warning("panel_principal: panel proof failed (%s) - refusing", type(exc).__name__)
-        return False
+    return bool(await request_proof(request, panel_id, db))
 
 
 # ── Home control: who may drive Home Assistant (lights, switches, covers, locks, media) ─────────────────────────────────────

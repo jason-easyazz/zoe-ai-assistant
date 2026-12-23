@@ -277,26 +277,30 @@ async def _poll_mailbox(db, user: dict, panel_id: str) -> str:
 
 
 async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
-    """THE decision for every read or acknowledgement of ``panel_id``'s queued actions: ``(owner, proven)`` for
-    ``ui_orchestrator.served_to_poll_sql``. ``proven`` is True only when the caller PROVES it is that panel - its device token
-    scoped to it (a caller carrying ``panel_id``), or ``panel_principal.request_is_this_panel`` (its kiosk credential or its
-    registered address); never for an identity that merely names the panel id. Proven: ``owner`` is the panel's mailbox (the
-    panel-session rule, ``_poll_mailbox``). Not proven: ``owner`` is the caller's OWN authenticated identity - never the panel
-    session's user chosen on its behalf, never the shared guest mailbox - so a bare guest gets nothing."""
-    proven = False
+    """THE decision for every read or acknowledgement of ``panel_id``'s queued actions: ``(owner, proven, credential)`` for
+    ``ui_orchestrator.served_to_poll_sql``.
+      * ``credential``: the caller proves it is that panel with a CREDENTIAL - its device token scoped to it (a caller carrying
+        ``panel_id``) or its kiosk credential (``panel_principal.request_proof`` == "credential"). Only this reaches another
+        owner's voice row marked for the panel: a recent token sighting at an address proves the panel used that address, not
+        that THIS caller is the panel.
+      * ``proven`` (credential or a unique, fresh registered ADDRESS): rows addressed to the panel - its mailbox (the
+        panel-session rule, ``_poll_mailbox``) and guest rows for it.
+      * neither: ``owner`` is the caller's OWN authenticated identity - never the panel session's user, never the shared guest
+        mailbox - so a bare guest gets nothing."""
+    how = ""
     try:
         if str((user or {}).get("panel_id") or "").strip() == str(panel_id):
-            proven = True                      # an authenticated device token, scoped to exactly this panel (auth.py)
+            how = "credential"                 # an authenticated device token, scoped to exactly this panel (auth.py)
         elif request is not None:
             import panel_principal
 
-            proven = await panel_principal.request_is_this_panel(request, panel_id, db)
+            how = await panel_principal.request_proof(request, panel_id, db)
     except Exception:  # noqa: BLE001 - fail closed: the caller's own rows only
-        proven = False
-    if proven:
-        return await _poll_mailbox(db, user, panel_id), True
+        how = ""
+    if how:
+        return await _poll_mailbox(db, user, panel_id), True, how == "credential"
     own = "" if (is_guest_user(user) or (user or {}).get("auth_degraded")) else str((user or {}).get("user_id") or "")
-    return own, False
+    return own, False, False
 
 
 @router.get("/actions/pending")
@@ -309,7 +313,7 @@ async def get_pending_ui_actions(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="read")
     await _authorize_panel(db, user, panel_id)
-    panel_user_id, proven = await _poll_scope(db, user, panel_id, request)
+    panel_user_id, proven, credential = await _poll_scope(db, user, panel_id, request)
     # the owners whose OWN rows this poll may tidy (expire / supersede): exactly the owners it may read
     _tidy = ([panel_user_id] if panel_user_id else []) + (["guest"] if proven and panel_user_id != "guest" else [])
 
@@ -367,7 +371,7 @@ async def get_pending_ui_actions(
                       confirmation_token, retry_count, max_retries, created_at, updated_at,
                       """ + _NEWEST_WINS_KIND_SQL + """ AS nw_kind
                FROM ui_actions
-               WHERE """ + served_to_poll_sql(proven) + """
+               WHERE """ + served_to_poll_sql(proven, credential) + """
                  AND status IN ('queued', 'running')
            ), ranked AS (
                SELECT served.*,
@@ -382,7 +386,7 @@ async def get_pending_ui_actions(
            WHERE nw_rank = 1
            ORDER BY created_at ASC, id ASC
            LIMIT ?""",
-        (*served_to_poll_params(panel_id, panel_user_id, proven), limit),
+        (*served_to_poll_params(panel_id, panel_user_id, proven, credential), limit),
     )
     rows = await cursor.fetchall()
     actions = []
@@ -473,14 +477,14 @@ async def ack_ui_action(
     if not existing and panel_id:
         try:
             await _authorize_panel(db, user, panel_id)
-            owner, proven = await _poll_scope(db, user, panel_id, request)
+            owner, proven, credential = await _poll_scope(db, user, panel_id, request)
         except HTTPException:
-            owner, proven = None, False             # not this panel's poller: nothing to acknowledge here
+            owner, proven, credential = None, False, False   # not this panel's poller: nothing to acknowledge here
         if owner is not None:
             cursor = await db.execute(
                 """SELECT id, user_id, panel_id, status FROM ui_actions
-                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(proven),
-                (action_id, action_id, *served_to_poll_params(panel_id, owner, proven)),
+                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(proven, credential),
+                (action_id, action_id, *served_to_poll_params(panel_id, owner, proven, credential)),
             )
             existing = await cursor.fetchone()
     if not existing:

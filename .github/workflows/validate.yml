@@ -257,13 +257,17 @@ jobs:
         timeout-minutes: 5
         run: |
           pip install --quiet asyncpg
+          # a skip of ANY kind fails this step (ZOE_REQUIRE_PG_TESTS only covers a missing database / driver)
           PYTHONPATH="${{ github.workspace }}/services/zoe-data" pytest \
             -o faulthandler_timeout=240 \
             services/zoe-data/tests/test_people_graph_postgres.py \
             services/zoe-data/tests/test_reminder_schedule_postgres.py \
             services/zoe-data/tests/test_home_devices_postgres.py \
             -q -rs \
-            --override-ini="asyncio_mode=auto"
+            --override-ini="asyncio_mode=auto" | tee /tmp/pg-people.txt
+          rc=${PIPESTATUS[0]}
+          if grep -Eq "[0-9]+ skipped" /tmp/pg-people.txt; then echo "::error::PostgreSQL tests were SKIPPED - none may skip here"; exit 1; fi
+          exit "$rc"
         env:
           ZOE_TEST_PG_URL: postgresql://zoe:${{ env.CI_DB_PASSWORD }}@localhost:5432/zoe
           ZOE_REQUIRE_PG_TESTS: "1"
@@ -280,11 +284,15 @@ jobs:
           if ! psql -h localhost -U zoe -d zoe -tAc "SELECT 1 FROM pg_database WHERE datname = 'zoe_test_ci'" | grep -q 1; then
             psql -h localhost -U zoe -d zoe -c "CREATE DATABASE zoe_test_ci"
           fi
+          # a skip of ANY kind fails this step (ZOE_REQUIRE_PG_TESTS only covers a missing database / driver)
           PYTHONPATH="${{ github.workspace }}/services/zoe-data" pytest \
             -o faulthandler_timeout=240 \
             services/zoe-data/tests/test_voice_panel_delivery_postgres.py \
             -q -rs \
-            --override-ini="asyncio_mode=auto"
+            --override-ini="asyncio_mode=auto" | tee /tmp/pg-panel-queue.txt
+          rc=${PIPESTATUS[0]}
+          if grep -Eq "[0-9]+ skipped" /tmp/pg-panel-queue.txt; then echo "::error::PostgreSQL tests were SKIPPED - none may skip here"; exit 1; fi
+          exit "$rc"
         env:
           PGPASSWORD: ${{ env.CI_DB_PASSWORD }}
           ZOE_TEST_PG_URL: postgresql://zoe:${{ env.CI_DB_PASSWORD }}@localhost:5432/zoe_test_ci
