@@ -31,7 +31,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   `RequestRefused`, exit 7). After each case, in a `finally`, in this order: its memory capture is settled, its
   CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left, then its MEMORY is
   forgotten twice (the second removes 0) and the forget's users-row counts must show no row kept; the end of the run
-  lists every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
+  lists every minted id again (except an id never sent a single request, counted per id by the client: a case whose
+  marker cannot be written is sent nothing, cleanup included). A failure exits 5. A resume over results of another
+  sealed set is refused (exit 3).
 - **The live gate.** `live.LIVE_RUNS_OPEN` is True (opened 2026-12-22; False makes the real HTTP client refuse to be
   built, exit 6); the file
   `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every
@@ -79,6 +81,22 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   a problem and never changes the exit. A RECORD that could not be written (or closed) is the single exception: it may
   only RAISE the exit, to `worst(frozen, 5)` by rank (`record_not_written`), never lowering it, so a run with no
   trustworthy record never reports success; the NOT RECORDED line and the last total line carry that exit.
+- **A record write never replaces a decided outcome.** Every record a run's body writes goes through ONE guarded
+  writer (`runner._write_record`); a failure is kept as an `unrecorded` note in the totals record and adds 5 by rank
+  (a household halt stays 4). Every record write holds the file's lock (`runner._file_lock`, flock on a sibling
+  `.<name>.lock`, released on crash) across snapshot, write, close and rollback; no lock in `LOCK_TIMEOUT_S` =
+  `record_lock_timeout`, nothing written, never an unlocked write. A rewrite is temp file + fsync + rename, never an
+  in-place truncate. Score reads only
+  complete, newline-ended lines (`runner.complete_lines`) and counts what it ignores (only an empty line is silent).
+  A resume reads and rewrites under one lock. A failed directory fsync after a rename is a recorded problem
+  (`dir_fsync_failed`), not a failed write.
+- **Every stored field is shaped before it is rendered.** Results through `runner.normalise_record`, run totals
+  through `runner.normalise_totals`: a fixed vocabulary (codes, statuses, record kinds, error types, the known case
+  ids and covers), a type (counts, exits, flags, latencies) or, for the pass label only, a shape. A new field the
+  scorer reads gets its guard in the normaliser, and `tests/test_rendered_fields.py` proves it with a canary. A field
+  is declared NOT rendered only when planting other values in it leaves every output and the exit identical (after
+  normalising the `generated` stamp only); never by searching for a token. Two pending stops: SIGINT is
+  reported (`runner.PENDING_ORDER`; the arrival order cannot be observed).
 - **A stop is data, never thrown over a pending record.** A stop inside a cleanup step is returned with the result
   (`stop`), the interrupted step is run once more, the caller writes its result (with any halt) first, and the rank
   decides: 4 beats 130 / 143. The same in the preflight's cleanup and at the end of the run. Only a test's own
@@ -94,7 +112,7 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case
-  and the voice-harness lock per turn. `run --plan` prints these and sends nothing.
+  and the voice-harness lock per turn. `run --plan` prints these, reads each one once now (read-only) and says whether a run started now would be refused, would wait (and on what) or would start; it sends and creates nothing.
 
 ## Forbidden
 

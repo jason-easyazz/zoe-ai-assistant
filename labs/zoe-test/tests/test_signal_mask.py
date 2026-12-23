@@ -104,6 +104,50 @@ def test_negative_control_without_the_mask_the_halt_label_is_lost(tmp_path, wind
     assert rc != 4 and rec["exit"] != 4                           # the household-write halt's label is lost
 
 
+# ── two stops pending at once: SIGINT is reported, whatever the arrival order (runner.PENDING_ORDER) ──────────────
+
+def _pending(pid) -> set[int]:
+    """The process-wide pending signals of `pid`, read from /proc (ShdPnd: a kill() to the process lands there)."""
+    line = next(x for x in Path(f"/proc/{pid}/status").read_text().splitlines() if x.startswith("ShdPnd:"))
+    bits = int(line.split()[1], 16)
+    return {n for n in range(1, 65) if bits >> (n - 1) & 1}
+
+
+@pytest.mark.parametrize("window", ["finish-start", "case-halt"])
+@pytest.mark.parametrize("order", [(signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)],
+                         ids=["int-then-term", "term-then-int"])
+def test_two_pending_stops_report_sigint_whatever_the_order(tmp_path, window, order):
+    opts = ("--inject", "halt:HouseholdWriteSuspected:case") if window == "case-halt" else ()
+    pr = Proc(tmp_path / "w", "run", "--window-gate", window, *opts)
+    pr.at("window")
+    for sig in order:
+        pr.p.send_signal(sig)
+    deadline = time.monotonic() + 30
+    while not {signal.SIGINT, signal.SIGTERM} <= _pending(pr.p.pid):     # both held pending by the mask
+        assert time.monotonic() < deadline, "the two stops never showed as pending"
+        time.sleep(0.01)
+    pr.go("window")
+    rc, rec, last, _err = pr.done("run")
+    want = 4 if window == "case-halt" else 130                 # the halt still outranks; the stop is SIGINT's
+    assert rc == rec["exit"] == want and last.endswith(f"; exit {want}") and rec["stop"] == 130
+
+
+def test_the_two_pending_rule_is_fixed_and_a_reversed_order_would_be_seen(monkeypatch):
+    """In-process, no real signal: both pending -> 130 by PENDING_ORDER; the reversed order reports 143, so the real
+    tests above would go red (negative control)."""
+    both = {signal.SIGINT, signal.SIGTERM}
+    monkeypatch.setattr(signal, "sigpending", lambda: set(both))
+    monkeypatch.setattr(signal, "pthread_sigmask", lambda how, mask: set())
+    for _ in range(50):
+        st = runner.RunState()
+        st.mask_old = set()
+        assert runner._release(st) == 130 and st.stop == 130
+    monkeypatch.setattr(runner, "PENDING_ORDER", tuple(reversed(runner.PENDING_ORDER)))
+    st = runner.RunState()
+    st.mask_old = set()
+    assert runner._release(st) == 143
+
+
 # ── where pthread_sigmask is unavailable: today's behaviour, no crash ───────────────────────────────────────────────
 
 def test_without_pthread_sigmask_the_run_behaves_as_today(tmp_path, monkeypatch, capsys):

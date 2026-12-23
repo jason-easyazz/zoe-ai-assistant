@@ -102,7 +102,8 @@ def test_the_hand_written_generic_handlers_are_exactly_these():
     got = sorted(s["key"] for s in scan())
     assert got == sorted([
         ("runner.py", "run_case", 1), ("runner.py", "_run_cases", 1), ("runner.py", "cmd_run", 1),
-        ("runner.py", "_finish_step", 1), ("runner.py", "_Steps.run", 1), ("runner.py", "_end_of_run_cleanup", 1)]), got
+        ("runner.py", "_finish_step", 1), ("runner.py", "_Steps.run", 1), ("runner.py", "_end_of_run_cleanup", 1),
+        ("runner.py", "_write_record", 1)]), got
 
 
 # ── negative controls ─────────────────────────────────────────────────────────────────────────────────────────────

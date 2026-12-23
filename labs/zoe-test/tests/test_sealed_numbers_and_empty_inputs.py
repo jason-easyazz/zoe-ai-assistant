@@ -152,6 +152,14 @@ def test_control_the_summary_shape_still_imports(tmp_path):
     assert card["first_sound"]["medians"]["now/all"]["n"] == 32 and "| now/all | 32 | 3.51 | 2.697 |" in md
 
 
+def test_an_operator_condition_name_is_hashed_and_an_unknown_shape_dropped(tmp_path):
+    md, card = _score(tmp_path, BASE, first={"measured_at": "2026-12-21T14:23", "medians": {
+        "quillmere/chat": {"n": 3, "first_sound_s": 3.5, "first_audio_s": 3.0},
+        "now/quillmere": {"n": 4, "first_sound_s": 3.5, "first_audio_s": 3.0}}})
+    keys = list(card["first_sound"]["medians"])
+    assert keys == [f"{runner._hashed('cond', 'quillmere')}/chat"] and "quillmere" not in md
+
+
 @pytest.mark.parametrize("opt,payload", [
     ("--first-sound", {"results": [1, 2]}),
     ("--first-sound", {"summary": {"now/chat": {"p50": 3}}}),
@@ -242,3 +250,12 @@ def test_control_an_existing_empty_results_file_is_accepted(tmp_path):
     (runs / "results.jsonl").write_text("")
     rc, md, js = _score_runs(tmp_path, sealed, man, runs)
     assert rc == 0 and md.exists() and json.loads(js.read_text())["labels"] == []
+
+
+def test_a_voice_clip_kind_outside_the_clip_checks_vocabulary_reads_as_other(tmp_path):
+    p = tmp_path / "voice.json"
+    p.write_text(json.dumps({"created_at": "2026-12-21T14:23:00", "status": "fail", "clip_results": [
+        {"clip_id": "ab12cd", "verdict": "FAIL", "result": "fail", "kind": "stt-empty"},
+        {"clip_id": "ab12ce", "verdict": "FAIL", "result": "fail", "kind": "quillmere-said-hi"}]}))
+    got = {r["id"]: r["kind"] for r in runner.import_voice(p)["failures"]}
+    assert got == {"ab12cd": "stt-empty", "ab12ce": "other"}

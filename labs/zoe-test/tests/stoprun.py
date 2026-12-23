@@ -16,10 +16,11 @@
 --old-reraise  (a negative control only) the old rule: a stop returned by cleanup_user is raised at once.
 --window-gate NAME  a gate at the named masked window (runner._window: top-halt, case-halt, freeze, finish-start),
              once (`window-*`).
+--no-lock    (a negative control only) runner._file_lock does nothing: no record file is locked.
 --no-mask    (a negative control only) runner._block / runner._release do nothing: today's unmasked behaviour.
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
 --inject     `halt:<HaltRun subclass>:<preflight|case|cleanup|preflight_cleanup>` raises that halt there (the
-             preflight's first create; the case's first chat turn; every forget after the first chat turn; the first
+             preflight's first create, once it was sent; the case's first chat turn; every forget after the first chat turn; the first
              forget of the preflight's own cleanup), or `sysexit:<json value>` raises
              SystemExit(value) where the preflight runs.
 At exit it writes `<dir>/fake.json`: every request (route, made-up user), the minted ids, what was left for them.
@@ -82,6 +83,8 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
                 fired.append(1)
                 gate(d, "window")
         runner._window = window
+    if "--no-lock" in opts:
+        runner._file_lock = lambda path: contextlib.nullcontext()
     if "--no-mask" in opts:
         runner._block = lambda st: None
         runner._release = lambda st: None
@@ -214,8 +217,11 @@ def _inject(inject: str, state: dict) -> None:
     name, _, where = rest.partition(":")
     cls = _halts()[name]
     if where == "preflight":
+        real_create = live.Client.create_conversation
+
         def create(self, *a, **k):
-            raise cls()
+            real_create(self, *a, **k)               # the halt follows a request the service answered, as a real one
+            raise cls()                              # does (an id never sent anything is sent no cleanup either)
         live.Client.create_conversation = create
     elif where == "case":
         real_chat, fired = live.Client.chat, []
