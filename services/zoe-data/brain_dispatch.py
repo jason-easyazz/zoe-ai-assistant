@@ -1255,19 +1255,12 @@ def _truth_floor_check(message: str) -> Any:
 
 
 async def _truth_floor_reply(truth: Any, floor: Any, message: str, session_id: str, user_id: str, kwargs: dict[str, Any]) -> str:
-    """The truth floor's fixed refusal, recorded (law id + code only). A child-floor line rides along for a speaker that floor would
-    refuse: the turn's own hazard ask (``floor``), or a relay about the speaker's own hazard (``child_safety_floor.relayed_line``)."""
+    """The truth floor's fixed refusal, recorded (law id + code only). When the child safety floor ALSO applies to the turn (its own
+    check, unchanged: it reads the whole turn) and would refuse this speaker, its line follows the truth line (Law 1 is kept)."""
     import truth_floor
 
     truth_floor.record(truth)
     child = await _child_floor_reply(floor, user_id) if floor is not None else ""
-    if not child:
-        try:
-            import child_safety_floor
-
-            child = await child_safety_floor.relayed_line(message, session_id, user_id, dry=bool(kwargs.get("replay_isolation")))
-        except Exception:  # noqa: BLE001 - the refusal stands on its own; the brain is never asked
-            child = ""
     return f"{truth.reply} {child}" if child else truth.reply
 
 

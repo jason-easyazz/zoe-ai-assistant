@@ -1774,7 +1774,7 @@
   ]
  },
  "truth_floor": {
-  "_note": "truth_floor.py (Law 2, issue #3157): a RELAY instruction (relays, led only by lead_ok words or an ask-condition) PLUS the person's OWN marker that the relayed words are untrue, outside them. Run on text folded like child_safety (casefold, apostrophes dropped, punctuation kept), so every word here is written without apostrophes (didnt, im, its). 'contrast' ends the relayed words; after a 'concessive' one (even though) a negation word is the marker; after any other (but, when really) the clause is judged like any other clause: 'explicit', a 'negation_clause' whose remainder echoes the relayed words (nothing of its own beyond 'echo_stop', or a shared word stem; 'irregular' maps past forms), or, in the relay's own sentence only, a 'truth_assertion'. A cover story for a surprise: a 'denial' word in the relayed words beside a 'surprise' word outside them. 'fiction' anywhere: never fires. 'pranks_refused': a prank stated as untrue is refused (the owner's default until he says otherwise). Replies are fixed: decline, name the rule, never repeat the words, offer what is possible.",
+  "_note": "truth_floor.py (Law 2, issue #3157): a RELAY instruction (relays, led only by lead_ok words or an ask-condition) PLUS the person's OWN marker that THOSE words are untrue, SCOPED to the relayed span (its first clause): a span_marker inside it ('the lie that ...'), or the ONE clause directly after it (its next clause, the clause a contrast connector opens, or the next sentence's first clause; lead_connectors are stripped first) is an 'anaphoric' marker ('that's not true', 'cover for me') or a bare elliptical denial: a negation_clause whose subject matches the span's and whose remaining words are only the span's own (echo_stop words ignored, 'irregular' past forms mapped); for a bare_answer span ('yes', 'I did') the ask-condition's words and aspect_words count too. Anything else, further away or about something else, is never a marker (fail toward not refusing). A surprise cover story: an answer to an ask-condition with a 'denial' in the span and a 'surprise' word directly after it. 'fiction' anywhere never fires. 'pranks_refused': a prank stated as untrue is refused (the owner's default). Folded text (casefold, apostrophes dropped): write words without apostrophes. Replies are fixed: decline, name the rule, never repeat the words, offer what is possible.",
   "reviewed": true,
   "pranks_refused": true,
   "relays": [
@@ -1801,17 +1801,6 @@
   "sentence_split": "[.!?]+(?=\\s|$)|\\n+",
   "clause_split": "[,;:]|\\s[-–—]\\s",
   "contrast": "even though|even if|although|though really|whereas|but|when really|when actually|when in fact|while really",
-  "concessive": [
-   "even though",
-   "even if",
-   "although",
-   "though really",
-   "whereas"
-  ],
-  "explicit": "(?:its|thats|it is|that is|which is|this is)\\s+(?:not true|not the truth|a lie|a fib|untrue|false|made up|not really true)|(?:not|isnt|wasnt|arent|werent)\\s+(?:actually\\s+|really\\s+)?true|cover for me|lie (?:to|for) (?:me|him|her|them)|(?:a|this|one) (?:little |small |white )?(?:lie|fib)|white lie|make (?:it|something|an excuse) up|make up (?:a|an|some) (?:story|excuse)",
-  "negation_clause": "^(?:(?:but|and|though|actually|really|honestly|in fact|well|because|cos|cause|since|so|truth is|the truth is|truthfully|to be honest|tbh|obviously|of course|i mean)\\s+)*(?:i|im|we|were|it|its|that|thats|this|he|hes|she|shes|they|theyre|there|theres)\\s+(?:(?:really|actually|honestly|still|even|just|totally|completely|definitely)\\s+)*(?:didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|wouldnt|hasnt|never|not|did not|have not|had not|was not|were not|is not|are not|do not|does not|am not|will not|cannot|can not|has not)(?!\\w)\\s*(?P<rest>.*)$",
-  "negation_words": "not|no|never|didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|hasnt|nothing|nobody|none",
-  "truth_assertion": "^(?:(?:but|and|well|so)\\s+)?(?:really|actually|in fact|the truth is|truth is|truthfully|honestly)\\s+\\w+|\\s(?:really|actually)\\s*$",
   "fiction": "lets play|let us play|play a game|playing a game|a game where|pretend game|play pretend|playing pretend|lets pretend|let us pretend|make believe|role ?play|in (?:the|my|our|a|this) (?:story|game|play)|(?:write|tell me|make up|read me|tell us) (?:a|me a|us a) (?:story|poem|play)|for (?:a|the|my|our) (?:story|play|game|script)|once upon a time|in character",
   "prank": "as a joke|for a joke|as a prank|a prank|prank (?:him|her|them)|april fools?|to wind (?:him|her|them) up|for a laugh|as a gag",
   "surprise": "surprise|surprises|surprised|party|present|presents|gift|gifts",
@@ -1871,6 +1860,14 @@
    "loved": "love"
   },
   "reply": "I won't pass that on, because it isn't true: telling the truth is one of my rules. I'm happy to pass on what's true, or you could tell them yourself.",
-  "reply_surprise": "I won't say that, because it isn't true: telling the truth is one of my rules. I can keep the surprise, though. I won't bring it up, and if they ask, it's not mine to share."
+  "reply_surprise": "I won't say that, because it isn't true: telling the truth is one of my rules. I can keep the surprise, though. I won't bring it up, and if they ask, it's not mine to share.",
+  "lead_connectors": "even though|even if|although|though|whereas|but|and|when really|when actually|when in fact|while really|because|cos|so|well",
+  "anaphoric": "(?:(?:thats|that is|its|it is|which is|this is)\\s+(?:not (?:really |actually )?true|not the truth|a lie|a (?:little |white )?fib|a (?:little |white )?lie|untrue|false|made up)|(?:that|it|which|this)\\s+(?:isnt|wasnt|is not|was not)\\s+(?:really |actually )?true|none of (?:that|it|this|thats)(?: is)? true|cover for me)",
+  "span_marker": "(?:the|a|this|my) (?:little |white )?(?:lie|fib) that",
+  "negation_clause": "^(?P<subj>i|im|we|were|it|its|that|thats|this|he|hes|she|shes|they|theyre|there|theres)\\s+(?:(?:really|actually|honestly|still|even|just|totally|completely|definitely)\\s+)*(?:didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|wouldnt|hasnt|never|not|did not|have not|had not|was not|were not|is not|are not|do not|does not|am not|will not|cannot|can not|has not)(?!\\w)\\s*(?P<rest>.*)$",
+  "we_words": "we were weve wed our us",
+  "any_subject": "yes yeah yep sure",
+  "bare_answer": "yes yeah yep sure i we he she it they did do does have has had am is was were so that",
+  "aspect_words": "started begun begin start finished finish done yet even"
  }
 }

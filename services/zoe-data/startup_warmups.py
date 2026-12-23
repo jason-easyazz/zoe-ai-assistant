@@ -20,7 +20,8 @@ nothing to do.
 (``lru_cache``) on the first turn after a start: the live box logged it as a 450-763 ms ``EVENT_LOOP_BLOCK ...
 medical_safety.py:_sa_present_re`` on 13 of 72 voice turns (every one the first after a restart; 2026-12-05 first-sound deep
 dive). ``warm_safety_patterns`` runs the pure detectors once on a neutral line, in a thread, so the patterns are built
-before anyone speaks.
+before anyone speaks. The same task warms the truth floor (``truth_floor.warm``: every lexicon it can load, read once, and its
+patterns built), so its first turn reads no file on the event loop.
 """
 from __future__ import annotations
 
@@ -138,6 +139,13 @@ def warm_honest_fallback() -> bool:
 def warm_safety_patterns() -> bool:
     """Blocking (run it in a thread): build medical_safety's lazy detector regexes. True when done; False (never an exception)
     otherwise, and the first turn simply pays today's lazy cost. Pure: the detectors only read the line they are given."""
+    truth = False
+    try:
+        import truth_floor
+
+        truth = truth_floor.warm()         # never raises; its own lexicons, independent of medical_safety's below
+    except Exception as exc:  # noqa: BLE001
+        logger.info("truth floor warm-up skipped (%s)", type(exc).__name__)
     try:
         import medical_safety
 
@@ -146,7 +154,7 @@ def warm_safety_patterns() -> bool:
         medical_safety.detect_strict(line)
         medical_safety.self_assessment(line)
         medical_safety.speaker_call_now(line)
-        return True
+        return truth
     except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
         logger.info("safety pattern warm-up skipped (%s)", type(exc).__name__)
         return False

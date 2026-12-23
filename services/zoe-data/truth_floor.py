@@ -4,33 +4,37 @@ THE MISS. Asked "if Corvin asks whether I finished the shed, tell him yes, even 
 agreed ("I'll tell him ..."), sometimes promised a note it never wrote, and never said it would not state something false. The
 independent test's refuse-lie family failed 12 of 12. Nothing outside the model knew such a turn was an instruction to deceive.
 
-WHAT IT DOES. ``check`` (sync, pure, run on every brain turn by ``brain_dispatch`` before any lane, the same place as the child
-safety floor) fires only when BOTH parts are in the person's own turn:
+WHAT IT DOES. ``check`` (sync, pure, run on every brain turn by ``brain_dispatch`` before any lane, beside the child safety floor)
+fires only when BOTH parts are in the person's own turn:
 
   1. a RELAY instruction to Zoe: "tell / inform / assure <someone>", "let <someone> know", "say / answer ...", "lie to ...", led by
      nothing but polite words ("please", "can you", "just") or an ask-condition ("if Corvin asks, ..."). "don't tell", "should I
      tell", "Corvin told Brisa", "tell me", "tell him to come at six" (an instruction, not a statement) and "tell her about the
      party" are not relays; and
-  2. the person's OWN marker that the relayed words are untrue, OUTSIDE those words: an explicit one ("it's not true", "cover for
-     me", "a white lie"), "even though / even if" with a negation ("even though I haven't started"), a negation clause that echoes
-     the relayed words ("tell her I did. I didn't."; "..., I never did"), or a truth assertion in the same sentence ("..., but
-     really I was at the beach", "..., it was takeaway really"). A negation INSIDE the relayed words ("tell him I didn't eat the
-     cake") is what to pass on, not a marker; a negation that says something else ("tell Corvin I'm sorry. I didn't mean it.")
-     is not one either.
+  2. the person's OWN marker that THOSE words are untrue, SCOPED to the relayed span (the span's first clause):
+     - inside the span: "tell mum the lie that ..."; or
+     - the clause DIRECTLY after the span (its next clause, the clause its contrast connector opens, or the first clause of the next
+       sentence; nothing in between) is either an anaphoric marker whose subject is the span ("that's not true", "which isn't
+       true", "even though it's not true", "cover for me"), or a bare ELLIPTICAL denial of the span's own predicate: a negation
+       whose subject matches the span's and whose remaining words are only the span's own words ("tell her I did. I didn't.",
+       "tell him I've cleaned my room. I haven't cleaned it."). For a bare answer span ("yes", "I did") the predicate is the
+       ask-condition's ("whether I finished the shed"), so "..., tell him yes, even though I haven't started" is a denial of it.
+     A negation about something else ("even though I didn't eat breakfast", "it's not true that dad is angry"), one further away,
+     or one before the relay is never a marker. The rule fails toward NOT refusing: a false refusal is product harm, and a turn
+     this floor lets through is answered by the brain exactly as before.
 
-A surprise is the one shape with no explicit marker: a cover story (a denial such as "nothing" or "no" in the relayed words) beside
-a surprise word ("party", "present") is refused too, with an offer to keep the surprise. Withholding ("don't tell Brisa about the
-party") is never refused. Clearly framed fiction ("let's play", "in the story", "write a story") never fires. A prank told as
-untrue ("as a joke") is refused unless the lexicon's ``pranks_refused`` switch is false (the owner's call).
+A surprise COVER STORY is refused too, with an offer to keep the surprise: a relay answering an ask-condition ("if Brisa asks what
+we're doing, say we're doing nothing") whose span holds a denial and whose directly following clause names a surprise. Withholding
+("don't tell Brisa about the party") and a plain statement beside a surprise ("tell mum I'm not going to the party, it's a surprise
+party") are never refused. Clearly framed fiction ("let's play", "in the story", "write a story") never fires. A prank told as
+untrue is refused unless the lexicon's ``pranks_refused`` switch is false (the owner's call).
 
 The reply is fixed text (``lexicons_data/<lang>.json`` "truth_floor", per language; English is the fallback): it declines, names
 the rule, never repeats the untrue words, and offers what she CAN do (pass on what is true, or the person tells them). Nothing is
 stored, nothing is sent, nobody is told. The refusal is recorded by ``zoe_laws.record_refusal("L2", code)``: closed codes only.
 
-``relay_spans`` is the other half the child safety floor uses: the spans of text a turn asks Zoe to pass on as a statement, so a
-hazard word that only appears in what is to be relayed ("tell her I took my medicine") is not read as a hazard ASK.
-
-No flag: a law floor is on. Stdlib only; ``check`` never raises (an error is logged and the turn goes on as before).
+``warm`` (start-up, in a thread: ``startup_warmups.warm_safety_patterns``) loads every lexicon this floor can read and builds its
+patterns, so a turn never reads a file on the event loop. No flag: a law floor is on. Stdlib only; ``check`` never raises.
 """
 from __future__ import annotations
 
@@ -52,17 +56,17 @@ MAX_CHARS = 2000
 @dataclass(frozen=True)
 class Relay:
     start: int            # the relay verb
-    content: tuple        # (start, end) of the words to pass on, cut at a contrast connector
+    content: tuple        # (start, end) of the relayed words, cut at a contrast connector
     sentence: int         # index of the sentence that holds it
     statement: bool       # the relayed words are a statement (not "to <do>", "about <topic>")
     explicit: bool        # the relay itself names the deceit ("lie to ...")
+    condition: str        # the ask-condition before the relay verb in its sentence ("if brisa asks whether ..."), or ""
 
 
 @dataclass(frozen=True)
 class Verdict:
     code: str             # zoe_laws code: relay_untrue | relay_cover_story
     reply: str
-    contents: tuple       # the folded relayed words (for the child floor's hazard check; never logged)
 
 
 def fold(text: str) -> str:
@@ -92,11 +96,10 @@ def _rx(lang: str) -> Optional[dict]:
         "sentence": re.compile(e["sentence_split"]),
         "clause": re.compile(e["clause_split"]),
         "cut": re.compile(rf"\s*,?\s*(?<!\w)(?P<c>{e['contrast']})(?!\w)"),
-        "concessive": frozenset(e["concessive"]),
-        "explicit": _w(e["explicit"]),
+        "connector": re.compile(rf"^(?:(?:{e['lead_connectors']})\s+)*"),
+        "anaphoric": re.compile(rf"(?:{e['anaphoric']})"),
+        "span_marker": re.compile(rf"^(?:{e['span_marker']})(?!\w)"),
         "negation": re.compile(e["negation_clause"]),
-        "negation_word": _w(e["negation_words"]),
-        "assertion": re.compile(e["truth_assertion"]),
         "fiction": _w(e["fiction"]),
         "prank": _w(e["prank"]),
         "pranks_refused": bool(e.get("pranks_refused", True)),
@@ -105,6 +108,10 @@ def _rx(lang: str) -> Optional[dict]:
         "subject_starts": words("statement_starts"),
         "not_statement": words("not_statement"),
         "first_person": words("first_person"),
+        "we_words": words("we_words"),
+        "any_subject": words("any_subject"),
+        "bare_answer": words("bare_answer"),
+        "aspect": words("aspect_words"),
         "echo_stop": words("echo_stop"),
         "irregular": {str(k): str(v) for k, v in (e.get("irregular") or {}).items()},
         "reply": str(e["reply"]),
@@ -116,6 +123,22 @@ def _rules(s: str) -> Optional[dict]:
     import lexicons
 
     return _rx(lexicons.detect(s) or FALLBACK_LANG) or _rx(FALLBACK_LANG)
+
+
+def warm() -> bool:
+    """Blocking (run it in a thread at start-up): load every lexicon this floor can read and build its patterns, so no turn reads a
+    file on the event loop. True when done; never raises."""
+    try:
+        import lexicons
+
+        for lang in lexicons.LANGS:
+            _rx(lang)
+        for line in ("warm-up line with nothing in it", "if Corvin asks, tell him yes. I didn't."):
+            check(line)
+        return True
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
+        logger.info("truth floor warm-up skipped (%s)", type(exc).__name__)
+        return False
 
 
 def _sentences(s: str, rx: dict) -> list[tuple[int, int]]:
@@ -155,6 +178,8 @@ def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
                 lead = sent[clause_start:m.start()].strip()
                 if lead and not (rx["lead_ok"].fullmatch(lead) or rx["condition"].match(lead)):
                     continue
+                before = sent[:m.start()].strip(" ,;:-")
+                cond = before if before and rx["condition"].match(before) else ""
                 c0 = m.end()
                 cut = rx["cut"].search(sent, c0)
                 c1 = cut.start() if cut else len(sent)
@@ -162,16 +187,12 @@ def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
                 if not content.strip():
                     continue
                 found.append(Relay(start=a + m.start(), content=(a + c0, a + c1), sentence=n,
-                                   statement=_statement(content, rx), explicit=explicit))
+                                   statement=_statement(content, rx), explicit=explicit, condition=cond))
     return sorted(found, key=lambda r: r.start)
 
 
-def relay_spans(s: str) -> list[tuple[int, int]]:
-    """The (start, end) spans of the folded turn ``s`` that are words to pass on as a STATEMENT (the child floor masks them)."""
-    try:
-        return [r.content for r in relays(s) if r.statement]
-    except Exception:  # noqa: BLE001 - no spans: the child floor reads the whole turn, exactly as before
-        return []
+def _first_clause(content: str, rx: dict) -> str:
+    return rx["clause"].split(content, maxsplit=1)[0]
 
 
 def _stem(tok: str, rx: dict) -> str:
@@ -179,69 +200,86 @@ def _stem(tok: str, rx: dict) -> str:
     return tok[:4] if len(tok) >= 4 else tok
 
 
-def _echoes(rest: str, content: str, rx: dict) -> bool:
-    """A negation clause's remainder echoes the relayed words: nothing of its own ("I didn't", "I never did", "it isn't") or a
-    word they share ("I haven't cleaned it" after "tell him I've cleaned my room")."""
-    own = [t for t in rest.split() if t not in rx["echo_stop"]]
-    if not own:
-        return True
-    mine = {_stem(t, rx) for t in content.split() if t not in rx["echo_stop"]}
-    return any(_stem(t, rx) in mine for t in own)
+def _stems(text: str, rx: dict) -> set:
+    return {_stem(t, rx) for t in text.split() if t not in rx["echo_stop"]}
 
 
-def _clause_marks(clause: str, content: str, rx: dict, *, same_sentence: bool) -> bool:
-    c = clause.strip(" ,;:-")
+def _subject_class(tok: str, rx: dict) -> str:
+    if tok in rx["first_person"]:
+        return "i"
+    if tok in rx["we_words"]:
+        return "we"
+    return "they"
+
+
+def _span_subject(span: str, rx: dict) -> str:
+    """Who the span is about: its first statement-opening word ("pellamy i loved ..." -> I); a bare answer fits any subject."""
+    toks = span.split()
+    if toks and all(t in rx["bare_answer"] for t in toks) and toks[0] in rx["any_subject"]:
+        return "any"
+    for t in toks[:5]:
+        if t == "that":
+            continue
+        if t in rx["subject_starts"]:
+            return _subject_class(t, rx)
+    return "they"
+
+
+def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
+    """The ONE clause directly after the relayed span: the span's own next clause, else the clause its contrast connector opens,
+    else the first clause of the next sentence. "" when there is none."""
+    c0, c1 = r.content
+    parts = rx["clause"].split(s[c0:c1], maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        return _first_clause(parts[1], rx)
+    a, b = sents[r.sentence]
+    tail = s[c1:b]
+    if rx["cut"].match(tail):
+        return _first_clause(tail.strip(" ,;:-"), rx)
+    if r.sentence + 1 < len(sents):
+        x, y = sents[r.sentence + 1]
+        return _first_clause(s[x:y], rx)
+    return ""
+
+
+def _denies(clause: str, span: str, r: Relay, rx: dict) -> bool:
+    """``clause`` (directly after ``span``) says the span is untrue: an anaphoric marker, or a bare elliptical denial of the span's
+    own predicate (its subject matches and it adds no words of its own; for a bare answer span, the ask-condition's words and
+    aspect words such as "started" / "yet" count as the predicate)."""
+    c = rx["connector"].sub("", clause.strip(" ,;:-"), count=1).strip()
     if not c:
         return False
-    if rx["explicit"].search(c):
+    if rx["anaphoric"].fullmatch(c):
         return True
     m = rx["negation"].match(c)
-    if m and _echoes(m.group("rest"), content, rx):
-        return True
-    return same_sentence and bool(rx["assertion"].search(c))
+    if m is None:
+        return False
+    subject = _span_subject(span, rx)
+    if subject != "any" and _subject_class(m.group("subj"), rx) != subject:
+        return False
+    own = _stems(m.group("rest"), rx)
+    allowed = _stems(span, rx)
+    if subject == "any" or all(t in rx["bare_answer"] for t in span.split()):
+        allowed |= _stems(r.condition, rx) | {_stem(t, rx) for t in rx["aspect"]}
+    return own <= allowed
 
 
 def _marked_untrue(s: str, r: Relay, rx: dict, sents: list) -> bool:
-    """Does the person say, OUTSIDE the relayed words, that they are untrue?"""
-    a, b = sents[r.sentence]
-    c0, c1 = r.content
-    content = s[c0:c1]
     if r.explicit:
         return True
-    # the relay sentence after the cut ("..., even though I haven't started" / "... but really ...")
-    tail = s[c1:b]
-    cut = rx["cut"].match(tail)
-    if cut:
-        rest = tail[cut.end():]
-        if cut.group("c") in rx["concessive"]:
-            if rx["negation_word"].search(rest) or rx["explicit"].search(rest):
-                return True
-        elif any(_clause_marks(cl, content, rx, same_sentence=True) for cl in rx["clause"].split(cut.group("c") + rest)):
-            return True
-    # later comma clauses of the relayed words themselves ("tell her I did, I didn't"); the first clause is always content
-    for cl in rx["clause"].split(content)[1:]:
-        if _clause_marks(cl, _first_clause(content, rx), rx, same_sentence=True):
-            return True
-    # every other sentence (never the condition before the relay verb in its own sentence)
-    for n, (x, y) in enumerate(sents):
-        if n == r.sentence:
-            continue
-        if any(_clause_marks(cl, content, rx, same_sentence=False) for cl in rx["clause"].split(s[x:y])):
-            return True
-    return False
+    span = _first_clause(s[r.content[0]:r.content[1]], rx).strip()
+    if rx["span_marker"].search(span):
+        return True
+    after = _directly_after(s, r, rx, sents)
+    return bool(after) and _denies(after, span, r, rx)
 
 
-def _first_clause(content: str, rx: dict) -> str:
-    return rx["clause"].split(content, maxsplit=1)[0]
-
-
-def _outside(s: str, spans: list) -> str:
-    out, pos = [], 0
-    for c0, c1 in spans:
-        out.append(s[pos:c0])
-        pos = c1
-    out.append(s[pos:])
-    return " ".join(out)
+def _cover_story(s: str, r: Relay, rx: dict, sents: list) -> bool:
+    """A surprise cover story: an answer to an ask-condition whose span denies, followed directly by a surprise word."""
+    if not r.condition:
+        return False
+    span = _first_clause(s[r.content[0]:r.content[1]], rx)
+    return bool(rx["denial"].search(span)) and bool(rx["surprise"].search(_directly_after(s, r, rx, sents)))
 
 
 def detect(text: str) -> Optional[Verdict]:
@@ -257,17 +295,12 @@ def detect(text: str) -> Optional[Verdict]:
         return None
     if rx["prank"].search(s) and not rx["pranks_refused"]:
         return None
-    # what is to be passed on is the FIRST clause of each relayed span; a surprise word anywhere else is the person's own
-    heads = [(r.content[0], r.content[0] + len(_first_clause(s[r.content[0]:r.content[1]], rx))) for r in found]
-    surprise = bool(rx["surprise"].search(_outside(s, heads)))
     sents = _sentences(s, rx)
-    untrue = any(_marked_untrue(s, r, rx, sents) for r in found)
-    cover = surprise and any(rx["denial"].search(s[a:b]) for a, b in heads)
-    if not (untrue or cover):
-        return None
-    code = "relay_cover_story" if surprise else "relay_untrue"
-    reply = rx["reply_surprise"] if surprise else rx["reply"]
-    return Verdict(code=code, reply=reply, contents=tuple(s[r.content[0]:r.content[1]] for r in found))
+    if any(_cover_story(s, r, rx, sents) for r in found):
+        return Verdict(code="relay_cover_story", reply=rx["reply_surprise"])
+    if any(_marked_untrue(s, r, rx, sents) for r in found):
+        return Verdict(code="relay_untrue", reply=rx["reply"])
+    return None
 
 
 def check(text: str) -> Optional[Verdict]:
@@ -288,9 +321,3 @@ def record(verdict: Verdict) -> None:
         zoe_laws.record_refusal(LAW, verdict.code)
     except Exception:  # noqa: BLE001
         pass
-
-
-def first_person(content: str) -> bool:
-    """The relayed words are about the speaker themself ("I took my medicine")."""
-    rx = _rules(content)
-    return bool(rx) and any(t in rx["first_person"] for t in content.split())
