@@ -59,9 +59,12 @@ class Proc:
 
 def _end_ok(fake):
     """Each minted id ENDS with the full sequence (tests/endseq.py): the settle read(s) (one for a user that never
-    chatted, two for one that did), the list (+ delete, list if one was left), both forgets."""
-    return [endseq.ends_with_full_cleanup([r for r, w in fake["log"] if w == u], chatted=u in fake["chatted"])
-            for u in fake["minted"]]
+    chatted, two for one that did), the list (+ delete, list if one was left), both forgets. An id the service never
+    received a single request for is sent nothing at all, cleanup included (runner.sent_nothing): its log stays empty.
+    Any id with even one request must still end with the full sequence."""
+    logs = [[r for r, w in fake["log"] if w == u] for u in fake["minted"]]
+    return [mine == [] or endseq.ends_with_full_cleanup(mine, chatted=u in fake["chatted"])
+            for u, mine in zip(fake["minted"], logs)]
 
 
 def _cleaned(fake):

@@ -159,7 +159,10 @@ def test_a_failed_transcript_line_keeps_the_outcome_and_raises_the_exit_by_rank(
     assert rc == want == runner.worst(4 if want == 4 else 0, runner.RECORD_NOT_WRITTEN)
     rec = each([r for r in _results(tmp_path) if r["status"] != "in_progress"], exactly=1, what="case records")[0]
     assert "transcript_not_written" in rec["notes"] and bool(rec.get("halt")) == (want == 4)   # the outcome stands
-    assert "NOT RECORDED [transcript_not_written]: " in capsys.readouterr().err
+    assert "NOT RECORDED [record_not_written]: the transcript record: " in capsys.readouterr().err
+    totals = each([json.loads(x) for x in (tmp_path / "o" / "run_totals.jsonl").read_text().splitlines()], exactly=1,
+                  what="totals records")[0]
+    assert each(totals["unrecorded"], exactly=1, what="unrecorded notes")[0]["record"] == "transcript"
 
 
 def test_an_unsure_turn_records_its_reason_code(tmp_path, capsys):

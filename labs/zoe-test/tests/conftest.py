@@ -28,6 +28,7 @@ class RealNetworkInTest(BaseException):
 
 
 REAL_WAIT_FOR_QUIET, REAL_LANE_LOCK, REAL_TURN_GUARD = live.wait_for_quiet, live.lane_lock, live.turn_guard
+REAL_QUIET_NOW = live.quiet_now
 REAL_REQ = live.Client._req
 
 
@@ -81,6 +82,7 @@ def _never_the_real_box(monkeypatch, tmp_path):
     monkeypatch.setattr(live, "OFF_SWITCH", tmp_path / "zoe-test-LIVE_OFF")
     monkeypatch.setattr(live, "DEFAULT_PROBES", {k: _real_box(k) for k in live.DEFAULT_PROBES})
     monkeypatch.setattr(live, "wait_for_quiet", lambda log=print, probes=None: True)
+    monkeypatch.setattr(live, "quiet_now", lambda probes=None: None)    # `run --plan` reads no box (REAL_QUIET_NOW)
     monkeypatch.setattr(live, "lane_lock", contextlib.nullcontext)
     monkeypatch.setattr(live, "turn_guard", contextlib.nullcontext)
     monkeypatch.setattr(live.time, "sleep", lambda s: None)        # a real client's polling sleeps (drain, settle)
