@@ -61,7 +61,7 @@ jobs:
   checks:
     needs: [changes]
     runs-on: ubuntu-latest
-    # Healthy ~3 min; the pytest step budgets below sum to 20.
+    # Healthy ~3 min; the pytest step budgets below sum to 25.
     timeout-minutes: 30
 
     env:
@@ -266,6 +266,28 @@ jobs:
             --override-ini="asyncio_mode=auto"
         env:
           ZOE_TEST_PG_URL: postgresql://zoe:${{ env.CI_DB_PASSWORD }}@localhost:5432/zoe
+          ZOE_REQUIRE_PG_TESTS: "1"
+
+      # The panel action queue's read / acknowledgement rules (who may be served or ack which mailbox, the voice panel mark,
+      # newest-wins before the limit) only run on REAL PostgreSQL. The file creates and drops a schema per test and refuses
+      # any database whose name lacks "test" or "scratch", so this step gives it a database of its own (zoe_test_ci) on the
+      # same service container. Not ci_safe (needs the database); ZOE_REQUIRE_PG_TESTS makes a skip a FAILURE here.
+      - name: Panel action queue rules on CI PostgreSQL
+        if: ${{ !cancelled() && steps.alembic.outcome == 'success' && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          pip install --quiet asyncpg
+          if ! psql -h localhost -U zoe -d zoe -tAc "SELECT 1 FROM pg_database WHERE datname = 'zoe_test_ci'" | grep -q 1; then
+            psql -h localhost -U zoe -d zoe -c "CREATE DATABASE zoe_test_ci"
+          fi
+          PYTHONPATH="${{ github.workspace }}/services/zoe-data" pytest \
+            -o faulthandler_timeout=240 \
+            services/zoe-data/tests/test_voice_panel_delivery_postgres.py \
+            -q -rs \
+            --override-ini="asyncio_mode=auto"
+        env:
+          PGPASSWORD: ${{ env.CI_DB_PASSWORD }}
+          ZOE_TEST_PG_URL: postgresql://zoe:${{ env.CI_DB_PASSWORD }}@localhost:5432/zoe_test_ci
           ZOE_REQUIRE_PG_TESTS: "1"
 
   # zoe-auth's full suite on PYTHON 3.11, the interpreter its container runs (services/zoe-auth/Dockerfile FROM).

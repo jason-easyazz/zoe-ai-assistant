@@ -57,13 +57,19 @@ class _PanelSessionDb:
     an upsert did (or did not) happen, and inspect the emitted SQL/params.
     """
 
-    def __init__(self, session_owner):
+    def __init__(self, session_owner, panel_at=None):
         self._session_owner = session_owner
+        self._panel_at = panel_at            # (panel_id, ip) of the registered panel row, for the address proof
         self.writes = []
+        self.selects = []
         self.commits = 0
 
     async def execute(self, sql, params=()):
         head = sql.strip().upper()
+        if "FROM PANELS" in head and "IP_ADDRESS = ?" in head:
+            return _Cursor(row={"one": 1} if self._panel_at and tuple(params[:2]) == self._panel_at else None)
+        if "FROM UI_ACTIONS" in head and head.startswith(("SELECT", "WITH")):
+            self.selects.append((sql, params))
         if head.startswith("SELECT") and "FROM UI_PANEL_SESSIONS" in head:
             row = self._session_owner
             if row is not None and "owner_stale" not in row:
@@ -434,3 +440,32 @@ async def test_guest_cannot_use_sensitive_ui_action_type():
 
     assert await can_use_ui_action(None, GUEST, "navigate") is True
     assert await can_use_ui_action(None, GUEST, "panel_navigate") is True
+
+
+
+class _KioskReq:
+    """The touch page's request behind nginx: the TCP peer is the proxy, X-Real-IP the panel's address."""
+
+    def __init__(self, ip):
+        import types as _t
+
+        self.client = _t.SimpleNamespace(host="127.0.0.1")
+        self.headers = {"x-real-ip": ip}
+        self.cookies = {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ip,proven", [("10.0.0.5", True), ("10.0.0.99", False)], ids=["registered-address", "elsewhere"])
+async def test_the_touch_page_as_a_guest_is_the_proven_panel_from_its_registered_address(monkeypatch, ip, proven):
+    """The kiosk polls as a bare guest; from the panel's REGISTERED address (the trusted-proxy X-Real-IP matched to the panel
+    row) it is the proven panel and is served the rows addressed to the panel - guest rows included - so it never goes blank.
+    The same guest from anywhere else is served only its own identity's rows: none."""
+    monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
+    db = _PanelSessionDb(session_owner={"user_id": "guest"}, panel_at=("zoe-touch-pi", "10.0.0.5"))
+    await ui_actions.get_pending_ui_actions(panel_id="zoe-touch-pi", limit=10, user=GUEST, db=db, request=_KioskReq(ip))
+    sql, params = db.selects[-1]
+    assert len(db.selects) == 1
+    if proven:
+        assert "user_id = 'guest'" in sql and params[:2] == ("zoe-touch-pi", "guest")       # its mailbox + its guest rows
+    else:
+        assert "user_id = 'guest'" not in sql and params[:2] == ("zoe-touch-pi", "")         # nobody's rows

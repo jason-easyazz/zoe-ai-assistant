@@ -457,6 +457,7 @@ _STEP_BUDGET_MIN = {
     ("zoe-auth", "Lane — zoe-auth (full)"): 5,
     ("checks", "People MemPalace integration cleanup"): 5,
     ("checks", "People graph invariants on CI PostgreSQL"): 5,
+    ("checks", "Panel action queue rules on CI PostgreSQL"): 5,
     ("collect", "Collect — zoe-data (ci_safe), full selection"): 5,
     ("collect", "Collect — tests/unit (ci_safe), full selection"): 5,
     ("zoe-data-py312", "Lane — zoe-data (ci_safe) on Python 3.12"): 40,

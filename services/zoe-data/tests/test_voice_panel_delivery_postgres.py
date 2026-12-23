@@ -738,3 +738,68 @@ def test_named_a_guest_elsewhere_gets_no_guest_row_and_the_real_panel_gets_both(
     assert _read(w, GUEST, ELSEWHERE) == set()
     assert w.ack(ids["guest_p1"], GUEST, P1, ELSEWHERE)["status"] == "already_acked"
     assert {ids["guest_p1"], ids["marked_in"]} <= _read(w, GUEST, KIOSK(P1))          # the panel itself: both
+
+
+# -- the touch page itself: it polls from the panel's REGISTERED ADDRESS, so it is the proven panel and never goes blank -------
+# The address reaches the check only through the trusted-proxy header: panel_principal.trusted_client_ip takes X-Real-IP only
+# when the TCP peer is one of our proxies (ZOE_TRUSTED_PROXY_NETS: loopback + the docker range by default), and
+# request_is_this_panel matches it against that panel's active panels.ip_address (never over the public tunnel).
+
+def test_named_the_touch_page_signed_in_by_pin_gets_the_members_and_the_guest_rows(world):
+    w = world
+    ids = _seed_matrix(w)                                                # HOLDER signed in (fresh) at P1
+    got = _read(w, _MEMBER(HOLDER), KIOSK(P1))
+    assert {ids["own"], ids["guest_p1"], ids["marked_in"]} == got & set(ids.values()), got
+
+
+def test_named_the_touch_page_as_a_bare_guest_gets_the_guest_rows_addressed_to_it(world):
+    w = world
+    async def no_signed_in_member():
+        async with w.ctx() as db:
+            await db.execute("DELETE FROM ui_panel_sessions WHERE panel_id = ?", (P1,))
+            await db.commit()
+    w.run(no_signed_in_member())                                         # an unclaimed panel: the kiosk polls as a bare guest
+    ids = _seed_matrix(w)
+    got = _read(w, GUEST, KIOSK(P1))
+    assert got & set(ids.values()) == {ids["guest_p1"], ids["marked_in"]}, got   # not blank: its guest rows and the mark
+    assert _read(w, GUEST, None) == set() and _read(w, GUEST, ELSEWHERE) == set()  # the same guest, unproven: nothing
+
+
+# -- negative controls, as tests: the pre-fix decisions, written out, select exactly the cells the matrix forbids ------------
+
+async def _old_selects(w, row_id, panel, owner):
+    """The pre-fix served-rows predicate for a caller that does not prove it is the panel: the panel's MAILBOX (not the
+    caller's own identity) - ``panel_id = ? AND user_id = <mailbox>``."""
+    async with w.ctx() as db:
+        cur = await db.execute("SELECT id FROM ui_actions WHERE id = ? AND panel_id = ? AND user_id = ?", (row_id, panel, owner))
+        return (await cur.fetchone()) is not None
+
+
+def test_negative_control_blocker_1_the_old_mailbox_choice_lets_a_bound_member_ack_the_signed_in_members_row(world):
+    w = world
+    ids = _seed_matrix(w)
+
+    async def old_mailbox_for(user):
+        async with w.ctx() as db:
+            return await ui_actions._poll_mailbox(db, user, P1)          # the old choice: the panel session's user
+
+    mailbox = w.run(old_mailbox_for(_MEMBER(CHILD)))
+    assert mailbox == HOLDER                                             # chosen ON CHILD'S BEHALF
+    assert w.run(_old_selects(w, ids["own"], P1, mailbox))               # old rule: CHILD reaches HOLDER's row ...
+    assert w.ack(ids["own"], _MEMBER(CHILD), P1, ELSEWHERE)["status"] == "already_acked"   # ... the new rule refuses it
+
+
+def test_negative_control_blocker_2_the_old_guest_mailbox_serves_an_unproven_guest(world):
+    w = world
+    w.run(_age_session(w, 3600))
+    ids = _seed_matrix(w)
+
+    async def old_mailbox_for(user):
+        async with w.ctx() as db:
+            return await ui_actions._poll_mailbox(db, user, P1)          # the old choice for a guest: the shared "guest"
+
+    mailbox = w.run(old_mailbox_for(GUEST))
+    assert mailbox == "guest"
+    assert w.run(_old_selects(w, ids["guest_p1"], P1, mailbox))          # old rule: any guest naming P1 drains it ...
+    assert ids["guest_p1"] not in _read(w, GUEST, ELSEWHERE)             # ... the new rule serves it nothing
+    assert w.ack(ids["guest_p1"], GUEST, P1, ELSEWHERE)["status"] == "already_acked"
