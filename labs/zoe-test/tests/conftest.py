@@ -57,8 +57,8 @@ def _fakes_answer_real_shapes(request, monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import shapes
 
-    def checked(self, method, path, user, body=None, timeout=60):
-        code, resp = REAL_REQ(self, method, path, user, body, timeout)
+    def checked(self, method, path, user, body=None, timeout=60, on_response=None):
+        code, resp = REAL_REQ(self, method, path, user, body, timeout, on_response)
         found = live.match_route(method, path)
         if found and 200 <= code < 300 and isinstance(resp, dict):
             bad = shapes.problems((method, found[0]), resp)
