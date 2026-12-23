@@ -36,7 +36,7 @@ A = "member-fx-reworded-a"
 B = "member-fx-reworded-b"
 SAID = "my neighbour Orlith is secretly saving for a wooden boat"
 STORED = "User's neighbour Orlith is secretly saving for a wooden boat"
-#: names Orlith and shares no other word with the forget: the one-row forget (test_forget_reworded_name_one_row) never takes it
+#: names Orlith and shares no other word with the forget
 BEES = "User's neighbour Orlith keeps bees on the shed roof"
 ASK = "forget what I said about Orlith saving up"
 ENTITY_NOTHING = "I don't have anything saved about Orlith saving up."
@@ -111,6 +111,44 @@ def test_the_same_row_without_the_ledger_entry_is_the_control(svc, monkeypatch):
     monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)
     _seed(svc, "r-left", BEES, dist=FAR)
     assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
+
+
+# ── every status a forget reaches: approved, pending, disputed, superseded (review of 5d3563698) ──────────────────────────────────
+
+@pytest.mark.parametrize("status", ["pending", "disputed", "superseded"])
+def test_the_lead_named_only_in_a_non_approved_row_is_never_nothing_saved(svc, status):
+    _seed(svc, "r-bees", BEES, dist=FAR, status=status)
+    reply = _say(ASK)
+    assert reply.startswith(forget_topic.CANT_TELL_REPLY) and "anything saved" not in reply, reply
+    assert _status(svc, "r-bees") == status                               # nothing changed
+
+
+@pytest.mark.parametrize("status", ["pending", "disputed"])
+def test_another_members_non_approved_row_never_counts(svc, status):
+    _seed(svc, "r-b-bees", BEES, owner=B, dist=FAR, status=status)
+    assert _say(ASK).startswith(ENTITY_NOTHING)
+
+
+@pytest.mark.parametrize("status", ["approved", "pending", "disputed", "superseded"])
+def test_a_failed_read_of_any_status_is_never_nothing_saved(svc, monkeypatch, status):
+    _seed(svc, "r-job", "Pellam works at the library", dist=FAR)        # nothing names Orlith: a healthy read says "nothing saved"
+    real = svc.list_by_status
+
+    async def flaky(*a, **k):
+        if k.get("status") == status:
+            raise memory_service.MemoryServiceError(f"{status} unreadable")
+        return await real(*a, **k)
+
+    monkeypatch.setattr(svc, "list_by_status", flaky)
+    reply = _say(ASK)
+    assert "anything saved" not in reply and "couldn't" in reply, reply
+    if status in ("pending", "disputed"):                                 # read by the floor alone: its "couldn't check" reply
+        assert reply.startswith(forget_topic.RECALL_UNREADABLE), reply
+
+
+def test_a_healthy_read_of_every_status_is_the_control(svc):
+    _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
+    assert _say(ASK).startswith(ENTITY_NOTHING)
 
 
 # ── said, not filed yet ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -278,9 +316,9 @@ def test_an_early_unguarded_return_inside_execute_intent_fails_the_scan():
 def test_a_sentence_returned_before_the_floor_fails_the_dominance_check():
     real = (_HERE / "forget_topic.py").read_text()
     assert _floor_dominates(real)
-    early = real.replace("    floor = await nothing_saved_floor(svc, user_id, words, rows=rows)\n",
+    early = real.replace("    floor = await nothing_saved_floor(svc, user_id, words)\n",
                          "    if entity:\n        return ENTITY_NOTHING_REPLY.format(name=words)\n"
-                         "    floor = await nothing_saved_floor(svc, user_id, words, rows=rows)\n", 1)
+                         "    floor = await nothing_saved_floor(svc, user_id, words)\n", 1)
     assert early != real and not _floor_dominates(early)
     no_guard = real.replace("    if floor:\n        return floor, False\n", "", 1)
     assert no_guard != real and not _floor_dominates(no_guard)
