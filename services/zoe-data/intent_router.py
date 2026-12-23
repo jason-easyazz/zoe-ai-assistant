@@ -5527,6 +5527,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 if _back:
                     return (_back + _cascade + _forget_permanence_note()
                             + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
+                # ... and never while the member's own rows (or a recent turn) name the leading part of it in other words (#3156)
+                _floor = await forget_topic.nothing_saved_floor(svc, user_id, name, rows=rows)
+                if _floor:
+                    return (_floor + _cascade + _forget_permanence_note()
+                            + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
             return (f"I don't have anything saved about {name}." + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden

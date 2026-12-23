@@ -43,6 +43,8 @@ SAVE = "Marlo is saving up for a kayak"
 ASIDE = "Marlo is putting money aside for a kayak"
 BDAY = "Marlo's birthday is in June"
 JOB = "Marlo works at the library"
+PIP_JOB = "Pip works at the library"
+PIP_ASIDE = "Pip is putting money aside for a kayak"     # near the words, names no Marlo
 NOTHING = "I don't have anything saved about Marlo's savings."
 FAR = 1.2          # beyond every bar of recall_gate (SIM_MID 0.90)
 NEAR = 0.45        # well inside recall_gate.SIM_NEAR
@@ -211,8 +213,17 @@ def test_other_facts_about_the_same_person_survive(svc):
 # ── (d) genuinely nothing saved: the "nothing saved" reply stands ─────────────────────────────────────────────────────────────────
 
 def test_genuinely_nothing_saved_still_says_so(svc):
-    _seed(svc, "r-job", JOB)                        # far from the words: recall would not bring it up for them
+    _seed(svc, "r-job", PIP_JOB)                    # far from the words, and names no Marlo: nothing about him is saved
     assert _say(ASK).startswith(NOTHING)
+    assert _status(svc, "r-job") == "approved"
+
+
+def test_another_fact_naming_marlo_is_never_nothing_saved(svc):
+    """#3156: a row naming the person (here his job), far from the words: "nothing saved" would be false. The fixed can't-tell
+    sentence, nothing removed (``forget_topic.nothing_saved_floor``)."""
+    _seed(svc, "r-job", JOB)
+    reply = _say(ASK)
+    assert reply.startswith(forget_topic.CANT_TELL_REPLY) and "library" not in reply, reply
     assert _status(svc, "r-job") == "approved"
 
 
@@ -401,7 +412,7 @@ def _search_breaks(svc, monkeypatch):
 
 
 def test_a_failed_recall_search_is_never_nothing_saved_and_erases_nothing(svc, monkeypatch):
-    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    _seed(svc, "r-aside", PIP_ASIDE, dist=NEAR)     # names no Marlo: only the read-back stands between it and "nothing saved"
     _search_breaks(svc, monkeypatch)
     reply = _say(ASK)
     assert not reply.startswith(NOTHING) and reply.startswith(forget_topic.RECALL_UNREADABLE), reply
@@ -409,7 +420,7 @@ def test_a_failed_recall_search_is_never_nothing_saved_and_erases_nothing(svc, m
 
 
 def test_the_swallowing_search_is_the_control_it_would_have_said_nothing_saved(svc, monkeypatch):
-    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    _seed(svc, "r-aside", PIP_ASIDE, dist=NEAR)
     _search_breaks(svc, monkeypatch)
     real = svc.search
 
