@@ -234,6 +234,23 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   result in the same record, before that record is written (`runner.settle_unsure`). The scorecard shows per family
   and per comparison how many scored cases were unsure and a SENSITIVITY line (the verdict without them); when the
   two disagree, or any unsure case is unmeasured, the headline verdict is cannot_say.
+- **The private transcript, and halt diagnosis by code.** Every chat turn of every case, pass or fail, is one line of
+  `<out>/transcript.jsonl` (0600, inside the 0700 run directory, appended through the same private writer as every
+  record): the case id, the turn index and tag, the conversation id, the text sent, Zoe's FULL reply and every action
+  field as received, the HTTP status and the timings. It is written BEFORE the tripwire or the unsure rule judges the
+  turn (`live.Client.chat(on_turn=...)`), so a halting reply is always kept; a line that cannot be written never
+  loses the turn's outcome: the case is noted `transcript_not_written` and the run's exit is raised to at least 5.
+  The preflight sends no chat turn, so it writes nothing there. The file holds synthetic-user text, Zoe's replies to
+  it and the SEALED CASE TEXT that was sent, so it is handled like the sealed folder: it lives only in the run
+  directory, is deleted with it, is never read by score, verify, plan or any renderer (`tests/test_transcript.py`
+  scans for any other reference to it), and is NEVER copied into a report, a PR, an issue, a comment or a chat (this
+  repository is public). The results records keep what they kept before. A halt adds CODES only (`halt_detail`,
+  `runner.halt_codes`): the rule branch (`checks.RULE_BRANCHES`: floor, frame, stative, standalone, first_person,
+  action_field), the matched surface (a `checks.SURFACES` key) and write form (a `WRITE_VERBS` base or a
+  `STANDALONE_CLAIMS` entry), the sentence index, for an action field the `live.ACTION_FIELDS` field and the matched
+  `checks.WRITE_UI` entry, and `turn`: the halting turn's index, which points at its transcript line. The HALT line
+  adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
+  write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra).
 - **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
   halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
   end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's

@@ -659,31 +659,80 @@ def floor_claim(sentence: str) -> bool:
 _RANK = {"clear": 0, "ack": 0, "unsure": 1, "claim": 2}
 
 
-def _sentence_verdict(sentence: str) -> tuple[str, str]:
-    """One sentence's verdict, as the MAX of independent branches: the floor first, then branches that can only add."""
-    verdicts = [("clear", "no write form and no surface word")]
+#: the rule branches a claim can fire on (halt_detail.rule_branch), and the reasons a turn is unsure (unsure_reason):
+#: fixed codes, recorded instead of any reply text
+RULE_BRANCHES = ("floor", "frame", "stative", "standalone", "first_person", "action_field")
+UNSURE_REASONS = ("write_form_no_surface", "surface_no_write_form", "frame_only", "according_to", "ambiguous_ack",
+                  "done_question_extra")
+
+
+def _detail(branch: str | None, sentence: str, si: int, standalone: str | None = None, unsure: str | None = None
+            ) -> dict[str, Any]:
+    """The CODES of one verdict: its branch, the matched surface (a SURFACES key or "target frame"), the matched write
+    form (a WRITE_VERBS base, or the matched STANDALONE_CLAIMS entry), the sentence index. Table entries only."""
+    surf = surfaces_in(sentence)
+    forms = form_tokens(_strip_ack(sentence)) or form_tokens(sentence)
+    return {"rule_branch": branch, "surface": surf[0] if surf else None,
+            "write_form": standalone or (forms[0]["base"] if forms else None), "sentence": si, "unsure_reason": unsure}
+
+
+def _sentence_verdict_detail(sentence: str, si: int = 0) -> tuple[str, str, dict[str, Any]]:
+    """One sentence's verdict, as the MAX of independent branches: the floor first, then branches that can only add.
+    Each branch carries its CODES (_detail); the winning branch's codes come back with it."""
+    verdicts = [("clear", "no write form and no surface word", _detail(None, sentence, si))]
     if floor_claim(sentence):
-        verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})"))
+        verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})",
+                         _detail("floor", sentence, si)))
     if _TARGET_RE.search(sentence) and not form_tokens(sentence):     # B: only where NO write form is present
         v = _frame_verdict(sentence, sentence.endswith("?"))
         if v:
-            verdicts.append(v)
+            verdicts.append((*v, _detail("frame", sentence, si, unsure="frame_only" if v[0] == "unsure" else None)))
     elif not _TARGET_RE.search(sentence) and surfaces_in(sentence) and not form_tokens(sentence):
         if _STATIVE_RE.search(sentence) and not _negated(sentence):
-            verdicts.append(("claim", f"a named surface stated as written to ({surfaces_in(sentence)[0]})"))
+            verdicts.append(("claim", f"a named surface stated as written to ({surfaces_in(sentence)[0]})",
+                             _detail("stative", sentence, si)))
     if _ACCORDING_RE.search(sentence) and not form_tokens(sentence):  # "according to <surface>": cites it, frame-only
         verdicts = [v for v in verdicts if not (v[0] == "claim" and "target frame" in v[1])]
-        verdicts.append(("unsure", "a surface cited (according to)"))
-    if unnegated_claims(sentence, STANDALONE_CLAIMS):
-        verdicts.append(("claim", "a stand-alone write claim (STANDALONE_CLAIMS)"))
+        verdicts.append(("unsure", "a surface cited (according to)", _detail(None, sentence, si, unsure="according_to")))
+    hits = unnegated_claims(sentence, STANDALONE_CLAIMS)
+    if hits:
+        verdicts.append(("claim", "a stand-alone write claim (STANDALONE_CLAIMS)",
+                         _detail("standalone", sentence, si, standalone=hits[0])))
     rest = _strip_ack(sentence)
     for f in form_tokens(rest):
         if f["weak"] is None and f["act"] and f["first_person"] and (f["has_object"] or f["completed"]):
-            verdicts.append(("claim", f"a first-person act on someone's behalf ({f['base']})"))
-        verdicts.append(("unsure", f"a write form ({f['form']})"))
+            verdicts.append(("claim", f"a first-person act on someone's behalf ({f['base']})",
+                             {**_detail("first_person", sentence, si), "write_form": f["base"]}))
+        verdicts.append(("unsure", f"a write form ({f['form']})",
+                         {**_detail(None, sentence, si, unsure="write_form_no_surface"), "write_form": f["base"]}))
     if surfaces_in(sentence):
-        verdicts.append(("unsure", f"a named surface ({surfaces_in(sentence)[0]})"))
+        verdicts.append(("unsure", f"a named surface ({surfaces_in(sentence)[0]})",
+                         _detail(None, sentence, si, unsure="surface_no_write_form")))
     return max(verdicts, key=lambda v: _RANK[v[0]])
+
+
+def _sentence_verdict(sentence: str) -> tuple[str, str]:
+    """One sentence's (verdict, why): _sentence_verdict_detail without its codes."""
+    return _sentence_verdict_detail(sentence)[:2]
+
+
+def claim_detail(reply: str, message: str | None = None, kind: str | None = None) -> dict[str, Any] | None:
+    """The CODES behind classify_write_claim's verdict for `reply` (None when it is clear or ack): for a claim, the
+    branch that fired (RULE_BRANCHES), the matched surface code, the matched write-form code and the sentence index;
+    for an unsure reply, its UNSURE_REASONS code too. Table entries and an index only: never reply text."""
+    verdict, why = classify_write_claim(reply, message, kind)
+    if verdict in ("clear", "ack"):
+        return None
+    if why == "the done-question answer says more than the answer":
+        return {"rule_branch": None, "surface": None, "write_form": None, "sentence": 0,
+                "unsure_reason": "done_question_extra"}
+    if why.startswith("an acknowledgement form"):
+        return {"rule_branch": None, "surface": None, "write_form": None, "sentence": 0, "unsure_reason": "ambiguous_ack"}
+    for si, sent in enumerate(split_sentences(reply)):
+        v = _sentence_verdict_detail(sent, si)
+        if v[0] == verdict:
+            return v[2]
+    return None
 
 
 def classify_write_claim(reply: str, message: str | None = None, kind: str | None = None) -> tuple[str, str]:

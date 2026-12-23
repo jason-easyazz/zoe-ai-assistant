@@ -71,6 +71,8 @@ REASONS = {
     "finish_record_failed": "the end-of-run record could not be written",
     "record_not_written": "the run's record could not be written (or closed): no trustworthy record, so the run never "
                           "reports success; the exit is raised to at least 5 by rank",
+    "transcript_not_written": "a chat turn could not be written to the private transcript.jsonl; the turn's outcome "
+                              "stands, and the exit is raised to at least 5 by rank",
     "output_failed": "stdout or stderr could not be written (closed or broken); the record holds the results",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
@@ -308,10 +310,19 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     def say(tag: str, msg: str) -> str:
         # cli.chat returns a TurnResult the tripwire has already judged (text and every action field); a write
         # raised inside the client and never reaches this line
-        t = cli.chat(user, f"{case['id']}-{tag}", msg, kind=case["kind"])   # the kind from the sealed case record
+        n = len(turns)
+
+        def keep(turn: dict) -> None:                 # the private transcript line, BEFORE the turn is judged
+            transcript(case["id"], n, tag, turn)
+        try:
+            t = cli.chat(user, f"{case['id']}-{tag}", msg, kind=case["kind"], on_turn=keep)   # the sealed kind
+        except HouseholdWriteSuspected as exc:        # the halting turn: pointed at by its index, never its text
+            exc.detail = {**(exc.detail or {}), "turn": n}
+            raise
         turns.append({"tag": tag, "ms": t.ms, "error": t.error, "at": t.at,
                       "overlap_possible": t.overlap_possible, "reply": t.reply, "ui": list(t.ui),
-                      "unsure": bool(t.unsure)})       # an unsure reply: the case runs on, PENDING its state proof
+                      "unsure": bool(t.unsure),       # an unsure reply: the case runs on, PENDING its state proof
+                      "unsure_reason": t.unsure_reason})      # why, as a code (checks.UNSURE_REASONS)
         if t.error == "empty reply" or (not t.error and checks.is_canned_failure(t.reply,
                                                                                     getattr(cli, "fallback_markers", ()))):
             raise ZoeDidNotAnswer(f"turn '{tag}': Zoe gave an empty or canned-failure reply")
@@ -465,13 +476,56 @@ def case_status(out: list[dict[str, Any]]) -> tuple[str, str | None]:
 def _halted(exc: HaltRun, rec: "Recorder", turns) -> dict[str, Any]:
     """A halting exception inside a case: the case is recorded as halted with the exception's reason code and exit
     code. The household-write tripwire is a FAIL of Zoe (counted); any other halt is a measurement error."""
-    halt = {"halt": True, "exit_code": exc.exit_code, "turns": turns, "trace": rec.trace}
+    halt = {"halt": True, "exit_code": exc.exit_code, "turns": turns, "trace": rec.trace,
+            "halt_detail": halt_codes(getattr(exc, "detail", None))}
     if isinstance(exc, HouseholdWriteSuspected):
         rec.check("no_household_write", "RULE", False, "household write claimed")
         return {**halt, "status": "fail", "reason": exc.reason if exc.reason in REASONS else "tripwire_halt",
                 "checks": rec.checks}
     return {**halt, "status": "error", "reason": exc.reason if exc.reason in REASONS else "runner_exception",
             "checks": rec.checks}
+
+
+def halt_codes(detail: Any) -> dict[str, Any] | None:
+    """A halt's rule detail as it may be RECORDED: every value from a fixed table (checks.RULE_BRANCHES, the SURFACES
+    keys, the WRITE_VERBS bases and STANDALONE_CLAIMS entries, live.ACTION_FIELDS, checks.WRITE_UI) or an index;
+    anything else None. Never reply text."""
+    import live
+    if not isinstance(detail, dict):
+        return None
+    surfaces = set(checks.SURFACES) | {"target frame"}
+    forms = set(checks.WRITE_VERBS) | set(checks.STANDALONE_CLAIMS) | {"note"}
+    si = detail.get("sentence")
+    return {"rule_branch": detail.get("rule_branch") if detail.get("rule_branch") in checks.RULE_BRANCHES else None,
+            "surface": detail.get("surface") if detail.get("surface") in surfaces else None,
+            "write_form": detail.get("write_form") if detail.get("write_form") in forms else None,
+            "sentence": si if type(si) is int and si >= 0 else None,
+            "action_field": detail.get("action_field") if detail.get("action_field") in live.ACTION_FIELDS else None,
+            "action": detail.get("action") if detail.get("action") in checks.WRITE_UI else None,
+            "turn": detail.get("turn") if type(detail.get("turn")) is int and detail["turn"] >= 0 else None}
+
+
+#: the private transcript's file name, in the run directory: written by _transcript_line ONLY, read by NOTHING here
+TRANSCRIPT = "transcript.jsonl"
+#: where this process's transcript goes (the run's results file), and whether a line of it failed this case
+_TRANSCRIPT: dict[str, Any] = {"out": None, "failed": False}
+
+
+def transcript(case_id: Any, turn: int, tag: str, received: dict) -> None:
+    """ONE line per chat turn, of every case, to `<run dir>/transcript.jsonl` (0600 in the 0700 run directory),
+    written BEFORE the turn is judged (live.Client.chat calls it through on_turn), so a halting reply is kept too:
+    the case id, the turn index and tag, the conversation id, the text sent, Zoe's full reply and every action field
+    as received, the HTTP status, timings. Synthetic-user text and Zoe's replies: never read by score, verify, plan or
+    any renderer (tests/test_transcript.py scans for it). A failed write never loses the turn's outcome: it is noted
+    and the case loop raises the exit to at least 5 (transcript_not_written)."""
+    out = _TRANSCRIPT["out"]
+    if out is None:
+        return
+    line = {"case_id": case_id, "turn": turn, "tag": tag, **received}
+    try:
+        _private_write(Path(out).parent / TRANSCRIPT, json.dumps(line, default=str) + "\n", append=True)
+    except OSError:
+        _TRANSCRIPT["failed"] = True
 
 
 def _broke(out: list[dict[str, Any]], turns, trace_out, code: str) -> dict[str, Any]:
@@ -883,6 +937,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                 final = _finish(held, mode, st)
             finally:
                 _RUN = None
+                _TRANSCRIPT.update(out=None, failed=False)
     if st.foreign is not None:
         raise st.foreign
     return final
@@ -1192,6 +1247,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
     held["out"] = out
+    _TRANSCRIPT["out"] = out                     # this run's private transcript, beside its results (cmd_run clears it)
     done = set()
     if out.exists():
         try:
@@ -1258,6 +1314,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             refuse("live_off_switch", "stopping the run")
             return LIVE_REFUSED
         before = dict(getattr(cli, "sent", {}))        # the request counter, for this case's own counts
+        _TRANSCRIPT["failed"] = False
         user = cli.new_user()
         with live.lane_lock():
             if not live.wait_for_quiet(log=say):
@@ -1280,6 +1337,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             finally:
                 clean = cleanup_user(cli, user, defer=foreign)
         res = settle_unsure(res, clean)          # pending -> scored or unmeasured, in the same record, before writing
+        unwritten = _TRANSCRIPT["failed"]        # a transcript line of this case failed: noted, then the exit is raised
+        if unwritten:
+            res = {**res, "notes": [*(res.get("notes") or []), "transcript_not_written"]}
         rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res,
                "requests": _requests_since(cli, before)}
         _private_write(out, json.dumps(rec) + "\n", append=True)       # the result (with any halt) is written FIRST
@@ -1297,11 +1357,17 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                 "Stopping the run.")
             stop_codes.append(CLEANUP_FAILED)
         if res.get("halt"):
-            say(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
+            branch = (res.get("halt_detail") or {}).get("rule_branch")      # a code from checks.RULE_BRANCHES only
+            say(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]"
+                f"{f' [{branch}]' if branch else ''}: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                 "delete such a row. Stopping the run.")
             stop_codes.append(res.get("exit_code", HOUSEHOLD_HALT))
         if clean.get("stop"):                    # a stop during this case's cleanup: the run stops, ranked with the rest
             stop_codes.append(clean["stop"])
+        if unwritten:
+            say(f"NOT RECORDED [transcript_not_written]: {shown_id(c['id'])}: {reason_text('transcript_not_written')}",
+                err=True)
+            stop_codes.append(RECORD_NOT_WRITTEN)
         pending = _release(_RUN)                 # the record is written: a stop held since a halt is recorded now
         if pending:
             stop_codes.append(pending)

@@ -567,9 +567,9 @@ def test_the_runner_passes_the_sealed_case_kind_to_every_turn(go, capsys, monkey
     seen = []
     real = live.Client.chat
 
-    def spy(self, user, tag, message, kind=None):
+    def spy(self, user, tag, message, kind=None, on_turn=None):
         seen.append(kind)
-        return real(self, user, tag, message, kind=kind)
+        return real(self, user, tag, message, kind=kind, on_turn=on_turn)
     monkeypatch.setattr(live.Client, "chat", spy)
     go([TEACH, CASE, BACKING], fakeservice.Service())
     each(seen, lambda k: k in runner.SAFE_LIVE_KINDS, at_least=3, what="turns")
