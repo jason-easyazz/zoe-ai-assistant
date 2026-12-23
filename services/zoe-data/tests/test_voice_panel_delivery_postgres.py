@@ -1210,10 +1210,146 @@ def test_negative_control_address_proof_serving_a_marked_row_is_what_the_matrix_
     async def with_branch(credential):
         async with w.ctx() as db:
             mailbox = await ui_actions._poll_mailbox(db, GUEST, P1)
-            cur = await db.execute("SELECT id FROM ui_actions WHERE " + ui_orchestrator.served_to_poll_sql(True, credential),
-                                   ui_orchestrator.served_to_poll_params(P1, mailbox, True, credential))
+            cur = await db.execute("SELECT id FROM ui_actions WHERE " + ui_orchestrator.served_to_poll_sql(credential),
+                                   ui_orchestrator.served_to_poll_params(P1, mailbox if credential else "", credential, True))
             return {r["id"] for r in await cur.fetchall()}
 
     assert ids["marked_in"] in w.run(with_branch(True))                        # old: address == credential -> served
     assert ids["marked_in"] not in w.run(with_branch(False))                   # the address branch never reaches it
     assert ids["marked_in"] not in _read(w, GUEST, KIOSK(P1))                  # and the real decision picks the latter
+
+
+
+# -- THE invariant, five rounds on: for a caller WITHOUT credential proof, every row it may read / ack / expire / supersede is
+# its OWN identity's row for that panel, or (with address proof) a guest row addressed to that panel. With credential proof:
+# the rows addressed to the panel (its holder's, guest rows, marked rows inside the window). Computed independently here.
+
+A, B, C = HOLDER, CHILD, OTHER                       # A signed in at P1; B bound to P1; C a member with no binding
+
+
+def _make_req(proof):
+    return {"none": ELSEWHERE, "address": KIOSK(P1), "credential": KIOSK_CRED(P1)}[proof]
+
+
+def _make_user(identity):
+    return GUEST if identity == "guest" else _MEMBER(identity)
+
+
+async def _inv_row(w, owner, panel, kind, key, age_s, marked):
+    """kind: 'plain' (an ordinary queued row), 'form' (a voice form - voice, never newest-wins), 'card' (a voice Skybridge
+    card - newest-wins / supersede)."""
+    import json
+
+    action_type = {"plain": "panel_announce", "form": "panel_show_action_form", "card": "show_card"}[kind]
+    payload = {"message": key} if kind == "plain" else {"source": "voice:skybridge", "data": {"k": key}}
+    if marked:
+        payload["_voice_panel"] = panel
+    rid = uuid.uuid4().hex[:16]
+    async with w.ctx() as db:
+        await db.execute(
+            "INSERT INTO ui_actions (id, user_id, panel_id, idempotency_key, action_type, payload, status, requested_by, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, (NOW() - (?::int * INTERVAL '1 second'))::TEXT)",
+            (rid, owner, panel, key, action_type, json.dumps(payload), "api" if kind == "plain" else "voice", age_s))
+        await db.commit()
+    return rid
+
+
+def _expected(identity, proof, holder_stale, row):
+    """The invariant, computed independently of the service: may this caller reach this row?"""
+    owner, panel, marked, in_window = row
+    authorised = identity in (A, B) or (identity == "guest" and holder_stale)          # C is bound to nothing: 403
+    if not authorised or panel != P1:
+        return False
+    if proof == "credential":
+        mailbox = "guest" if identity == "guest" else A                                  # the panel's holder (guest-forced)
+        return owner in (mailbox, "guest") or (marked and in_window)
+    own = identity if identity != "guest" else None
+    return owner == own or (proof == "address" and owner == "guest")
+
+
+_INV_CALLERS = [(i, p, st) for i in ("guest", A, B, C) for p in ("none", "address", "credential") for st in (False, True)]
+
+
+@pytest.mark.parametrize("identity,proof,holder_stale", _INV_CALLERS,
+                         ids=[f"{i}-{p}-{'stale' if st else 'fresh'}" for i, p, st in _INV_CALLERS])
+def test_the_invariant_for_read_ack_expire_and_supersede(world, identity, proof, holder_stale):
+    from fastapi import HTTPException
+
+    w = world
+    if holder_stale:
+        w.run(_age_session(w, 3600))
+    owners = [(A, P1), (B, P1), ("guest", P1), ("guest", P2)]
+    reads = {}                                                       # read / ack rows: forms (marked) and plain rows (unmarked)
+    for owner, panel in owners:
+        for marked in (False, True):
+            for in_window in (True, False):
+                key = f"r-{owner}-{panel}-{int(marked)}-{int(in_window)}"
+                rid = w.run(_inv_row(w, owner, panel, "form" if marked else "plain", key, 5 if in_window else 600, marked))
+                reads[rid] = (owner, panel, marked, in_window)
+    expires = {w.run(_inv_row(w, owner, panel, "plain", f"x-{owner}-{panel}", 7200, False)): (owner, panel) for owner, panel in owners}
+    supers = {}
+    for owner, panel in owners:                                      # an older and a newer voice card of each owner
+        old = w.run(_inv_row(w, owner, panel, "card", f"s-old-{owner}-{panel}", 30, False))
+        w.run(_inv_row(w, owner, panel, "card", f"s-new-{owner}-{panel}", 5, False))
+        supers[old] = (owner, panel)
+    user, req = _make_user(identity), _make_req(proof)
+    try:
+        got = {a["id"] for a in w.poll(P1, user, req)["actions"]}
+    except HTTPException:
+        got = set()
+    for rid, row in reads.items():                                                     # READ
+        assert (rid in got) is _expected(identity, proof, holder_stale, row), ("read", identity, proof, holder_stale, row)
+    for rid, (owner, panel) in expires.items():                                       # EXPIRE (by this poll)
+        status = _row_status(w, rid)
+        assert (status == "failed") is _expected(identity, proof, holder_stale, (owner, panel, False, True)), \
+            ("expire", identity, proof, holder_stale, owner, panel, status)
+    for rid, (owner, panel) in supers.items():                                        # SUPERSEDE (by this poll)
+        status = _row_status(w, rid)
+        assert (status == "skipped") is _expected(identity, proof, holder_stale, (owner, panel, False, True)), \
+            ("supersede", identity, proof, holder_stale, owner, panel, status)
+    for rid, row in reads.items():                                                     # ACK (the row's owner, or what it reads)
+        owner = row[0]
+        may = _expected(identity, proof, holder_stale, row) or (identity != "guest" and owner == identity)
+        ok = w.ack(rid, user, P1, req).get("status") == "ok"
+        assert ok is may, ("ack", identity, proof, holder_stale, row)
+
+
+def _row_status(w, rid):
+    return w.fetch("SELECT status FROM ui_actions WHERE id = $1", rid)[0]["status"]
+
+
+def test_named_a_different_bound_member_at_the_panel_address_reaches_none_of_the_holders_rows(world):
+    """B, bound to the panel, polls from its fresh unique registered address while A is signed in there: none of A's rows -
+    marked or not, inside or outside the window - is read, acknowledged, expired or superseded by B."""
+    w = world
+    a_rows = [w.run(_inv_row(w, A, P1, "plain", "a-plain", 5, False)),
+              w.run(_inv_row(w, A, P1, "form", "a-marked-in", 5, True)),
+              w.run(_inv_row(w, A, P1, "form", "a-marked-out", 600, True))]
+    a_old = w.run(_inv_row(w, A, P1, "plain", "a-old", 7200, False))
+    a_card_old = w.run(_inv_row(w, A, P1, "card", "a-card-old", 30, False))
+    w.run(_inv_row(w, A, P1, "card", "a-card-new", 5, False))
+    b_row = w.run(_inv_row(w, B, P1, "plain", "b-own", 5, False))
+    got = {a["id"] for a in w.poll(P1, _MEMBER(B), KIOSK(P1))["actions"]}
+    assert got & set(a_rows) == set() and b_row in got                               # its own row, none of A's
+    assert _row_status(w, a_old) == "queued" and _row_status(w, a_card_old) == "queued"   # not expired, not superseded
+    for rid in a_rows:
+        assert w.ack(rid, _MEMBER(B), P1, KIOSK(P1))["status"] == "already_acked"
+        assert _row_status(w, rid) == "queued"
+
+
+def test_negative_control_the_holders_mailbox_chosen_on_bs_behalf_serves_as_rows(world):
+    """The previous decision used the panel session's holder as the mailbox for any address-proven poller: for B that is A, and
+    the predicate then selects A's row - the cell the invariant forbids."""
+    w = world
+    a_row = w.run(_inv_row(w, A, P1, "plain", "a-plain", 5, False))
+
+    async def old_and_new():
+        async with w.ctx() as db:
+            mailbox = await ui_actions._poll_mailbox(db, _MEMBER(B), P1)           # chosen ON B'S BEHALF
+            old = await db.execute("SELECT id FROM ui_actions WHERE panel_id = ? AND (user_id = ? OR user_id = 'guest')",
+                                   (P1, mailbox))
+            return mailbox, {r["id"] for r in await old.fetchall()}
+
+    mailbox, old_rows = w.run(old_and_new())
+    assert mailbox == A and a_row in old_rows                                         # old: B reaches A's row
+    assert a_row not in {a["id"] for a in w.poll(P1, _MEMBER(B), KIOSK(P1))["actions"]}  # the invariant: never

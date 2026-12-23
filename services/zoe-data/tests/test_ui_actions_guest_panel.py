@@ -364,8 +364,10 @@ class _GuestAckDb:
             if "_voice_panel" in u:                # served to a PROVEN panel: (id, id, panel, mailbox, panel, window)
                 ok = row["panel_id"] == params[2] and (row["user_id"] == params[3] or row.get("marked_recent"))
                 return _Cursor(row=row if ok else None)
-            if len(params) == 4:                   # served to an unproven poller: its own mailbox only (id, id, panel, mailbox)
-                return _Cursor(row=row if row["panel_id"] == params[2] and row["user_id"] == params[3] else None)
+            if "CAST(? AS boolean)" in u:          # no credential: (id, id, panel, own identity, address proof)
+                ok = row["panel_id"] == params[2] and ((row["user_id"] == params[3] and params[3])
+                                                      or (params[4] and row["user_id"] == "guest"))
+                return _Cursor(row=row if ok else None)
             return _Cursor(row=row if row["user_id"] == params[2] else None)   # the row's owner
         if "UPDATE ui_actions" in sql:
             self.updated.append((sql, params))
@@ -469,7 +471,5 @@ async def test_the_touch_page_as_a_guest_is_the_proven_panel_from_its_registered
     await ui_actions.get_pending_ui_actions(panel_id="zoe-touch-pi", limit=10, user=GUEST, db=db, request=_KioskReq(ip))
     sql, params = db.selects[-1]
     assert len(db.selects) == 1
-    if proven:
-        assert "user_id = 'guest'" in sql and params[:2] == ("zoe-touch-pi", "guest")       # its mailbox + its guest rows
-    else:
-        assert "user_id = 'guest'" not in sql and params[:2] == ("zoe-touch-pi", "")         # nobody's rows
+    # a bare guest owns nothing: by ADDRESS it reaches the guest rows addressed to the panel, from elsewhere nothing
+    assert params[:3] == ("zoe-touch-pi", "", proven), params

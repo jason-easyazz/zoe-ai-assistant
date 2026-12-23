@@ -167,5 +167,4 @@ def test_another_owners_rows_are_read_only_after_the_panel_proof():
     assert set(readers) == {("routers/ui_actions.py", "get_pending_ui_actions"), ("routers/ui_actions.py", "ack_ui_action")}, readers
     for key, (asks, calls) in readers.items():
         assert asks, f"{key} builds the served-rows predicate without asking _poll_scope"
-        assert all([a.id for a in c.args if isinstance(a, ast.Name)] == ["proven", "credential"] and len(c.args) == 2
-                   for c in calls), key
+        assert all(len(c.args) == 1 and isinstance(c.args[0], ast.Name) and c.args[0].id == "credential" for c in calls), key
