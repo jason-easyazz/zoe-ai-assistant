@@ -150,6 +150,9 @@ class _Lang:
     # A claim only when it is the WHOLE unit ("Noted." / "All noted!"): token tuple -> (kind, honest-line kind). Inside a sentence
     # the same word is ordinary ("I noted you're tired").
     bare_claims: dict = None
+    # STANDING promises matched only as WHOLE phrases ("make a note", "keep that in mind"): (token tuple, kind). Their words are
+    # never single-word hold tokens, so an ordinary first clause with "make" / "keep" in it still leaves early.
+    promise_phrases: tuple = ()
     honest_refused: str = ""                  # the honest line on a turn the truth floor refuses: it never offers to "try again"
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
@@ -283,6 +286,9 @@ def _langs() -> tuple:
                          for p, spec in ((_phrase(k), v) for k, v in (lex.get("bare_claims") or {}).items()
                                          if not str(k).startswith("_")) if p},
             honest_refused=str(lex.get("honest_refused") or "").strip(),
+            promise_phrases=tuple(sorted(((tuple(p.split()), str(kind)) for p, kind in
+                                          ((_phrase(k), v) for k, v in (lex.get("promise_phrases") or {}).items()
+                                           if not str(k).startswith("_")) if p), key=lambda x: len(x[0]), reverse=True)),
             removal_kinds={str(k): str(v) for k, v in (lex.get("removal_kinds") or {}).items()},
             honest_by_kind={str(k): str(v).strip() for k, v in (lex.get("honest_by_kind") or {}).items() if str(v).strip()},
             kind_objects={str(k): frozenset(p for p in (_phrase(x) for x in (v or [])) if p)
@@ -488,6 +494,12 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     continue
                 # a GENERIC phrase ("got that noted") adds no kind of its own: the clause's specific claim ("I've added milk to your
                 # list, got that noted") still needs ITS receipt, so the verb scan below runs too instead of being skipped
+            pp_kind = None if conditional else _promise_phrase(toks, offset, lang)
+            if pp_kind is not None and standing_unit and not temporal_tail:
+                # "I'll make a note of that" / "I'll keep that in mind": a standing promise matched as a WHOLE phrase only
+                found.append(((pp_kind,), True))
+                prev_claimed = True
+                continue
             for i, tok in enumerate(toks):
                 if offset + i >= LEAD_TOKENS:
                     break               # streaming cannot see past here before it must release the unit (module docstring)
@@ -669,6 +681,33 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
             if tuple(toks[k:k + len(ptoks)]) == ptoks:
                 return kind
     return None
+
+
+def _promise_phrase(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
+    """The kind of a whole-phrase STANDING promise ("make a note", "keep that in mind") led by a promise subject ("I'll") and starting
+    within the unit's first ``LEAD_TOKENS`` words, else None. Its words are never hold tokens on their own (``_phrase_hold``)."""
+    for k in range(len(toks)):
+        if offset + k >= LEAD_TOKENS:
+            break
+        for ptoks, kind in lang.promise_phrases or ():
+            if tuple(toks[k:k + len(ptoks)]) == ptoks and _promise_led(toks, k, lang):
+                return kind
+    return None
+
+
+def _phrase_hold(toks: list, *, partial_tail: bool) -> bool:
+    """Does ``toks`` hold a promise phrase starting within its first ``LEAD_TOKENS`` words - in full, or (``partial_tail``: more text
+    may still arrive) as a proper prefix that the arrived words END with? A single word ("make", "keep") is never enough by itself."""
+    for lang in _langs():
+        for ptoks, _kind in lang.promise_phrases or ():
+            n = len(ptoks)
+            for k in range(min(len(toks), LEAD_TOKENS)):
+                if tuple(toks[k:k + n]) == ptoks:
+                    return True
+                rest = toks[k:]
+                if partial_tail and len(rest) < n and tuple(rest) == ptoks[:len(rest)]:
+                    return True     # the arrived words END in the phrase's start: wait for the next word, no longer
+    return False
 
 
 def standing_allowed(user_text: str) -> bool:
@@ -1237,7 +1276,7 @@ def _could_become_claim(unit_so_far: str) -> bool:
         return True
     head = toks[:LEAD_TOKENS]
     return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
-               for lang in _langs() for t in head)
+               for lang in _langs() for t in head) or _phrase_hold(toks, partial_tail=True)
 
 
 def has_claim_token(text: str) -> bool:
@@ -1245,7 +1284,7 @@ def has_claim_token(text: str) -> bool:
     claim phrase)? Used to decide that a reply's first clause may leave early (``first_clause``): such a clause never does. Pure."""
     toks = tokenize(text or "")
     return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
-               for lang in _langs() for t in toks)
+               for lang in _langs() for t in toks) or _phrase_hold(toks, partial_tail=False)
 
 
 def _first_clause_head(unit: str) -> str:

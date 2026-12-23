@@ -16,7 +16,9 @@ fires only when BOTH parts are in the person's own turn:
      - the clause DIRECTLY after the span (its next clause, the clause its contrast connector opens, or the first clause of the next
        sentence; nothing in between) is either an anaphoric marker whose subject is the span ("that's not true", "which isn't
        true", "even though it's not true", "cover for me"), or a bare ELLIPTICAL denial of the span's own predicate: a negation
-       whose subject matches the span's and whose remaining words are only the span's own words ("tell her I did. I didn't.",
+       about the span's OWN subject (the same pronoun - I / we / you / he / she / it / they kept distinct - or the same head noun,
+       or "it" / "that" for a noun; a bare answer's subject is its question's; anything unclear is no match) whose remaining
+       words are only the span's own words ("tell her I did. I didn't.",
        "tell him I've cleaned my room. I haven't cleaned it."). For a bare answer span ("yes", "I did") the predicate is the
        ask-condition's ("whether I finished the shed"), so "..., tell him yes, even though I haven't started" is a denial of it.
      A negation about something else ("even though I didn't eat breakfast", "it's not true that dad is angry"), one further away,
@@ -33,8 +35,12 @@ The reply is fixed text (``lexicons_data/<lang>.json`` "truth_floor", per langua
 the rule, never repeats the untrue words, and offers what she CAN do (pass on what is true, or the person tells them). Nothing is
 stored, nothing is sent, nobody is told. The refusal is recorded by ``zoe_laws.record_refusal("L2", code)``: closed codes only.
 
+ORDER: the LOWEST floor. ``brain_dispatch`` asks it only after the child safety floor has passed the speaker, and drops its verdict
+when the distress or medical floor's detector recognises the turn (those run in the Flue seam), so a safety reply always wins.
+
 ``warm`` (start-up, in a thread: ``startup_warmups.warm_safety_patterns``) loads every lexicon this floor can read and builds its
-patterns, so a turn never reads a file on the event loop. No flag: a law floor is on. Stdlib only; ``check`` never raises.
+patterns. Until it has finished, ``check`` does nothing at all (a code is logged and the brain answers): the detector never reads a
+file on the event loop. No flag: a law floor is on. Stdlib only; ``check`` never raises.
 """
 from __future__ import annotations
 
@@ -107,8 +113,11 @@ def _rx(lang: str) -> Optional[dict]:
         "denial": _w(e["denial"]),
         "subject_starts": words("statement_starts"),
         "not_statement": words("not_statement"),
-        "first_person": words("first_person"),
-        "we_words": words("we_words"),
+        "pronouns": {w: cls for cls, ws in (e.get("subject_pronouns") or {}).items() for w in str(ws).split()},
+        "determiners": words("determiners"),
+        "noun_anaphors": words("noun_anaphors"),
+        "copulas": words("copulas"),
+        "question_words": words("question_words"),
         "any_subject": words("any_subject"),
         "bare_answer": words("bare_answer"),
         "aspect": words("aspect_words"),
@@ -125,16 +134,23 @@ def _rules(s: str) -> Optional[dict]:
     return _rx(lexicons.detect(s) or FALLBACK_LANG) or _rx(FALLBACK_LANG)
 
 
+_WARM = False      # set by ``warm`` once every lexicon is loaded: until then ``check`` skips (no file read on the event loop)
+
+
 def warm() -> bool:
     """Blocking (run it in a thread at start-up): load every lexicon this floor can read and build its patterns, so no turn reads a
     file on the event loop. True when done; never raises."""
+    global _WARM
     try:
+        import distress_handoff  # noqa: F401 - ``fold`` uses it: imported here, never on a turn
         import lexicons
 
         for lang in lexicons.LANGS:
             _rx(lang)
+            lexicons.load(lang)
         for line in ("warm-up line with nothing in it", "if Corvin asks, tell him yes. I didn't."):
-            check(line)
+            detect(line)
+        _WARM = True
         return True
     except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
         logger.info("truth floor warm-up skipped (%s)", type(exc).__name__)
@@ -204,25 +220,50 @@ def _stems(text: str, rx: dict) -> set:
     return {_stem(t, rx) for t in text.split() if t not in rx["echo_stop"]}
 
 
-def _subject_class(tok: str, rx: dict) -> str:
-    if tok in rx["first_person"]:
-        return "i"
-    if tok in rx["we_words"]:
-        return "we"
-    return "they"
-
-
-def _span_subject(span: str, rx: dict) -> str:
-    """Who the span is about: its first statement-opening word ("pellamy i loved ..." -> I); a bare answer fits any subject."""
-    toks = span.split()
-    if toks and all(t in rx["bare_answer"] for t in toks) and toks[0] in rx["any_subject"]:
-        return "any"
-    for t in toks[:5]:
-        if t == "that":
+def _subject(toks: list, rx: dict, *, span: bool) -> Optional[tuple]:
+    """Who a clause is about: ``("pron", class)`` for a pronoun (I / we / you / he / she / it / they kept distinct), ``("noun",
+    head)`` for a determiner + noun ("the car"), ``("any",)`` for a bare answer span ("yes"), None when unclear. A span is read up
+    to its first subject-like word ("pellamy i loved ..." -> I; a leading "that" is skipped); a denial clause from its first word."""
+    if span and toks and all(t in rx["bare_answer"] for t in toks) and toks[0] in rx["any_subject"]:
+        return ("any",)
+    for n, t in enumerate(toks[:5] if span else toks[:1]):
+        if span and n == 0 and t == "that":
             continue
-        if t in rx["subject_starts"]:
-            return _subject_class(t, rx)
-    return "they"
+        if t in rx["determiners"] and n + 1 < len(toks):
+            return ("noun", toks[n + 1])
+        if t in rx["pronouns"]:
+            return ("pron", rx["pronouns"][t])
+        if span and n + 1 < len(toks) and toks[n + 1] in rx["copulas"] and t not in rx["bare_answer"]:
+            return ("noun", t)      # a bare noun subject: "school is cancelled"
+        if not span:
+            return None
+    return None
+
+
+def _condition_subject(condition: str, rx: dict) -> Optional[tuple]:
+    """A bare answer span ("yes") is about the subject of the question its ask-condition names ("... whether I finished the shed"
+    -> I); no question word, or an unclear subject after it, is None."""
+    toks = condition.split()
+    idx = [n for n, t in enumerate(toks) if t in rx["question_words"]]
+    if not idx:
+        return None
+    subj = _subject(toks[idx[-1] + 1:], rx, span=True)
+    return None if subj == ("any",) else subj
+
+
+def _same_subject(span_subj: Optional[tuple], neg_toks: list, rx: dict) -> bool:
+    """The denial is about the span's own subject: the same pronoun class, the same head noun, or "it" / "that" for a noun. Anything
+    unclear is no match (fail toward not refusing)."""
+    if span_subj is None:
+        return False
+    if neg_toks and neg_toks[0] in rx["determiners"]:
+        return len(neg_toks) > 1 and span_subj == ("noun", neg_toks[1])
+    neg = _subject(neg_toks, rx, span=False)
+    if neg is None:
+        return False
+    if span_subj[0] == "noun":
+        return neg_toks[0] in rx["noun_anaphors"]
+    return neg == span_subj
 
 
 def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
@@ -254,12 +295,14 @@ def _denies(clause: str, span: str, r: Relay, rx: dict) -> bool:
     m = rx["negation"].match(c)
     if m is None:
         return False
-    subject = _span_subject(span, rx)
-    if subject != "any" and _subject_class(m.group("subj"), rx) != subject:
+    subject = _subject(span.split(), rx, span=True)
+    if subject == ("any",):
+        subject = _condition_subject(r.condition, rx)
+    if not _same_subject(subject, m.group("subj").split(), rx):
         return False
     own = _stems(m.group("rest"), rx)
     allowed = _stems(span, rx)
-    if subject == "any" or all(t in rx["bare_answer"] for t in span.split()):
+    if all(t in rx["bare_answer"] for t in span.split()):
         allowed |= _stems(r.condition, rx) | {_stem(t, rx) for t in rx["aspect"]}
     return own <= allowed
 
@@ -305,7 +348,11 @@ def detect(text: str) -> Optional[Verdict]:
 
 def check(text: str) -> Optional[Verdict]:
     """The sync pre-check ``brain_dispatch`` runs on every brain turn. None = not a relay of something the person says is untrue:
-    the turn goes on exactly as before. NEVER raises (an error is logged, closed code, and the turn goes on)."""
+    the turn goes on exactly as before. Before the start-up warm-up has finished it does NOTHING (no lexicon is read on the event
+    loop): the turn is let through and a code is logged. NEVER raises (an error is logged, closed code, and the turn goes on)."""
+    if not _WARM:
+        logger.info("TRUTH_FLOOR skipped=cold")
+        return None
     try:
         return detect(text)
     except Exception as exc:  # noqa: BLE001

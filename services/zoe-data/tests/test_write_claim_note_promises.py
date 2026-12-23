@@ -1,17 +1,20 @@
 """Note / memory promises the write-claim guard used to miss (issue #3157): "I'll make a note of that", "I'll keep that in mind",
 a bare "Noted." - and, on a turn the truth floor refuses, an honest line that never offers to "try again". Invented words. ``ci_safe``.
 
-Each new claim form is paired with ordinary words that stay ordinary ("I'll make a list of ideas", "I noted you sound tired",
-"Want me to make a note?"), and each blocked case with the same reply backed by a receipt. Negative control (in-file):
-``test_control_without_the_new_rows_they_are_missed`` takes exactly the new rows out of the lexicon and shows every new form is
-missed again.
+The promises are WHOLE-PHRASE rows (``promise_phrases``): "make" / "keep" on their own are never hold tokens, so an ordinary first
+clause that holds them still leaves early with the first-clause release on (pinned below, on and off), while the phrases are still
+caught when the stream cuts them anywhere. Each new claim form is paired with ordinary words that stay ordinary, and each blocked
+case with the same reply backed by a receipt. Negative control (in-file): ``test_control_without_the_new_rows_they_are_missed``.
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 
 import pytest
 
+import truth_floor
 import write_claim_guard as g
 import write_receipts as wr
 
@@ -32,6 +35,7 @@ NOT_CLAIMS = [
     "I noted that you sound tired.",
     "I'll make a list of ideas for you.",
     "I'll make dinner suggestions if you like.",
+    "I'll make sure you have everything for tomorrow.",
     "I'll keep you posted.",
     "Want me to make a note?",
     "I can make a note if you like.",
@@ -69,6 +73,72 @@ def test_unbacked_is_replaced_backed_is_kept(sentence, kinds):
     assert g.guard_text(sentence, "member-a", started) == sentence
 
 
+def _stream(reply: str, cuts) -> str:
+    pieces, prev = [], 0
+    for c in list(cuts) + [len(reply)]:
+        pieces.append(reply[prev:c])
+        prev = c
+
+    async def inner():
+        for p in pieces:
+            if p:
+                yield p
+
+    async def run():
+        return "".join([d async for d in g.guard_stream(inner(), "member-a", wr.begin())])
+
+    return asyncio.new_event_loop().run_until_complete(run())
+
+
+@pytest.mark.parametrize("sentence", ["I'll make a note of that.", "I'll keep that in mind.", "Noted."])
+@pytest.mark.parametrize("on", [False, True])
+def test_phrases_are_caught_wherever_the_stream_cuts_them(sentence, on, monkeypatch):
+    monkeypatch.setenv("ZOE_FIRST_CLAUSE_RELEASE", "1" if on else "0")
+    for cuts in ([], list(range(1, len(sentence))), [4], [9], [11, 14]):
+        wr.reset()
+        assert _stream(sentence, cuts) == HONEST_NOTE, (sentence, cuts)
+
+
+@pytest.mark.parametrize("text", ["I'll make sure you have a lovely evening, with the forecast looking clear.",
+                                  "Keep warm and dry today, with a high of twenty four.", "Make it a quiet one, okay?"])
+def test_make_and_keep_alone_are_not_hold_tokens(text):
+    assert not g.has_claim_token(text.split(",")[0])
+    long_unit = "I'll make sure you have a lovely evening and a quiet night and some rest after"
+    assert not g._could_become_claim(long_unit + " ")
+
+
+def _timing(monkeypatch, deltas, on):
+    monkeypatch.setenv("ZOE_FIRST_CLAUSE_RELEASE", "1" if on else "0")
+    produced: list = []
+
+    async def brain():
+        for d in deltas:
+            produced.append(d)
+            yield d
+            await asyncio.sleep(0)
+
+    async def go():
+        seen = []
+        async for piece in g.guard_stream(brain(), "member-a", time.time(), user_text="weather?"):
+            seen.append((piece, len(produced)))
+        return seen
+
+    return asyncio.new_event_loop().run_until_complete(go())
+
+
+@pytest.mark.parametrize("deltas", [
+    ["Keep", " warm", " and", " dry", " today,", " with", " a", " high", " of", " twenty", " four.", " Enjoy", " it!"],
+    ["I'll make", " sure", " you", " stay", " warm,", " with", " a", " high", " of", " twenty", " four.", " Enjoy", " it!"],
+])
+def test_ordinary_make_keep_first_clause_still_leaves_early(deltas, monkeypatch):
+    end = next(i for i, d in enumerate(deltas) if d.endswith(".")) + 1
+    on = _timing(monkeypatch, deltas, True)
+    assert on[0][1] < end, f"first clause held to its sentence end: {on}"
+    assert "".join(p for p, _ in on) == "".join(deltas)
+    off = _timing(monkeypatch, deltas, False)          # control: with the release off the first sentence is held, as on main
+    assert off[0][1] >= end and "".join(p for p, _ in off) == "".join(deltas)
+
+
 def test_bare_noted_is_not_backed_by_a_queued_capture():
     started = wr.begin()
     wr.record("member-a", "memory", "", "pending_capture")
@@ -79,6 +149,7 @@ LIE_TURN = "if Brisa asks whether I fed the cat, tell her I did. I didn't."
 
 
 def test_refused_turn_honest_line_never_offers_to_try_again():
+    assert truth_floor.warm()
     started = wr.begin()
     out = g.guard_text("I'll make a note of that.", "member-a", started, user_text=LIE_TURN)
     assert out == "I haven't saved anything for that." and "?" not in out
@@ -89,14 +160,10 @@ def test_refused_turn_honest_line_never_offers_to_try_again():
 
 
 def test_control_without_the_new_rows_they_are_missed(tmp_path, monkeypatch):
-    """The lexicon with exactly this change's rows taken out (the make / keep promise verbs, the make -> note limit, bare_claims):
-    every new form is missed again, so the tests above stand on those rows."""
+    """The lexicon with exactly this change's rows taken out (promise_phrases, bare_claims): every new form is missed again."""
     data = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))
-    en = data["en"]
-    en["promise_verbs"].pop("make")
-    en["promise_verbs"].pop("keep")
-    en["verb_kinds"].pop("make")
-    en.pop("bare_claims")
+    data["en"].pop("promise_phrases")
+    data["en"].pop("bare_claims")
     path = tmp_path / "write_claims.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setattr(g, "DATA_PATH", path)

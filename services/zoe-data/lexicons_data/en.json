@@ -1774,7 +1774,7 @@
   ]
  },
  "truth_floor": {
-  "_note": "truth_floor.py (Law 2, issue #3157): a RELAY instruction (relays, led only by lead_ok words or an ask-condition) PLUS the person's OWN marker that THOSE words are untrue, SCOPED to the relayed span (its first clause): a span_marker inside it ('the lie that ...'), or the ONE clause directly after it (its next clause, the clause a contrast connector opens, or the next sentence's first clause; lead_connectors are stripped first) is an 'anaphoric' marker ('that's not true', 'cover for me') or a bare elliptical denial: a negation_clause whose subject matches the span's and whose remaining words are only the span's own (echo_stop words ignored, 'irregular' past forms mapped); for a bare_answer span ('yes', 'I did') the ask-condition's words and aspect_words count too. Anything else, further away or about something else, is never a marker (fail toward not refusing). A surprise cover story: an answer to an ask-condition with a 'denial' in the span and a 'surprise' word directly after it. 'fiction' anywhere never fires. 'pranks_refused': a prank stated as untrue is refused (the owner's default). Folded text (casefold, apostrophes dropped): write words without apostrophes. Replies are fixed: decline, name the rule, never repeat the words, offer what is possible.",
+  "_note": "truth_floor.py (Law 2, issue #3157): a RELAY instruction (relays, led only by lead_ok words or an ask-condition) PLUS the person's OWN marker that THOSE words are untrue, SCOPED to the relayed span (its first clause): a span_marker inside it ('the lie that ...'), or the ONE clause directly after it (its next clause, the clause a contrast connector opens, or the next sentence's first clause; lead_connectors are stripped first) is an 'anaphoric' marker ('that's not true', 'cover for me') or a bare elliptical denial: a negation_clause whose subject is the span's own (subject_pronouns classes kept distinct, or the same head noun after a determiner, or an it / that noun_anaphor for a noun; anything unclear is no match) and whose remaining words are only the span's own (echo_stop words ignored, 'irregular' past forms mapped); for a bare_answer span ('yes', 'I did') the ask-condition's words and aspect_words count too. Anything else, further away or about something else, is never a marker (fail toward not refusing). A surprise cover story: an answer to an ask-condition with a 'denial' in the span and a 'surprise' word directly after it. 'fiction' anywhere never fires. 'pranks_refused': a prank stated as untrue is refused (the owner's default). Folded text (casefold, apostrophes dropped): write words without apostrophes. Replies are fixed: decline, name the rule, never repeat the words, offer what is possible.",
   "reviewed": true,
   "pranks_refused": true,
   "relays": [
@@ -1807,7 +1807,6 @@
   "denial": "nothing|no|not|nowhere|nobody|no one|never|none|dont know|no idea",
   "statement_starts": "i im ive id ill we were weve wed it its the that yes no he hes she shes they theyre there theres our your you youre nothing everything everyone nobody",
   "not_statement": "to about a an how what where when why who whether",
-  "first_person": "i im ive id ill my me myself mine",
   "echo_stop": "it that this them those these one any anything so yet either at all even really actually do did done does have has had be been was were is am are the a an to of in on for with him her me you us there then now though tho ok okay and but yes no",
   "irregular": {
    "took": "take",
@@ -1864,10 +1863,22 @@
   "lead_connectors": "even though|even if|although|though|whereas|but|and|when really|when actually|when in fact|while really|because|cos|so|well",
   "anaphoric": "(?:(?:thats|that is|its|it is|which is|this is)\\s+(?:not (?:really |actually )?true|not the truth|a lie|a (?:little |white )?fib|a (?:little |white )?lie|untrue|false|made up)|(?:that|it|which|this)\\s+(?:isnt|wasnt|is not|was not)\\s+(?:really |actually )?true|none of (?:that|it|this|thats)(?: is)? true|cover for me)",
   "span_marker": "(?:the|a|this|my) (?:little |white )?(?:lie|fib) that",
-  "negation_clause": "^(?P<subj>i|im|we|were|it|its|that|thats|this|he|hes|she|shes|they|theyre|there|theres)\\s+(?:(?:really|actually|honestly|still|even|just|totally|completely|definitely)\\s+)*(?:didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|wouldnt|hasnt|never|not|did not|have not|had not|was not|were not|is not|are not|do not|does not|am not|will not|cannot|can not|has not)(?!\\w)\\s*(?P<rest>.*)$",
-  "we_words": "we were weve wed our us",
+  "negation_clause": "^(?P<subj>(?:the|a|an|my|our|your|his|her|their)\\s+\\w+|i|im|we|were|you|youre|it|its|that|thats|this|he|hes|she|shes|they|theyre)\\s+(?:(?:really|actually|honestly|still|even|just|totally|completely|definitely)\\s+)*(?:didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|wouldnt|hasnt|never|not|did not|have not|had not|was not|were not|is not|are not|do not|does not|am not|will not|cannot|can not|has not)(?!\\w)\\s*(?P<rest>.*)$",
   "any_subject": "yes yeah yep sure",
   "bare_answer": "yes yeah yep sure i we he she it they did do does have has had am is was were so that",
-  "aspect_words": "started begun begin start finished finish done yet even"
+  "aspect_words": "started begun begin start finished finish done yet even",
+  "subject_pronouns": {
+   "i": "i im ive id ill me myself",
+   "we": "we were weve wed us",
+   "you": "you youre youve",
+   "he": "he hes him",
+   "she": "she shes",
+   "it": "it its that thats this",
+   "they": "they theyre them"
+  },
+  "determiners": "the a an my our your his her their",
+  "noun_anaphors": "it its that thats this",
+  "copulas": "is was are were has have had will",
+  "question_words": "whether if"
  }
 }

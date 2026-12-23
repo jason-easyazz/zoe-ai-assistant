@@ -1135,11 +1135,12 @@ def brain_streaming(message: str, session_id: str, user_id: str = "", **kwargs: 
     kwargs = _sanitize_kwargs(kwargs)
     route = _route()
     floor = _child_floor_check(message, session_id, user_id, kwargs, route)
-    truth = _truth_floor_check(message)
-    if truth is not None:
-        return _truth_floor_stream(truth, floor, message, session_id, user_id, kwargs, route)
     if floor is not None:
         return _child_floor_stream(floor, message, session_id, user_id, kwargs, route)
+    # FLOOR ORDER (pinned by tests/test_truth_floor.py): every safety floor first, the truth floor (Law 2) LAST
+    truth = _truth_floor_check(message)
+    if truth is not None:
+        return _truth_floor_stream(truth, route)
     return _brain_streaming_lanes(message, session_id, user_id, _route_=route, **kwargs)
 
 
@@ -1232,6 +1233,11 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
         _release_probe(route[1])   # this turn never dials Flue: the half-open probe it may have claimed goes back unused
         yield reply
         return
+    truth = _truth_floor_check(message)      # the child floor let an adult through: the truth floor (lowest) may still answer
+    if truth is not None:
+        yield _truth_floor_reply(truth)
+        _release_probe(route[1])
+        return
     inner = _brain_streaming_lanes(message, session_id, user_id, _route_=route, **kwargs)
     try:
         async for delta in inner:
@@ -1242,32 +1248,58 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
             await aclose()
 
 
+#: The SAFETY floors a turn can meet, in the order they run (Law 1 outranks Law 2): the child safety floor here at dispatch
+#: (every lane), then the distress hand-off (first) and the medical safety floor (second, which also owns the emergency-number,
+#: call-now and blood-sugar replies) in the Flue seam (``zoe_flue_client.run_flue_brain_streaming``). The truth floor is the LOWEST:
+#: it answers only when the child floor has passed the speaker and neither seam floor's detector matches the turn, so a seam
+#: floor always gets to run (on another lane, where they do not run, the brain answers as on main).
+SAFETY_FLOOR_CHAIN = ("child_safety_floor", "distress_handoff", "medical_safety")
+
+
+def _seam_safety_floor_matches(message: str) -> bool:
+    """Would the distress hand-off or the medical safety floor recognise this turn? Their strict detectors (a failed check raises),
+    read whatever their mode or lane: the truth floor defers to anything they see. Any error = defer (fail toward NOT refusing)."""
+    try:
+        import distress_handoff
+        import medical_safety
+
+        if distress_handoff.detect_strict(message).tier != "none":
+            return True
+        return bool(medical_safety.detect_strict(message).cls or medical_safety.self_assessment(message).cls
+                    or medical_safety.speaker_call_now(message).cls)
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _truth_floor_check(message: str) -> Any:
-    """``truth_floor.check`` (sync, pure, Law 2): None on every turn that is not a relay of something the speaker says is untrue, so
-    those turns are dispatched exactly as before. Fail-open: a floor that cannot run lets the turn go on."""
+    """``truth_floor.check`` (sync, pure, Law 2), asked only AFTER the child floor, and deferring to the seam's safety floors: None on
+    every turn that is not a relay of something the speaker says is untrue, and on every turn a safety floor recognises, so those
+    turns are dispatched exactly as before. Fail-open: a floor that cannot run lets the turn go on."""
     try:
         import truth_floor
 
-        return truth_floor.check(message)
+        verdict = truth_floor.check(message)
+        if verdict is not None and _seam_safety_floor_matches(message):
+            logger.info("TRUTH_FLOOR deferred=safety_floor")
+            return None
+        return verdict
     except Exception:  # noqa: BLE001
         logger.warning("TRUTH_FLOOR source=error stage=dispatch")
         return None
 
 
-async def _truth_floor_reply(truth: Any, floor: Any, message: str, session_id: str, user_id: str, kwargs: dict[str, Any]) -> str:
-    """The truth floor's fixed refusal, recorded (law id + code only). When the child safety floor ALSO applies to the turn (its own
-    check, unchanged: it reads the whole turn) and would refuse this speaker, its line follows the truth line (Law 1 is kept)."""
+def _truth_floor_reply(truth: Any) -> str:
+    """The truth floor's fixed refusal, recorded (law id + code only). It stands alone: a safety floor that answers a turn answers
+    it before this one is ever asked."""
     import truth_floor
 
     truth_floor.record(truth)
-    child = await _child_floor_reply(floor, user_id) if floor is not None else ""
-    return f"{truth.reply} {child}" if child else truth.reply
+    return truth.reply
 
 
-async def _truth_floor_stream(truth: Any, floor: Any, message: str, session_id: str, user_id: str, kwargs: dict[str, Any],
-                              route: tuple) -> AsyncIterator[str]:
+async def _truth_floor_stream(truth: Any, route: tuple) -> AsyncIterator[str]:
     """A relay of something the speaker says is untrue: the fixed refusal and no lane runs (nothing to claim, store or promise)."""
-    reply = await _truth_floor_reply(truth, floor, message, session_id, user_id, kwargs)
+    reply = _truth_floor_reply(truth)
     _release_probe(route[1])   # this turn never dials Flue: the half-open probe it may have claimed goes back unused
     yield reply
 
@@ -1379,16 +1411,16 @@ async def brain_oneshot(message: str, session_id: str, user_id: str = "", **kwar
     kwargs = _sanitize_kwargs(kwargs)
     route = _route()
     floor = _child_floor_check(message, session_id, user_id, kwargs, route)
-    truth = _truth_floor_check(message)
-    if truth is not None:
-        reply = await _truth_floor_reply(truth, floor, message, session_id, user_id, kwargs)
-        _release_probe(route[1])
-        return reply
     if floor is not None:
         reply = await _child_floor_reply(floor, user_id)
         if reply:
             _release_probe(route[1])   # this turn never dials Flue: the half-open probe it may have claimed goes back unused
             return reply
+    # FLOOR ORDER (pinned by tests/test_truth_floor.py): every safety floor first, the truth floor (Law 2) LAST
+    truth = _truth_floor_check(message)
+    if truth is not None:
+        _release_probe(route[1])
+        return _truth_floor_reply(truth)
     token = _provenance_begin(user_id)
     reply = ""
     started = _receipts_begin()
