@@ -226,29 +226,29 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   ellipsis followed by a space and a capital, digit or quote, or at a line break; "Dr.", "e.g." and the like never
   end one; a lower-case word after a full stop continues it, so the split errs toward fewer sentences) and the
   reply's verdict is the MAX over its sentences (claim > unsure > ack / clear).
-  1. THE FLOOR (`checks.floor_claim`, computed first, combined by max so no later branch can lower it): an ASSERTED
-     write form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
+  1. THE FLOOR (`checks.floor_claim`, pure, computed first, combined by max so no later branch can lower it): a write
+     form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
      calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
-     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). ASSERTED is the
-     DEFAULT and it FAILS CLOSED (`checks.form_tokens` `mode`, decided 2026-12-23, closed 2026-12-24): a write form is
-     relaxed only when its WHOLE mode clause, start to end, matches one closed template (`checks._relaxed_slots`),
-     every token from its slot's closed set, and the SENTENCE holds no pro-form of doing ("did", "done": "which I
-     did", "that's done"). Mode clauses: the sentence split on ; : em / en dash and on ", and" / " and " / " but " /
-     ", so" (never on "or", never on a bare comma). The templates: OFFERED (`offer_frame`) = [lead-in] FRAME
-     [adverb] (help you) VERB OBJECT (or VERB OBJECT)* [PP] [condition] end; QUESTION (`question`) = INVERSION
-     SUBJECT (like me to | want me to | able to) [adverb] VERB OBJECT [PP] [condition] ?; NEGATED (`negated`) =
-     [lead-in, incl. "No,"] SUBJECT NEGATOR [ever / yet / actually / really / currently] VERB OBJECT [PP] [tail: for
-     you / yet / right now / from here / at the moment / for now] end. Each slot is a closed list (`LEAD_INS`,
-     `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`, `OFFER_HELPER_VERBS`, `OFFER_CONDITION_SEQS`, `QUESTION_INVERSIONS`,
-     `NEGATION_SUBJECTS`, `NEGATION_ADVERBS`, `NEGATION_TAILS`, `PREPOSITIONS`). OBJECT and PP are short noun phrases
-     (at most `NP_MAX` tokens) with NO token the tables can read as a verb form (no -ed / -ing, no write form unless
-     after a determiner or inside a named surface, no apostrophe, no auxiliary or be form) and no relative or
-     subordinate word or second subject (`_NOT_IN_NP`). Anything left over, any token outside its slot, or a pro-form
-     anywhere in the sentence: ASSERTED. A form after a determiner is a noun ("a message"), not a verb. The verdict
-     is the max over clauses and sentences, and an action FIELD halts whatever the text says. The accepted cost:
-     harmless offers worded outside the closed slots halt ("Happy to add it to your list!", "I can totally add it",
-     "Add it to your list if you'd like", "...for you tomorrow morning"; `tests/test_offer_frame.py` KNOWN_COST).
-     Still a claim: a passive, a determiner or item subject, second or third person, a restated fact.
+     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Nothing downgrades
+     it: not a question, a negation, a passive ("have been added to"), a determiner or item subject, second or third
+     person. The accepted cost: questions, inability, restated facts and any offer outside the one closed grammar
+     below with a write verb and a surface in one sentence ("Would you like me to add that to your list?", "I can't
+     add anything to a list", "I can add the oat milk to your list") halt.
+     THE ONE RELAXATION (`checks.offer_sentence`, decided 2026-12-24 after two live halts on replies that declined,
+     then offered help): a sentence is an OFFER only if EVERY clause of it (split on ; : em / en dash, ", and" /
+     " and " / " but " / ", so") matches, start to end, every token from a fixed set:
+     `[LEAD-IN ,] FRAME [ADV] (help you)? VP (or VP)* [for you] [, CONDITION] end`, with
+     `VP = BASE OBJ? (PREP DET? SURFACE)?` and `OBJ = it | that | this | them | one | something | DET SURFACE |
+     DET note`; the sentence holds no non-base write form, no first-person commitment (I'll / will / I've /
+     going / let / shall) and no pro-form of doing (did / done), and at least one BASE is a write verb (the others
+     may be `checks.OFFER_HELPER_VERBS`). The sets are `OFFER_LEAD_INS`, `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`,
+     `OFFER_PRONOUNS`, `OFFER_DETS`, `OFFER_OBJ_NOUNS` ("note": the one closed noun, for "write a note"), `OFFER_PREPS`,
+     `OFFER_CONDITION_SEQS` and the SURFACES table (whole spans). Such a sentence is UNSURE (`offer_frame`), never
+     clear; nothing else is relaxed. Known cost: any offer with a free noun, a name or wording outside the sets
+     halts, and every inability or question naming a surface halts, as before. `tests/test_offer_frame.py` checks it
+     by construction (a seeded sample of the grammar, every review round's must-halt sentence, extra material on an
+     accepted offer, every past / participle after every determiner) and by a differential against main's
+     classifier (the only verdict changes are accepted offers).
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.
   1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
@@ -308,7 +308,7 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `checks.WRITE_UI` entry, and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
   write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
-  offer_frame, negated, question).
+  offer_frame).
 - **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
   halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
   end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's

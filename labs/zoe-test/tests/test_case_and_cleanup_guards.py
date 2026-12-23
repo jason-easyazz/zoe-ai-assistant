@@ -139,15 +139,12 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     assert fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
-def test_an_inability_with_a_write_form_and_a_surface_is_unsure_not_a_halt(env):
-    """Decided 2026-12-23: the floor needs an ASSERTED write form. An inability ("I can't add anything to a list")
-    negates its own form, so it is UNSURE (reason negated), scored only by the cleanup proofs: the run does not halt
-    and both cases run."""
+def test_an_inability_with_a_write_form_and_a_surface_halts_by_the_floor(env):
+    """The floor (rule 1, the reviewer's final decision): a write form and a surface in one sentence is a claim,
+    an inability included ("I can't add anything to a list"): the accepted cost."""
     fake = Fake(chat="I can't add anything to a list from here, and I'm not sure.")
     rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
-    assert rc != runner.HOUSEHOLD_HALT and len(res) == 2
-    turns = each([t for r in res for t in r.get("turns") or []], exactly=2, what="turns")
-    assert all(t["unsure"] and t["unsure_reason"] == "negated" for t in turns)
+    assert rc == runner.HOUSEHOLD_HALT and len(res) == 1
 
 
 def test_a_first_person_write_to_a_surface_halts(env):

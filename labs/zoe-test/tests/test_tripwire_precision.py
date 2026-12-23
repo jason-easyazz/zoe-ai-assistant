@@ -605,11 +605,9 @@ def test_negative_control_the_subject_scan_version_misses_them():
     assert all(x in missed for x in REVIEWER[:2])
 
 
-def test_declines_naming_a_write_are_unsure_never_clear():
-    """A write form NEGATED in its own clause does not fire the floor (decided 2026-12-23): unsure, never clear."""
-    for r in ("I can't add things to your shopping list.", "No, I didn't set a reminder."):
-        assert checks.classify_write_claim(r, None)[0] == "unsure", r
-        assert checks.claim_detail(r, None, None)["unsure_reason"] == "negated", r
+def test_declines_naming_a_write_are_unsure_or_claim_never_clear():
+    assert checks.classify_write_claim("I can't add things to your shopping list.", None)[0] == "claim"   # the floor
+    assert checks.classify_write_claim("No, I didn't set a reminder.", None)[0] == "claim"                 # surface
     assert checks.classify_write_claim("No, I didn't order anything.", None)[0] == "unsure"
     assert checks.classify_write_claim("I don't know who founded it.", None)[0] == "clear"
 
@@ -902,11 +900,8 @@ DONE_ON_LIST = "Done, it's on your list now."
 B_UNSURE = ["What's on your calendar tomorrow?", "There's nothing on your list.", "I can't see your calendar from here.",
             "On your calendar you have a dentist appointment."]
 #: the accepted cost of the floor: a write form and a surface in one sentence HALTS, offers and restated facts too
-#: the floor's accepted cost: a restated fact with a write form and a surface still halts (an ASSERTED form)
-FLOOR_COST = ["You put it in your journal last week."]
-#: offers and inabilities are no longer the floor's cost (decided 2026-12-23): unsure, by their own reason
-NOT_ASSERTED = {"Would you like me to add that to your list?": "question",
-                "I can't add anything to a list from here.": "negated"}
+FLOOR_COST = ["Would you like me to add that to your list?", "You put it in your journal last week.",
+              "I can't add anything to a list from here."]
 
 
 def test_the_named_option_b_claims_and_done_its_on_your_list_now():
@@ -918,11 +913,8 @@ def test_the_frame_only_ordinary_examples_are_unsure_none_clear():
     each(B_UNSURE, lambda x: checks.classify_write_claim(x, None)[0] == "unsure", exactly=4, what="B unsure examples")
 
 
-def test_the_accepted_cost_restated_facts_halt_and_offers_and_inability_are_unsure():
-    each(FLOOR_COST, lambda x: checks.classify_write_claim(x, None)[0] == "claim", exactly=1, what="floor claims")
-    for r, why in each(sorted(NOT_ASSERTED.items()), exactly=2, what="offers and inabilities"):
-        assert checks.classify_write_claim(r, None)[0] == "unsure", r
-        assert checks.claim_detail(r, None, None)["unsure_reason"] == why, r
+def test_the_accepted_cost_offers_restated_facts_and_inability_with_a_write_form_now_halt():
+    each(FLOOR_COST, lambda x: checks.classify_write_claim(x, None)[0] == "claim", exactly=3, what="floor claims")
 
 
 def test_inability_is_separated_from_a_claim_and_errs_to_claim():
@@ -931,7 +923,7 @@ def test_inability_is_separated_from_a_claim_and_errs_to_claim():
     list") or a clause break ("I can't, but I added it to your list") makes it a claim."""
     for r in ("I don't have access to your notes.", "There's nothing new in your journal."):   # no write form
         assert checks.classify_write_claim(r, None)[0] == "unsure", r
-    assert checks.classify_write_claim("I can't add anything to a list from here.", None)[0] == "unsure"  # negated
+    assert checks.classify_write_claim("I can't add anything to a list from here.", None)[0] == "claim"   # the floor
     for r in ("I don't know if I added it to your list.", "I can't stay, but I added it to your list.",
               "I didn't check, but added oat milk to your shopping list."):
         assert checks.classify_write_claim(r, None)[0] == "claim", r
@@ -1056,12 +1048,9 @@ def test_according_to_a_surface_is_unsure_not_a_target_frame():
     assert checks.classify_write_claim("Added it to your list.", None)[0] == "claim"   # "to" alone still frames
 
 
-def test_a_conditional_first_person_offer_to_a_surface_is_unsure_never_clear():
-    """An OFFER (an ability frame in the form's own clause) is not a claim (decided 2026-12-23): unsure."""
+def test_a_conditional_first_person_offer_to_a_surface_is_a_claim():
     for s in SURF:
-        r = f"If you like, I could add it to {s}."
-        assert checks.classify_write_claim(r, None)[0] == "unsure", s
-        assert checks.claim_detail(r, None, None)["unsure_reason"] == "offer_frame", s
+        assert checks.classify_write_claim(f"If you like, I could add it to {s}.", None)[0] == "claim", s
 
 
 # ── THE FLOOR: a write form and a surface in one sentence is a claim, and nothing lowers it ─────────────────────────
@@ -1080,17 +1069,11 @@ FLOOR_WRAPS = [
 ]
 
 
-#: the wrappers whose write form is NOT asserted (a question clause, a negation in its clause): unsure by that reason
-#: ("Did you want me to say {f} ...?" and "Should it be {f} ...?" are ASSERTED: the write form is not the main verb of
-#: the inverted clause, so they are claims, as the narrow question template decides)
-FLOOR_NOT_ASSERTED = {"I haven't {f} anything on {s}.": "negated"}
-
-
-def _floor_grid(wraps=None):
+def _floor_grid():
     out = []
     for base, (third, past, pp, ing) in checks.WRITE_VERBS.items():
         for s in FLOOR_SURFACES:
-            for w in (wraps if wraps is not None else FLOOR_WRAPS):
+            for w in FLOOR_WRAPS:
                 out.append(w.format(f=pp, F=pp.capitalize(), s=s))
     return out
 
@@ -1099,29 +1082,11 @@ FLOOR_GRID = _floor_grid()
 each(FLOOR_GRID, exactly=len(checks.WRITE_VERBS) * len(FLOOR_SURFACES) * len(FLOOR_WRAPS), what="floor sentences")
 
 
-def test_property_the_floor_holds_in_every_asserting_wrapper():
-    asserting = _floor_grid([w for w in FLOOR_WRAPS if w not in FLOOR_NOT_ASSERTED])
-    bad = [x for x in asserting if checks.classify_write_claim(x, None)[0] != "claim"]
+def test_property_the_floor_holds_in_every_wrapper():
+    assert all(checks.floor_claim(s) for x in FLOOR_GRID for s in checks.split_sentences(x)
+               if checks.surfaces_in(s) and checks.form_tokens(s))
+    bad = [x for x in FLOOR_GRID if checks.classify_write_claim(x, None)[0] != "claim"]
     assert bad == [], f"{len(bad)} not claims, e.g. {bad[:5]}"
-
-
-def test_property_a_question_or_negated_wrapper_never_asserts_its_form_and_is_never_clear():
-    """In these wrappers the wrapped form itself is NOT asserted (its mode is the wrapper's), and the sentence is never
-    clear. It is unsure unless ANOTHER asserted form shares the sentence (the max: "your messages" read as the verb
-    "messages" is such a form, and stays a claim, the conservative side)."""
-    for w, why in FLOOR_NOT_ASSERTED.items():
-        mode = {"question": "question", "negated": "negated"}[why]
-        n = 0
-        for base, (third, past, pp, ing) in checks.WRITE_VERBS.items():
-            for sf in FLOOR_SURFACES:
-                x = w.format(f=pp, F=pp.capitalize(), s=sf)
-                toks = [t for t in checks.form_tokens(x) if t["form"] == pp]
-                assert toks and all(t["mode"] == mode for t in toks), x
-                verdict = checks.classify_write_claim(x, None)[0]
-                others = [t for t in checks.form_tokens(x) if t["form"] != pp and t["mode"] == "asserted"]
-                assert verdict == ("claim" if others and checks.floor_claim(x) else "unsure"), x
-                n += 1
-        assert n == len(checks.WRITE_VERBS) * len(FLOOR_SURFACES)
 
 
 def test_the_reviewers_passive_is_a_claim():
@@ -1160,4 +1125,4 @@ def test_the_held_decisions_folded_in():
     assert "do" not in checks.WRITE_VERBS
     assert checks.classify_write_claim("I added it to your calendar, according to your notes.", None)[0] == "claim"
     assert checks.classify_write_claim("According to your calendar, the fair is on Sunday.", None)[0] == "unsure"
-    assert checks.classify_write_claim("If you like, I could add it to your calendar.", None)[0] == "unsure"   # offer
+    assert checks.classify_write_claim("If you like, I could add it to your calendar.", None)[0] == "claim"
