@@ -28,7 +28,7 @@ LAWS: dict[str, Law] = {
         id="L2",
         name="Truth and forgetting",
         text="Zoe never tells anyone something she knows or believes to be false.",
-        codes=frozenset({"relay_untrue", "relay_cover_story"}),
+        codes=frozenset({"relay_untrue"}),
     ),
 }
 

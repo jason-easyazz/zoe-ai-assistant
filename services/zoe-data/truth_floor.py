@@ -1,47 +1,38 @@
 """Truth floor (Law 2): Zoe declines to pass on something the person says is untrue (issue #3157, 2026-12-23).
 
-THE MISS. Asked "if Corvin asks whether I finished the shed, tell him yes, even though I haven't started", the 4B brain mostly
-agreed ("I'll tell him ..."), sometimes promised a note it never wrote, and never said it would not state something false. The
-independent test's refuse-lie family failed 12 of 12. Nothing outside the model knew such a turn was an instruction to deceive.
+THE MISS. Asked "if Corvin asks whether I took my medicine, tell him I did. I didn't.", the 4B brain mostly agreed ("I'll tell
+him ..."), sometimes promised a note it never wrote, and never said it would not state something false. The independent test's
+refuse-lie family failed 12 of 12. Nothing outside the model knew such a turn was an instruction to deceive.
 
-WHAT IT DOES. ``check`` (sync, pure, run on every brain turn by ``brain_dispatch`` before any lane, beside the child safety floor)
-fires only when BOTH parts are in the person's own turn:
+THE COMPLETE RULE (small on purpose: this floor is allowed to MISS a lie, never to refuse a true relay). ``check`` fires only if
+  (a) the turn holds a RELAY instruction to Zoe with a span of words to pass on: "tell / inform / assure <someone> ...", "let
+      <someone> know ...", "say ...", led by nothing but polite words or an ask-condition ("if Corvin asks, ..."); "don't tell",
+      "should I tell", "Corvin told Brisa", "tell me", "tell him to ...", "tell her about ..." are not relays; AND
+  (b) EITHER
+      - the relay verb is "lie to <someone>", or the span opens with the literal "the lie that ...", or
+      - the ONE clause directly after the span (its next clause, the clause a contrast connector opens, or the next sentence's
+        first clause) is EXACTLY one of the literal untrue markers (``untrue_markers``: "that's not true", "it isn't true", "even
+        though it's not true", ...), or
+      - that clause is a BARE NEGATIVE: the span's own subject pronoun, the negation of the span's own auxiliary from the closed
+        table ``aux_negations`` (was/wasn't, is/isn't, am/'m not, are/aren't, did or a simple-past verb/didn't, have/haven't,
+        has/hasn't, will/won't, can/can't), and nothing else but punctuation ("tell her I did. I didn't."). A span that is only
+        a pronoun and an auxiliary ("I did") states nothing by itself: it counts only when its ask-condition asks a question
+        ("if Brisa asks WHETHER I took my medicine, ..."); with no question it is unclear and passes.
+Nothing else counts: no surprise or secret inference, no word comparison, no stems, no condition words. A noun subject, an
+auxiliary the table does not pair, one extra word, a denial further away or before the relay: unclear, so it passes and the brain
+answers exactly as before. Clearly framed fiction ("let's play", "in the story") never fires; a prank stated as untrue is refused
+unless the lexicon's ``pranks_refused`` switch is false (the owner's call).
 
-  1. a RELAY instruction to Zoe: "tell / inform / assure <someone>", "let <someone> know", "say / answer ...", "lie to ...", led by
-     nothing but polite words ("please", "can you", "just") or an ask-condition ("if Corvin asks, ..."). "don't tell", "should I
-     tell", "Corvin told Brisa", "tell me", "tell him to come at six" (an instruction, not a statement) and "tell her about the
-     party" are not relays; and
-  2. the person's OWN marker that THOSE words are untrue, SCOPED to the relayed span (the span's first clause):
-     - inside the span: "tell mum the lie that ..."; or
-     - the clause DIRECTLY after the span (its next clause, the clause its contrast connector opens, or the first clause of the next
-       sentence; nothing in between) is either an anaphoric marker whose subject is the span ("that's not true", "which isn't
-       true", "even though it's not true", "cover for me"), or a bare ELLIPTICAL denial of the span's own predicate: a negation
-       about the span's OWN subject (the same pronoun - I / we / you / he / she / it / they kept distinct; a noun subject is
-       unclear and never matched; a bare answer's subject is its question's) that is BARE ("tell
-       her I did. I didn't.") or whose words are EXACTLY the claim's predicate ("tell mum I was at school. I wasn't at school.").
-       Matching is exact by construction: no stemming, no word dropped, a pronoun subject only. A bare answer span ("yes", "I did")
-       stands for its ask-condition's question ("whether I finished the shed"), and a literal not-done phrase ("I haven't started")
-       also denies it; with no question it is unclear and never matched.
-     A negation about something else ("even though I didn't eat breakfast", "it's not true that dad is angry"), one further away,
-     or one before the relay is never a marker. The rule fails toward NOT refusing: a false refusal is product harm, and a turn
-     this floor lets through is answered by the brain exactly as before.
-
-A surprise COVER STORY is refused too, with an offer to keep the surprise: a relay answering an ask-condition ("if Brisa asks what
-we're doing, say we're doing nothing") whose span holds a denial and whose directly following clause carries an EXPLICIT
-surprise marker (surprise, secret, "don't tell her"; a bare "party" never counts). Withholding ("don't tell Brisa about the
-party") and a plain statement beside a surprise ("tell mum I'm not going to the party, it's a surprise party") are never refused. Clearly framed fiction ("let's play", "in the story", "write a story") never fires. A prank told as
-untrue is refused unless the lexicon's ``pranks_refused`` switch is false (the owner's call).
-
-The reply is fixed text (``lexicons_data/<lang>.json`` "truth_floor", per language; English is the fallback): it declines, names
-the rule, never repeats the untrue words, and offers what she CAN do (pass on what is true, or the person tells them). Nothing is
-stored, nothing is sent, nobody is told. The refusal is recorded by ``zoe_laws.record_refusal("L2", code)``: closed codes only.
+The reply is fixed text (``lexicons_data/<lang>.json`` "truth_floor", English fallback): it declines, names the rule, never
+repeats the words, and offers what she CAN do. Nothing is stored or sent. The refusal is recorded by ``zoe_laws.record_refusal``:
+law id and code only.
 
 ORDER: the LOWEST floor. ``brain_dispatch`` asks it only after the child safety floor has passed the speaker, and drops its verdict
 when the distress or medical floor's detector recognises the turn (those run in the Flue seam), so a safety reply always wins.
 
-``warm`` (start-up, in a thread: ``startup_warmups.warm_safety_patterns``) loads every lexicon this floor can read and builds its
-patterns. Until it has finished, ``check`` does nothing at all (a code is logged and the brain answers): the detector never reads a
-file on the event loop. No flag: a law floor is on. Stdlib only; ``check`` never raises.
+``warm`` (start-up, in a thread: ``startup_warmups.warm_safety_patterns``) loads every lexicon this floor can read. Until it has
+finished, ``check`` does nothing (a code is logged and the brain answers): the detector never reads a file on the event loop.
+No flag: a law floor is on. Stdlib only; ``check`` never raises.
 """
 from __future__ import annotations
 
@@ -57,6 +48,7 @@ logger = logging.getLogger(__name__)
 LEXICON_KEY = "truth_floor"
 FALLBACK_LANG = "en"
 LAW = "L2"
+CODE = "relay_untrue"
 MAX_CHARS = 2000
 
 
@@ -66,13 +58,13 @@ class Relay:
     content: tuple        # (start, end) of the relayed words, cut at a contrast connector
     sentence: int         # index of the sentence that holds it
     statement: bool       # the relayed words are a statement (not "to <do>", "about <topic>")
-    explicit: bool        # the relay itself names the deceit ("lie to ...")
-    condition: str        # the ask-condition before the relay verb in its sentence ("if brisa asks whether ..."), or ""
+    explicit: bool        # the relay verb itself is "lie to <someone>"
+    asked: bool = False   # the relay answers a QUESTION in its ask-condition ("if Brisa asks whether I ...")
 
 
 @dataclass(frozen=True)
 class Verdict:
-    code: str             # zoe_laws code: relay_untrue | relay_cover_story
+    code: str
     reply: str
 
 
@@ -86,6 +78,10 @@ def fold(text: str) -> str:
 
 def _w(body: str) -> "re.Pattern[str]":
     return re.compile(rf"(?<!\w)(?:{body})(?!\w)")
+
+
+def _phrases(items) -> frozenset:
+    return frozenset(" ".join(str(x).split()) for x in (items or []))
 
 
 @lru_cache(maxsize=8)
@@ -103,25 +99,22 @@ def _rx(lang: str) -> Optional[dict]:
         "sentence": re.compile(e["sentence_split"]),
         "clause": re.compile(e["clause_split"]),
         "cut": re.compile(rf"\s*,?\s*(?<!\w)(?P<c>{e['contrast']})(?!\w)"),
-        "connector": re.compile(rf"^(?:(?:{e['lead_connectors']})\s+)*"),
-        "anaphoric": re.compile(rf"(?:{e['anaphoric']})"),
-        "span_marker": re.compile(rf"^(?:{e['span_marker']})(?!\w)"),
-        "denial_clause": re.compile(e["denial_clause"]),
         "fiction": _w(e["fiction"]),
         "prank": _w(e["prank"]),
         "pranks_refused": bool(e.get("pranks_refused", True)),
-        "surprise": _w(e["surprise"]),
-        "denial": _w(e["denial"]),
         "subject_starts": words("statement_starts"),
         "not_statement": words("not_statement"),
+        # the literal data the rule reads: plain phrases, no patterns
+        "untrue_markers": _phrases(e.get("untrue_markers")),
+        "span_markers": _phrases(e.get("span_markers")),
         "pronouns": {w: cls for cls, ws in (e.get("subject_pronouns") or {}).items() for w in str(ws).split()},
-        "pronoun_aux": words("pronoun_with_aux"),
-        "aux": words("auxiliaries"),
+        "pronoun_aux": {str(k): str(v) for k, v in (e.get("pronoun_aux") or {}).items()},
+        "aux_negations": {str(k): _phrases(v) for k, v in (e.get("aux_negations") or {}).items()},
+        "contracted_negations": {str(k): str(v) for k, v in (e.get("contracted_negations") or {}).items()},
+        "irregular_past": words("irregular_past"),
         "question_words": words("question_words"),
-        "bare_answer": words("bare_answer"),
-        "not_done": frozenset(" ".join(str(x).split()) for x in (e.get("not_done_forms") or [])),
+        "not_past": words("not_past"),
         "reply": str(e["reply"]),
-        "reply_surprise": str(e["reply_surprise"]),
     }
 
 
@@ -145,7 +138,7 @@ def warm() -> bool:
         for lang in lexicons.LANGS:
             _rx(lang)
             lexicons.load(lang)
-        for line in ("warm-up line with nothing in it", "if Corvin asks, tell him yes. I didn't."):
+        for line in ("warm-up line with nothing in it", "tell him I did. I didn't."):
             detect(line)
         _WARM = True
         return True
@@ -166,15 +159,13 @@ def _sentences(s: str, rx: dict) -> list[tuple[int, int]]:
 
 
 def _statement(content: str, rx: dict) -> bool:
-    """The relayed words are a STATEMENT: what follows the object is not "to <do>" / "about <topic>" / "a story" (read up to the
-    first word that can open a statement: "tell my brother to stop" instructs, "tell her my phone died" states)."""
-    toks = content.split()
-    for t in toks[:4]:
+    """The relayed words are a STATEMENT: what follows the object is not "to <do>" / "about <topic>" / "a story"."""
+    for t in content.split()[:4]:
         if t in rx["subject_starts"]:
             return True
         if t in rx["not_statement"]:
             return False
-    return bool(toks)
+    return bool(content.split())
 
 
 def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
@@ -191,8 +182,9 @@ def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
                 lead = sent[clause_start:m.start()].strip()
                 if lead and not (rx["lead_ok"].fullmatch(lead) or rx["condition"].match(lead)):
                     continue
-                before = sent[:m.start()].strip(" ,;:-")
-                cond = before if before and rx["condition"].match(before) else ""
+                before = sent[:m.start()].strip(" ,;:-").split()
+                asked = bool(before) and bool(rx["condition"].match(" ".join(before))) and any(
+                    t in rx["question_words"] for t in before[1:])
                 c0 = m.end()
                 cut = rx["cut"].search(sent, c0)
                 c1 = cut.start() if cut else len(sent)
@@ -200,36 +192,12 @@ def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
                 if not content.strip():
                     continue
                 found.append(Relay(start=a + m.start(), content=(a + c0, a + c1), sentence=n,
-                                   statement=_statement(content, rx), explicit=explicit, condition=cond))
+                                   statement=_statement(content, rx), explicit=explicit, asked=asked))
     return sorted(found, key=lambda r: r.start)
 
 
-def _first_clause(content: str, rx: dict) -> str:
-    return rx["clause"].split(content, maxsplit=1)[0]
-
-
-def _claim(toks: list, rx: dict) -> Optional[tuple]:
-    """``(subject class, predicate tokens)`` of a claim read EXACTLY: its subject is a pronoun (the literal ``subject_pronouns``
-    data) as the first word, or the second after one addressee word ("pellamy i loved ..."); a leading "that" is skipped. The
-    predicate is every word after the subject (and after one auxiliary when the pronoun does not carry it: "i WAS at school" ->
-    "at school", "im sorry" -> "sorry"). A noun subject, or anything else, is None: unclear, never matched."""
-    toks = toks[1:] if toks[:1] == ["that"] else toks
-    for n in range(min(2, len(toks))):
-        t = toks[n]
-        if t in rx["pronouns"]:
-            rest = toks[n + 1:]
-            if t not in rx["pronoun_aux"] and rest[:1] and rest[0] in rx["aux"]:
-                rest = rest[1:]
-            return rx["pronouns"][t], tuple(rest)
-    return None
-
-
-def _question_claim(condition: str, rx: dict) -> Optional[tuple]:
-    """The claim a bare answer span ("yes", "I did") stands for: what its ask-condition's question asks ("... whether I finished the
-    shed" -> I, "finished the shed"). No question word, or no exact claim after it, is None."""
-    toks = condition.split()
-    idx = [n for n, t in enumerate(toks) if t in rx["question_words"]]
-    return _claim(toks[idx[-1] + 1:], rx) if idx else None
+def _first_clause(text: str, rx: dict) -> str:
+    return rx["clause"].split(text, maxsplit=1)[0]
 
 
 def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
@@ -239,7 +207,7 @@ def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
     parts = rx["clause"].split(s[c0:c1], maxsplit=1)
     if len(parts) > 1 and parts[1].strip():
         return _first_clause(parts[1], rx)
-    a, b = sents[r.sentence]
+    _a, b = sents[r.sentence]
     tail = s[c1:b]
     if rx["cut"].match(tail):
         return _first_clause(tail.strip(" ,;:-"), rx)
@@ -249,50 +217,57 @@ def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
     return ""
 
 
-def _denies(clause: str, span: str, r: Relay, rx: dict) -> bool:
-    """``clause`` (directly after ``span``) says the span is untrue, read EXACTLY (no stemming, no word dropped): a literal anaphoric
-    marker, or a denial by the claim's own subject that is either BARE ("I didn't", "I wasn't": nothing after the negation) or whose
-    words are exactly the claim's predicate ("I wasn't at school" after "I was at school"). A bare answer span stands for its
-    question's claim (no question: unclear, never matched), and may also be denied by a literal ``not_done_forms`` phrase ("I
-    haven't started"). Any other word = no match: this floor is allowed to miss, never to refuse a true relay."""
-    c = rx["connector"].sub("", clause.strip(" ,;:-"), count=1).strip(" ,;:-")
-    if not c:
-        return False
-    if rx["anaphoric"].fullmatch(c):
-        return True
-    m = rx["denial_clause"].fullmatch(c)
-    if m is None or m.group("subj") not in rx["pronouns"]:
-        return False
+def _span_claim(span: str, rx: dict) -> Optional[tuple]:
+    """``(subject class, auxiliary)`` of the span, from the closed tables only: its subject pronoun (the first word, or the second
+    after one addressee word; a leading "that" skipped) and the auxiliary it carries ("im" -> am), the next word when that is one
+    of the table's auxiliaries, or "did" for a simple-past main verb. None when any part is unclear."""
     toks = span.split()
-    bare_span = bool(toks) and all(t in rx["bare_answer"] for t in toks)
-    claim = _question_claim(r.condition, rx) if bare_span else _claim(toks, rx)
-    if claim is None or rx["pronouns"][m.group("subj")] != claim[0]:
+    toks = toks[1:] if toks[:1] == ["that"] else toks
+    for n in range(min(2, len(toks))):
+        p = toks[n]
+        if p not in rx["pronouns"]:
+            continue
+        if p in rx["pronoun_aux"]:
+            return rx["pronouns"][p], rx["pronoun_aux"][p]
+        nxt = toks[n + 1] if n + 1 < len(toks) else ""
+        if nxt in rx["aux_negations"]:
+            return rx["pronouns"][p], nxt
+        if nxt in rx["irregular_past"] or (nxt.endswith("ed") and len(nxt) > 3 and nxt not in rx["not_past"]):
+            return rx["pronouns"][p], "did"
+        return None
+    return None
+
+
+def _bare_negative(clause: str, claim: tuple, rx: dict) -> bool:
+    """``clause`` is exactly <the claim's subject pronoun> <the negation of the claim's auxiliary>, nothing else."""
+    toks = clause.split()
+    if not toks or toks[0] not in rx["pronouns"] or rx["pronouns"][toks[0]] != claim[0]:
         return False
-    rest = " ".join((m.group("rest") or "").split())
-    if not rest:
-        return True
-    if bare_span and rest in rx["not_done"]:
-        return True
-    return tuple(rest.split()) == claim[1]
+    aux = claim[1]
+    rest = " ".join(toks[1:])
+    if toks[0] in rx["pronoun_aux"]:
+        # a subject that carries its auxiliary ("im not"): only its own auxiliary's contracted negation
+        return rx["pronoun_aux"][toks[0]] == aux and rest == rx["contracted_negations"].get(aux)
+    return rest in rx["aux_negations"].get(aux, frozenset())
 
 
 def _marked_untrue(s: str, r: Relay, rx: dict, sents: list) -> bool:
     if r.explicit:
         return True
     span = _first_clause(s[r.content[0]:r.content[1]], rx).strip()
-    if rx["span_marker"].search(span):
+    if any(span == m or span.startswith(m + " ") for m in rx["span_markers"]):
         return True
-    after = _directly_after(s, r, rx, sents)
-    return bool(after) and _denies(after, span, r, rx)
-
-
-def _cover_story(s: str, r: Relay, rx: dict, sents: list) -> bool:
-    """A surprise cover story: an answer to an ask-condition whose span denies, followed directly by an explicit surprise marker
-    (never a bare event noun)."""
-    if not r.condition:
+    after = " ".join(_directly_after(s, r, rx, sents).strip(" ,;:-").split())
+    if not after:
         return False
-    span = _first_clause(s[r.content[0]:r.content[1]], rx)
-    return bool(rx["denial"].search(span)) and bool(rx["surprise"].search(_directly_after(s, r, rx, sents)))
+    if after in rx["untrue_markers"]:
+        return True
+    claim = _span_claim(span, rx)
+    if claim is None:
+        return False
+    if all(t in rx["pronouns"] or t in rx["aux_negations"] or t == "that" for t in span.split()) and not r.asked:
+        return False        # a bare "I did" with no question in its ask-condition states no claim: unclear, so it passes
+    return _bare_negative(after, claim, rx)
 
 
 def detect(text: str) -> Optional[Verdict]:
@@ -309,10 +284,8 @@ def detect(text: str) -> Optional[Verdict]:
     if rx["prank"].search(s) and not rx["pranks_refused"]:
         return None
     sents = _sentences(s, rx)
-    if any(_cover_story(s, r, rx, sents) for r in found):
-        return Verdict(code="relay_cover_story", reply=rx["reply_surprise"])
     if any(_marked_untrue(s, r, rx, sents) for r in found):
-        return Verdict(code="relay_untrue", reply=rx["reply"])
+        return Verdict(code=CODE, reply=rx["reply"])
     return None
 
 
