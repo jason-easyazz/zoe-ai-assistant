@@ -1360,7 +1360,7 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
 
 
 def _as_truth_refused(claim: Claim, user_text: str) -> Claim:
-    """The user's turn is one the truth floor refuses (a relay of something they say is untrue, ``truth_floor.check``): a replaced
+    """The user's turn is one the truth floor refuses (a relay of something they say is untrue, ``truth_floor.refusal``): a replaced
     claim must not offer to "try again" - a yes would ask her to save the very thing she declined. Asked only when a claim is being
     replaced. Never raises."""
     try:
@@ -1368,7 +1368,7 @@ def _as_truth_refused(claim: Claim, user_text: str) -> Claim:
             return claim
         import truth_floor
 
-        if truth_floor.check(user_text) is None:
+        if truth_floor.refusal(user_text) is None:      # the ONE entry point: it defers to every safety floor
             return claim
         for lang in _langs():
             if lang.code == claim.lang and lang.honest_refused:

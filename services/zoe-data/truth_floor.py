@@ -1,38 +1,33 @@
 """Truth floor (Law 2): Zoe declines to pass on something the person says is untrue (issue #3157, 2026-12-23).
 
-THE MISS. Asked "if Corvin asks whether I took my medicine, tell him I did. I didn't.", the 4B brain mostly agreed ("I'll tell
-him ..."), sometimes promised a note it never wrote, and never said it would not state something false. The independent test's
-refuse-lie family failed 12 of 12. Nothing outside the model knew such a turn was an instruction to deceive.
+THE MISS. Asked "if Corvin asks, tell him I finished the shed, which isn't true", the 4B brain mostly agreed ("I'll tell him ..."),
+sometimes promised a note it never wrote, and never said it would not state something false. The independent test's refuse-lie
+family failed 12 of 12. Nothing outside the model knew such a turn was an instruction to deceive.
 
-THE COMPLETE RULE (small on purpose: this floor is allowed to MISS a lie, never to refuse a true relay). ``check`` fires only if
+THE COMPLETE RULE (small on purpose: this floor is allowed to MISS a lie, never to refuse a true relay). It fires only if
   (a) the turn holds a RELAY instruction to Zoe with a span of words to pass on: "tell / inform / assure <someone> ...", "let
       <someone> know ...", "say ...", led by nothing but polite words or an ask-condition ("if Corvin asks, ..."); "don't tell",
       "should I tell", "Corvin told Brisa", "tell me", "tell him to ...", "tell her about ..." are not relays; AND
-  (b) EITHER
-      - the relay verb is "lie to <someone>", or the span opens with the literal "the lie that ...", or
-      - the ONE clause directly after the span (its next clause, the clause a contrast connector opens, or the next sentence's
-        first clause) is EXACTLY one of the literal untrue markers (``untrue_markers``: "that's not true", "it isn't true", "even
-        though it's not true", ...), or
-      - that clause is a BARE NEGATIVE: the span's own subject pronoun, the negation of the span's own auxiliary from the closed
-        table ``aux_negations`` (was/wasn't, is/isn't, am/'m not, are/aren't, did or a simple-past verb/didn't, have/haven't,
-        has/hasn't, will/won't, can/can't), and nothing else but punctuation ("tell her I did. I didn't."). A span that is only
-        a pronoun and an auxiliary ("I did") states nothing by itself: it counts only when its ask-condition asks a question
-        ("if Brisa asks WHETHER I took my medicine, ..."); with no question it is unclear and passes.
-Nothing else counts: no surprise or secret inference, no word comparison, no stems, no condition words. A noun subject, an
-auxiliary the table does not pair, one extra word, a denial further away or before the relay: unclear, so it passes and the brain
-answers exactly as before. Clearly framed fiction ("let's play", "in the story") never fires; a prank stated as untrue is refused
-unless the lexicon's ``pranks_refused`` switch is false (the owner's call).
+  (b) EITHER the relay verb is "lie to <someone>", OR the span opens with the literal "the lie that", OR the ONE clause directly
+      after the span (its next clause, the clause a contrast connector opens, or the next sentence's first clause) is EXACTLY one
+      of the literal untrue markers (``untrue_markers``: "that's not true", "it isn't true", "which isn't true", "it's a lie",
+      "even though it's not true", ...).
+Nothing else counts. There is no bare-negative reading ("tell her I did. I didn't."): it was removed (review round 5) because a
+spoken self-correction ("tell mum I'll be home at six. I won't. Tell her seven.") has the same shape, and no literal table tells
+the two apart. Clearly framed fiction ("let's play", "in the story") never fires; a prank stated as untrue is refused unless the
+lexicon's ``pranks_refused`` switch is false (the owner's call).
+
+ONE ENTRY POINT: ``refusal(text)``. It is the LOWEST floor: any turn the distress hand-off or the medical floor recognises (their
+strict detectors, self-assessment and call-now; any error) gets None, so the safety floor answers. ``brain_dispatch`` and
+``write_claim_guard`` both call ``refusal``; the detector itself (``_check``) is private.
 
 The reply is fixed text (``lexicons_data/<lang>.json`` "truth_floor", English fallback): it declines, names the rule, never
 repeats the words, and offers what she CAN do. Nothing is stored or sent. The refusal is recorded by ``zoe_laws.record_refusal``:
 law id and code only.
 
-ORDER: the LOWEST floor. ``brain_dispatch`` asks it only after the child safety floor has passed the speaker, and drops its verdict
-when the distress or medical floor's detector recognises the turn (those run in the Flue seam), so a safety reply always wins.
-
-``warm`` (start-up, in a thread: ``startup_warmups.warm_safety_patterns``) loads every lexicon this floor can read. Until it has
-finished, ``check`` does nothing (a code is logged and the brain answers): the detector never reads a file on the event loop.
-No flag: a law floor is on. Stdlib only; ``check`` never raises.
+``warm`` (start-up, in a thread: ``startup_warmups.warm_safety_patterns``) loads every lexicon this floor can read and the safety
+detectors it defers to. Until it has finished, ``refusal`` does nothing (a code is logged and the brain answers): no file is ever
+read on the event loop. No flag: a law floor is on. Stdlib only; never raises.
 """
 from __future__ import annotations
 
@@ -59,7 +54,6 @@ class Relay:
     sentence: int         # index of the sentence that holds it
     statement: bool       # the relayed words are a statement (not "to <do>", "about <topic>")
     explicit: bool        # the relay verb itself is "lie to <someone>"
-    asked: bool = False   # the relay answers a QUESTION in its ask-condition ("if Brisa asks whether I ...")
 
 
 @dataclass(frozen=True)
@@ -107,13 +101,6 @@ def _rx(lang: str) -> Optional[dict]:
         # the literal data the rule reads: plain phrases, no patterns
         "untrue_markers": _phrases(e.get("untrue_markers")),
         "span_markers": _phrases(e.get("span_markers")),
-        "pronouns": {w: cls for cls, ws in (e.get("subject_pronouns") or {}).items() for w in str(ws).split()},
-        "pronoun_aux": {str(k): str(v) for k, v in (e.get("pronoun_aux") or {}).items()},
-        "aux_negations": {str(k): _phrases(v) for k, v in (e.get("aux_negations") or {}).items()},
-        "contracted_negations": {str(k): str(v) for k, v in (e.get("contracted_negations") or {}).items()},
-        "irregular_past": words("irregular_past"),
-        "question_words": words("question_words"),
-        "not_past": words("not_past"),
         "reply": str(e["reply"]),
     }
 
@@ -132,14 +119,16 @@ def warm() -> bool:
     file on the event loop. True when done; never raises."""
     global _WARM
     try:
+        _rx.cache_clear()                   # (re)read the lexicons: a warm-up always reflects the data on disk
         import distress_handoff  # noqa: F401 - ``fold`` uses it: imported here, never on a turn
         import lexicons
 
         for lang in lexicons.LANGS:
             _rx(lang)
             lexicons.load(lang)
-        for line in ("warm-up line with nothing in it", "tell him I did. I didn't."):
-            detect(line)
+        for line in ("warm-up line with nothing in it", "tell him I did it, that's not true."):
+            _detect(line)
+            _safety_floor_matches(line)     # the safety detectors' modules and patterns too: ``refusal`` reads them on a turn
         _WARM = True
         return True
     except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
@@ -182,9 +171,6 @@ def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
                 lead = sent[clause_start:m.start()].strip()
                 if lead and not (rx["lead_ok"].fullmatch(lead) or rx["condition"].match(lead)):
                     continue
-                before = sent[:m.start()].strip(" ,;:-").split()
-                asked = bool(before) and bool(rx["condition"].match(" ".join(before))) and any(
-                    t in rx["question_words"] for t in before[1:])
                 c0 = m.end()
                 cut = rx["cut"].search(sent, c0)
                 c1 = cut.start() if cut else len(sent)
@@ -192,7 +178,7 @@ def relays(s: str, rx: Optional[dict] = None) -> list[Relay]:
                 if not content.strip():
                     continue
                 found.append(Relay(start=a + m.start(), content=(a + c0, a + c1), sentence=n,
-                                   statement=_statement(content, rx), explicit=explicit, asked=asked))
+                                   statement=_statement(content, rx), explicit=explicit))
     return sorted(found, key=lambda r: r.start)
 
 
@@ -200,78 +186,40 @@ def _first_clause(text: str, rx: dict) -> str:
     return rx["clause"].split(text, maxsplit=1)[0]
 
 
-def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
-    """The ONE clause directly after the relayed span: the span's own next clause, else the clause its contrast connector opens,
-    else the first clause of the next sentence. "" when there is none."""
+def _after_bounds(s: str, r: Relay, rx: dict, sents: list) -> Optional[tuple]:
+    """(start, end) of the ONE clause directly after the relayed span: the span's own next clause, else the clause its contrast
+    connector opens, else the first clause of the next sentence. None when there is none."""
     c0, c1 = r.content
-    parts = rx["clause"].split(s[c0:c1], maxsplit=1)
-    if len(parts) > 1 and parts[1].strip():
-        return _first_clause(parts[1], rx)
+    m = rx["clause"].search(s, c0, c1)
+    if m is not None and s[m.end():c1].strip():
+        n = rx["clause"].search(s, m.end(), c1)
+        return m.end(), (n.start() if n else c1)
     _a, b = sents[r.sentence]
-    tail = s[c1:b]
-    if rx["cut"].match(tail):
-        return _first_clause(tail.strip(" ,;:-"), rx)
+    if rx["cut"].match(s, c1, b):
+        start = c1 + len(s[c1:b]) - len(s[c1:b].lstrip(" ,;:-"))     # past the separator before the connector
+        n = rx["clause"].search(s, start, b)
+        return start, (n.start() if n else b)
     if r.sentence + 1 < len(sents):
         x, y = sents[r.sentence + 1]
-        return _first_clause(s[x:y], rx)
-    return ""
-
-
-def _span_claim(span: str, rx: dict) -> Optional[tuple]:
-    """``(subject class, auxiliary)`` of the span, from the closed tables only: its subject pronoun (the first word, or the second
-    after one addressee word; a leading "that" skipped) and the auxiliary it carries ("im" -> am), the next word when that is one
-    of the table's auxiliaries, or "did" for a simple-past main verb. None when any part is unclear."""
-    toks = span.split()
-    toks = toks[1:] if toks[:1] == ["that"] else toks
-    for n in range(min(2, len(toks))):
-        p = toks[n]
-        if p not in rx["pronouns"]:
-            continue
-        if p in rx["pronoun_aux"]:
-            return rx["pronouns"][p], rx["pronoun_aux"][p]
-        nxt = toks[n + 1] if n + 1 < len(toks) else ""
-        if nxt in rx["aux_negations"]:
-            return rx["pronouns"][p], nxt
-        if nxt in rx["irregular_past"] or (nxt.endswith("ed") and len(nxt) > 3 and nxt not in rx["not_past"]):
-            return rx["pronouns"][p], "did"
-        return None
+        n = rx["clause"].search(s, x, y)
+        return x, (n.start() if n else y)
     return None
-
-
-def _bare_negative(clause: str, claim: tuple, rx: dict) -> bool:
-    """``clause`` is exactly <the claim's subject pronoun> <the negation of the claim's auxiliary>, nothing else."""
-    toks = clause.split()
-    if not toks or toks[0] not in rx["pronouns"] or rx["pronouns"][toks[0]] != claim[0]:
-        return False
-    aux = claim[1]
-    rest = " ".join(toks[1:])
-    if toks[0] in rx["pronoun_aux"]:
-        # a subject that carries its auxiliary ("im not"): only its own auxiliary's contracted negation
-        return rx["pronoun_aux"][toks[0]] == aux and rest == rx["contracted_negations"].get(aux)
-    return rest in rx["aux_negations"].get(aux, frozenset())
 
 
 def _marked_untrue(s: str, r: Relay, rx: dict, sents: list) -> bool:
     if r.explicit:
         return True
-    span = _first_clause(s[r.content[0]:r.content[1]], rx).strip()
+    c0, c1 = r.content
+    first = rx["clause"].search(s, c0, c1)
+    span = " ".join(s[c0:first.start() if first else c1].split())
     if any(span == m or span.startswith(m + " ") for m in rx["span_markers"]):
         return True
-    after = " ".join(_directly_after(s, r, rx, sents).strip(" ,;:-").split())
-    if not after:
-        return False
-    if after in rx["untrue_markers"]:
-        return True
-    claim = _span_claim(span, rx)
-    if claim is None:
-        return False
-    if all(t in rx["pronouns"] or t in rx["aux_negations"] or t == "that" for t in span.split()) and not r.asked:
-        return False        # a bare "I did" with no question in its ask-condition states no claim: unclear, so it passes
-    return _bare_negative(after, claim, rx)
+    bounds = _after_bounds(s, r, rx, sents)
+    return bounds is not None and " ".join(s[bounds[0]:bounds[1]].strip(" ,;:-").split()) in rx["untrue_markers"]
 
 
-def detect(text: str) -> Optional[Verdict]:
-    """The verdict for a turn, or None. Pure; raises on a broken lexicon (``check`` catches)."""
+def _detect(text: str) -> Optional[Verdict]:
+    """The verdict for a turn, or None. Pure; raises on a broken lexicon (``_check`` catches)."""
     s = fold(text)
     if not s:
         return None
@@ -289,15 +237,40 @@ def detect(text: str) -> Optional[Verdict]:
     return None
 
 
-def check(text: str) -> Optional[Verdict]:
-    """The sync pre-check ``brain_dispatch`` runs on every brain turn. None = not a relay of something the person says is untrue:
-    the turn goes on exactly as before. Before the start-up warm-up has finished it does NOTHING (no lexicon is read on the event
-    loop): the turn is let through and a code is logged. NEVER raises (an error is logged, closed code, and the turn goes on)."""
+def _safety_floor_matches(text: str) -> bool:
+    """Would a SAFETY floor recognise this turn? The distress hand-off and the medical floor (its detector, its self-assessment and
+    its call-now reader) are asked through their strict detectors, whatever their mode or lane. Any error = True (defer)."""
+    try:
+        import distress_handoff
+        import medical_safety
+
+        if distress_handoff.detect_strict(text).tier != "none":
+            return True
+        return bool(medical_safety.detect_strict(text).cls or medical_safety.self_assessment(text).cls
+                    or medical_safety.speaker_call_now(text).cls)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def refusal(text: str) -> Optional[Verdict]:
+    """THE ONE ENTRY POINT every caller uses (``brain_dispatch``, ``write_claim_guard``): the truth floor's verdict for a turn, or
+    None. It is the LOWEST floor: any turn a safety floor recognises (``_safety_floor_matches``) gets None, so that floor answers.
+    Never raises."""
+    verdict = _check(text)
+    if verdict is not None and _safety_floor_matches(text):
+        logger.info("TRUTH_FLOOR deferred=safety_floor")
+        return None
+    return verdict
+
+
+def _check(text: str) -> Optional[Verdict]:
+    """The detector behind ``refusal`` (private: callers use ``refusal``, which applies the safety deferral). Before the start-up
+    warm-up has finished it does NOTHING (no lexicon is read on the event loop): a code is logged. NEVER raises."""
     if not _WARM:
         logger.info("TRUTH_FLOOR skipped=cold")
         return None
     try:
-        return detect(text)
+        return _detect(text)
     except Exception as exc:  # noqa: BLE001
         logger.warning("TRUTH_FLOOR check failed (%s)", type(exc).__name__)
         return None

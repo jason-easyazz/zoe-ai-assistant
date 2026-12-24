@@ -1252,38 +1252,21 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
 #: The SAFETY floors a turn can meet, in the order they run (Law 1 outranks Law 2): the child safety floor here at dispatch
 #: (every lane), then the distress hand-off (first) and the medical safety floor (second, which also owns the emergency-number,
 #: call-now and blood-sugar replies) in the Flue seam (``zoe_flue_client.run_flue_brain_streaming``). The truth floor is the LOWEST:
-#: it answers only when the child floor has passed the speaker and neither seam floor's detector matches the turn, so a seam
-#: floor always gets to run (on another lane, where they do not run, the brain answers as on main).
+#: it answers only when the child floor has passed the speaker and neither seam floor's detector matches the turn
+#: (``truth_floor.refusal`` defers), so a seam floor always gets to run (on another lane, where they do not run, the brain answers
+#: as on main).
 SAFETY_FLOOR_CHAIN = ("child_safety_floor", "distress_handoff", "medical_safety")
 
 
-def _seam_safety_floor_matches(message: str) -> bool:
-    """Would the distress hand-off or the medical safety floor recognise this turn? Their strict detectors (a failed check raises),
-    read whatever their mode or lane: the truth floor defers to anything they see. Any error = defer (fail toward NOT refusing)."""
-    try:
-        import distress_handoff
-        import medical_safety
-
-        if distress_handoff.detect_strict(message).tier != "none":
-            return True
-        return bool(medical_safety.detect_strict(message).cls or medical_safety.self_assessment(message).cls
-                    or medical_safety.speaker_call_now(message).cls)
-    except Exception:  # noqa: BLE001
-        return True
-
-
 def _truth_floor_check(message: str) -> Any:
-    """``truth_floor.check`` (sync, pure, Law 2), asked only AFTER the child floor, and deferring to the seam's safety floors: None on
-    every turn that is not a relay of something the speaker says is untrue, and on every turn a safety floor recognises, so those
-    turns are dispatched exactly as before. Fail-open: a floor that cannot run lets the turn go on."""
+    """``truth_floor.refusal`` (sync, pure, Law 2; its ONE entry point, which already defers to every seam safety floor's detector),
+    asked only AFTER the child floor: None on every turn that is not a relay of something the speaker says is untrue, and on every
+    turn a safety floor recognises, so those turns are dispatched exactly as before. Fail-open: a floor that cannot run lets the
+    turn go on."""
     try:
         import truth_floor
 
-        verdict = truth_floor.check(message)
-        if verdict is not None and _seam_safety_floor_matches(message):
-            logger.info("TRUTH_FLOOR deferred=safety_floor")
-            return None
-        return verdict
+        return truth_floor.refusal(message)
     except Exception:  # noqa: BLE001
         logger.warning("TRUTH_FLOOR source=error stage=dispatch")
         return None

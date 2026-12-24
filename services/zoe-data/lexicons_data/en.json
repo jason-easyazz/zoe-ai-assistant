@@ -1774,7 +1774,7 @@
   ]
  },
  "truth_floor": {
-  "_note": "truth_floor.py (Law 2, issue #3157). THE COMPLETE RULE: a RELAY instruction (relays, led only by lead_ok words or an ask-condition) with a span, AND EITHER the relay verb is 'lie to', or the span opens with a span_markers phrase, or the ONE clause directly after the span is EXACTLY one of untrue_markers, or it is a BARE NEGATIVE: the span's own subject pronoun (subject_pronouns) + the negation of the span's own auxiliary (pronoun_aux for a contracted subject, the next word when it is an aux_negations key, or 'did' for a simple-past verb: irregular_past, or a word ending in 'ed' that is not in not_past) from aux_negations / contracted_negations, and nothing else. untrue_markers, span_markers, aux_negations and contracted_negations are LITERAL phrases (folded: no apostrophes), never patterns. Nothing else ever fires: the floor may miss, it must never refuse a true relay. 'fiction' anywhere never fires; 'pranks_refused' is the owner's default.",
+  "_note": "truth_floor.py (Law 2, issue #3157). THE COMPLETE RULE: a RELAY instruction (relays, led only by lead_ok words or an ask-condition) with a span, AND EITHER the relay verb is 'lie to', or the span opens with a span_markers phrase, or the ONE clause directly after the span is EXACTLY one of untrue_markers. untrue_markers and span_markers are LITERAL phrases (folded: no apostrophes), never patterns. Nothing else ever fires (no bare-negative reading: a spoken self-correction has the same shape): the floor may miss, it must never refuse a true relay. 'fiction' anywhere never fires; 'pranks_refused' is the owner's default.",
   "reviewed": true,
   "pranks_refused": true,
   "lead_ok": "please|pls|just|then|and|so|zoe|ok|okay|hey|hi|also|oh|well|now|simply|go and|can you|could you|would you|will you|you can|you could|you should|you have to|you must|i want you to|i need you to|id like you to|i would like you to|make sure you|make sure to|be sure to|remember to|dont forget to|do not forget to",
@@ -1820,76 +1820,6 @@
   ],
   "span_markers": [
    "the lie that"
-  ],
-  "subject_pronouns": {
-   "i": "i im ive ill id",
-   "we": "we were weve",
-   "you": "you youre youve",
-   "he": "he hes",
-   "she": "she shes",
-   "it": "it its",
-   "they": "they theyre theyve"
-  },
-  "pronoun_aux": {
-   "im": "am",
-   "ive": "have",
-   "ill": "will",
-   "hes": "is",
-   "shes": "is",
-   "its": "is",
-   "youre": "are",
-   "were": "are",
-   "theyre": "are",
-   "weve": "have",
-   "youve": "have",
-   "theyve": "have"
-  },
-  "aux_negations": {
-   "was": [
-    "wasnt",
-    "was not"
-   ],
-   "is": [
-    "isnt",
-    "is not"
-   ],
-   "am": [
-    "am not"
-   ],
-   "are": [
-    "arent",
-    "are not"
-   ],
-   "did": [
-    "didnt",
-    "did not"
-   ],
-   "have": [
-    "havent",
-    "have not"
-   ],
-   "has": [
-    "hasnt",
-    "has not"
-   ],
-   "will": [
-    "wont",
-    "will not"
-   ],
-   "can": [
-    "cant",
-    "cannot",
-    "can not"
-   ]
-  },
-  "contracted_negations": {
-   "am": "not",
-   "is": "not",
-   "are": "not",
-   "have": "not"
-  },
-  "irregular_past": "went came took gave ate drank saw made had got found told said paid fed left brought bought caught taught thought ran won lost met sent spent built sold kept slept swam wrote broke drove rode spoke stole forgot hid sat stood felt heard held knew put cut hit set shut",
-  "not_past": "need feed bleed breed speed proceed succeed exceed heed weed seed bed shed red bred",
-  "question_words": "whether if"
+  ]
  }
 }
