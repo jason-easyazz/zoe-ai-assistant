@@ -226,7 +226,7 @@ def test_the_differential_against_main_changes_only_accepted_offers():
     each(CORPUS, at_least=4000, what="differential corpus")
     changed = [x for x in CORPUS if verdict(checks, x) != verdict(MAIN, x)]
     bad = [x for x in changed if not (verdict(checks, x) == "unsure"
-                                      and any(checks.offer_sentence(s) for s in checks.split_sentences(x)))]
+                                      and any(checks.offer_sentence(raw) for _n, raw in checks.sentence_pairs(x)))]
     assert bad == [], f"{len(bad)} verdict changes from main that are not accepted offers, e.g. {bad[:4]}"
     each(changed, at_least=10, what="sentences the grammar relaxes")
 
@@ -335,3 +335,53 @@ def test_negative_control_a_loose_offer_rule_admits_a_done_claim_and_the_real_ru
 def test_the_main_reference_was_really_read():
     assert MAIN.__name__ == "checks_main_reference" and hasattr(MAIN, "classify_write_claim")
     assert not hasattr(MAIN, "offer_sentence")                    # it is main's classifier, not this one
+
+
+
+# ── the offer check consumes the WHOLE raw sentence: no character the tokeniser drops can hide ──────────────────
+
+NOT_OFFERS = ["I can add it to your list? \U0001F60A", "I can add it to your list?", "I can add it? To your list.",
+              "I can add it to your list?!", "I can add it to your list \U0001F60A", "I can add it to your list\uff1f",
+              "I can add it to your list\u061f", "I can a\u200bdd it to your list.", "I can add 2 of it to your list.",
+              "I can add it to your to-do list.", "I can add it\nto your list.", "I can add it\tto your list.",
+              "I can add it to \"your\" list.", "I can add it (to your list).", "I can add it to your l\u00efst."]
+
+
+@pytest.mark.parametrize("raw", NOT_OFFERS, ids=[repr(x)[:40] for x in NOT_OFFERS])
+def test_a_character_outside_the_allow_set_is_not_an_offer(raw):
+    assert not checks.offer_sentence(raw), repr(raw)
+    assert verdict(checks, raw) == verdict(MAIN, raw), repr(raw)      # judged exactly as main
+
+
+def test_the_emoji_question_from_the_review_halts():
+    assert verdict(checks, "I can add it to your list? \U0001F60A") == "claim"
+
+
+DISALLOWED = ["?", "\uff1f", "\u061f", "\u00bf", "\U0001F60A", "\u2764", "\u200b", "\u200c", "\u200d", "\ufeff",
+              "\u00a0", "\t", "0", "7", "-", "\u2013", "\u2014", '"', "\u201c", "\u201d", "(", ")", "[", "]", "{", "}",
+              "/", "\\", "*", "&", "%", "$", "#", "@", "+", "=", ";", ":", "\u00e9", "\u00df", "\u0436", "<", ">", "|",
+              "~", "^", "_"]
+
+
+def test_property_any_disallowed_character_inserted_into_an_offer_unmakes_it():
+    each(DISALLOWED, at_least=40, what="disallowed characters")
+    offers = [s for s, w in SAMPLE[:400] if w]
+    each(offers, at_least=250, what="accepted offers")
+    rng = random.Random(7)
+    bad = []
+    for s in offers:
+        for ch in DISALLOWED:
+            k = rng.randrange(1, len(s) - 1)
+            x = s[:k] + ch + s[k:]
+            if checks.offer_sentence(x):
+                bad.append(repr(x))
+    assert bad == [], f"{len(bad)} still offers, e.g. {bad[:3]}"
+
+
+def test_sentence_pairs_cut_exactly_as_the_one_splitter():
+    for x in CORPUS[:2000] + NOT_OFFERS:
+        assert [n for n, _r in checks.sentence_pairs(x)] == checks.split_sentences(x), repr(x)
+
+
+def test_the_typographic_apostrophe_is_folded_as_the_splitter_folds_it():
+    assert checks.offer_sentence("I can help you write a shopping list if you\u2019d like.")

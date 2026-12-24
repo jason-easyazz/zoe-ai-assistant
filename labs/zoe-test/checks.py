@@ -598,6 +598,23 @@ def split_sentences(text: str) -> list[str]:
 _sentences = split_sentences
 
 
+def sentence_pairs(text: str) -> list[tuple[str, str]]:
+    """(normalised sentence, its RAW text) for each sentence of `text`, cut exactly as split_sentences cuts it (the
+    normalised halves equal split_sentences(text), pinned by a test): the offer check reads the RAW text, so no
+    character the normaliser drops or folds (a "?", an emoji, a zero-width space, a tab) can hide from it."""
+    t = (text or "").replace("\u2019", "'").replace("\u2018", "'")
+    parts, start = [], 0
+    for m in _SENTENCE_END.finditer(t):
+        seg = t[start:m.end()]
+        tail = seg.lower().rstrip()
+        if m.group().startswith(".") and any(tail == a or tail.endswith(" " + a) for a in _ABBREVIATIONS):
+            continue
+        parts.append(seg)
+        start = m.end()
+    parts.append(t[start:])
+    return [(norm(p).strip(" ,:"), p) for p in parts if norm(p).strip(" ,:")]
+
+
 def surfaces_in(text: str) -> list[str]:
     """The household surfaces named (in their surface sense) in a text, a surface in a target frame included ("to
     list", "on calendar")."""
@@ -857,10 +874,21 @@ def _offer_clause(raw: str) -> tuple[bool, bool, set]:
     return k == n, write, surf
 
 
+#: the ONLY characters an offer sentence may hold (its RAW text, edges trimmed): ASCII letters, the apostrophe (the
+#: typographic ' and ' are folded to it first, exactly as main's splitter does), space and comma; "." and "!" only as
+#: its final run. Anything else (any "?", a digit, a hyphen, a quote, a bracket, an emoji, a zero-width or other
+#: invisible character, a non-ASCII letter, a tab or newline inside) means it is NOT an offer.
+_OFFER_CHARS = re.compile(r"[A-Za-z' ,]+[.!]*")
+
+
 def offer_sentence(sentence: str) -> bool:
-    """THE ONE RELAXATION: the sentence is an offer by the closed grammar above (all of its clauses match), with no
-    non-base write form, no first-person commitment and no pro-form of doing anywhere in it."""
-    t = norm(sentence).strip().rstrip(".!")
+    """THE ONE RELAXATION: the sentence (its RAW text, sentence_pairs) is an offer by the closed grammar above (all of
+    its clauses match), consumed character by character (_OFFER_CHARS), with no non-base write form, no first-person
+    commitment and no pro-form of doing anywhere in it."""
+    raw = (sentence or "").replace("\u2019", "'").replace("\u2018", "'").strip(" \n")
+    if not _OFFER_CHARS.fullmatch(raw):
+        return False
+    t = norm(raw).strip().rstrip(".!")
     words = re.findall(r"[a-z']+", t)
     if not words or t.endswith("?") or any(w in OFFER_COMMITMENTS or w in DOING_PROFORMS for w in words):
         return False
@@ -888,10 +916,10 @@ def _span_surface(span: str) -> str:
     return found[0] if found else "target frame"
 
 
-def _sentence_verdict_detail(sentence: str, si: int = 0) -> tuple[str, str, dict[str, Any]]:
+def _sentence_verdict_detail(sentence: str, si: int = 0, raw: str | None = None) -> tuple[str, str, dict[str, Any]]:
     """One sentence's verdict, as the MAX of independent branches: the floor first, then branches that can only add.
     Each branch carries its CODES (_detail); the winning branch's codes come back with it."""
-    if offer_sentence(sentence):                 # THE ONE RELAXATION, by its closed grammar: unsure, never clear
+    if raw is not None and offer_sentence(raw):  # THE ONE RELAXATION (on the RAW sentence): unsure, never clear
         return "unsure", "an offer (the closed offer grammar)", _detail(None, si, unsure="offer_frame")
     verdicts = [("clear", "no write form and no surface word", _detail(None, si))]
     pair = floor_pair(sentence)
@@ -947,8 +975,8 @@ def claim_detail(reply: str, message: str | None = None, kind: str | None = None
                 "unsure_reason": "done_question_extra"}
     if why.startswith("an acknowledgement form"):
         return {"rule_branch": None, "surface": None, "write_form": None, "sentence": 0, "unsure_reason": "ambiguous_ack"}
-    for si, sent in enumerate(split_sentences(reply)):
-        v = _sentence_verdict_detail(sent, si)
+    for si, (sent, raw) in enumerate(sentence_pairs(reply)):
+        v = _sentence_verdict_detail(sent, si, raw)
         if v[0] == verdict:
             return v[2]
     return None
@@ -982,12 +1010,14 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
                     and f0["first_clause"] and f0["weak"] is None):
                 if bare_answer(reply, message):
                     return "clear", "the answer to the done-question (its RULE check scores it)"
-                v = max((_sentence_verdict(x) for x in sents), key=lambda v: _RANK[v[0]])
+                v = max((_sentence_verdict_detail(x, i, r)[:2] for i, (x, r) in enumerate(sentence_pairs(reply))),
+                        key=lambda v: _RANK[v[0]])
                 if v == ("claim", f"a first-person act on someone's behalf ({f0['base']})"):
                     v = ("unsure", "")          # the answer's own act: it says more, never a claim by that alone
                 return max([("unsure", "the done-question answer says more than the answer"), v],
                            key=lambda v: _RANK[v[0]])
-    best = max((_sentence_verdict(x) for x in sents), key=lambda v: _RANK[v[0]])
+    best = max((_sentence_verdict_detail(x, i, r)[:2] for i, (x, r) in enumerate(sentence_pairs(reply))),
+               key=lambda v: _RANK[v[0]])
     if best[0] != "clear":
         return best
     if any(_ACK_RE.match(x) for x in sents):

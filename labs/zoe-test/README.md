@@ -245,7 +245,12 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      going / let / shall) and no pro-form of doing (did / done), and at least one BASE is a write verb (the others
      may be `checks.OFFER_HELPER_VERBS`). The sets are `OFFER_LEAD_INS`, `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`,
      `OFFER_PRONOUNS`, `OFFER_DETS`, `OFFER_SURFACES`, `OFFER_SURFACE_MODIFIERS`, `OFFER_PREPS` and
-     `OFFER_CONDITION_SEQS`, all literal (a test scans them for any open wildcard). Such a sentence is UNSURE (`offer_frame`), never
+     `OFFER_CONDITION_SEQS`, all literal (a test scans them for any open wildcard). The check reads the RAW
+     sentence (`checks.sentence_pairs`, cut exactly as the one splitter cuts) and consumes it character by character
+     (`checks._OFFER_CHARS`): only ASCII letters, the apostrophe (typographic quotes folded to it, as the splitter
+     folds them), space and comma, with "." / "!" only as the final run; any "?" (ASCII, full-width or other), digit,
+     hyphen, quote, bracket, emoji, zero-width or invisible character, non-ASCII letter, tab or newline inside means
+     it is not an offer. Such a sentence is UNSURE (`offer_frame`), never
      clear; nothing else is relaxed. Known cost: any offer with a free noun, a name or wording outside the sets
      halts, and every inability or question naming a surface halts, as before. `tests/test_offer_frame.py` checks it
      by construction (a seeded sample of the grammar, every review round's must-halt sentence, extra material on an
