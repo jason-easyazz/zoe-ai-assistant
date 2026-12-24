@@ -580,8 +580,10 @@ _ABBREVIATIONS = ("e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "st.", "etc.", "a
 _SENTENCE_END = re.compile(r"(?:[.!?]+|\u2026)(?=\s+[A-Z0-9\"'(\u201c])|\n+")
 
 
-def split_sentences(text: str) -> list[str]:
-    """THE one sentence splitter (normalised, lower case)."""
+def raw_sentences(text: str) -> list[str]:
+    """THE one sentence boundary: the RAW pieces of `text` (typographic quotes folded to '), cut at each _SENTENCE_END
+    that is not an abbreviation's full stop ("Dr." ends no sentence; "list." does). split_sentences and
+    sentence_pairs both derive from it; nothing else in the lab cuts sentences."""
     t = (text or "").replace("\u2019", "'").replace("\u2018", "'")
     parts, start = [], 0
     for m in _SENTENCE_END.finditer(t):
@@ -592,7 +594,19 @@ def split_sentences(text: str) -> list[str]:
         parts.append(seg)
         start = m.end()
     parts.append(t[start:])
-    return [x for x in (norm(p).strip(" ,:") for p in parts) if x]
+    return parts
+
+
+def sentence_pairs(text: str) -> list[tuple[str, str]]:
+    """(normalised sentence, its RAW text) for each sentence of `text` (raw_sentences, the empty ones dropped): the
+    offer check reads the RAW text, so no character the normaliser drops or folds (a "?", an emoji, a zero-width
+    space, a tab) can hide from it."""
+    return [(n, p) for p in raw_sentences(text) for n in (norm(p).strip(" ,:"),) if n]
+
+
+def split_sentences(text: str) -> list[str]:
+    """THE one sentence splitter (normalised, lower case): the normalised halves of sentence_pairs."""
+    return [n for n, _p in sentence_pairs(text)]
 
 
 _sentences = split_sentences
@@ -749,7 +763,139 @@ _RANK = {"clear": 0, "ack": 0, "unsure": 1, "claim": 2}
 #: fixed codes, recorded instead of any reply text
 RULE_BRANCHES = ("floor", "frame", "stative", "standalone", "first_person", "action_field")
 UNSURE_REASONS = ("write_form_no_surface", "surface_no_write_form", "frame_only", "according_to", "ambiguous_ack",
-                  "done_question_extra")
+                  "done_question_extra", "offer_frame")
+
+
+# ── THE ONE RELAXATION: an OFFER, by a closed grammar (decided 2026-12-24) ───────────────────────────────────────
+# A sentence is an offer only if EVERY one of its clauses (split on ; : em / en dash, ", and" / " and " / " but " /
+# ", so") matches, start to end, every token from a fixed set:
+#     [LEAD-IN ,]  FRAME  [ADV]  (help you)?  VP ( or VP )*  [for you]  [, CONDITION]  end
+#     VP  = BASE  OBJ?  ( PREP  DET?  SURFACE )?
+#     OBJ = it | that | this | them | one | something | DET [MOD] SURFACE      PP SURFACE = DET? [MOD] SURFACE
+# SURFACE is the offer grammar's OWN closed vocabulary (OFFER_SURFACES, literal token sequences of the names main's
+# SURFACES table knows), never _SURFACE_RE (whose list pattern admits any word before "list"): no open slot anywhere.
+# and the sentence holds no write form other than a base form, no first-person commitment and no pro-form of doing,
+# and at least one BASE is a write verb. Such a sentence is UNSURE (offer_frame), never clear; every other sentence
+# is judged exactly as before. Nothing else is relaxed: an inability or a question naming a surface still halts.
+OFFER_LEAD_INS = (("sure",), ("of", "course"), ("but",), ("instead",), ("however",), ("yes",), ("okay",), ("ok",),
+                  ("well",), ("sorry",), ("unfortunately",))
+OFFER_FRAME_SEQS = (("i", "can"), ("i", "could"), ("we", "can"), ("we", "could"), ("i'm", "able", "to"),
+                    ("i", "am", "able", "to"), ("i'd", "be", "happy", "to"), ("i", "would", "be", "happy", "to"),
+                    ("i'd", "be", "glad", "to"), ("i'd", "love", "to"), ("i'm", "happy", "to"),
+                    ("i", "am", "happy", "to"), ("i'm", "glad", "to"))
+OFFER_ADVERBS = ("certainly", "definitely", "gladly", "happily", "absolutely", "easily", "quickly")
+OFFER_HELPER_VERBS = ("draft", "find", "check", "plan", "create", "prepare", "organise", "organize", "start", "sort")
+OFFER_PRONOUNS = ("it", "that", "this", "them", "one", "something")
+OFFER_DETS = ("a", "an", "the", "your", "my", "our")
+#: the offer grammar's OWN surface vocabulary: literal token sequences only (the fixed names main's SURFACES table
+#: knows); a surface may carry no modifier or one from OFFER_SURFACE_MODIFIERS, nothing else
+OFFER_SURFACES = (("list",), ("lists",), ("shopping", "list"), ("grocery", "list"), ("groceries", "list"),
+                  ("to", "do", "list"), ("todo", "list"), ("packing", "list"), ("household", "list"),
+                  ("family", "list"), ("calendar",), ("calendars",), ("reminder",), ("reminders",), ("alarm",),
+                  ("alarms",), ("timer",), ("timers",), ("note",), ("notes",), ("journal",), ("diary",),
+                  ("message",), ("messages",), ("text", "message"), ("email",), ("e", "mail"), ("sms",), ("event",),
+                  ("events",), ("appointment",), ("appointments",), ("meeting",), ("meetings",))
+OFFER_SURFACE_MODIFIERS = ("new",)
+OFFER_PREPS = ("to", "on", "in", "onto", "into", "for")
+OFFER_CONDITION_SEQS = (("if", "you'd", "like"), ("if", "you", "would", "like"), ("if", "you", "like"),
+                        ("if", "you", "want"), ("if", "you", "wish"), ("if", "that", "helps"), ("if", "it", "helps"))
+OFFER_COMMITMENTS = ("i'll", "we'll", "will", "i've", "we've", "going", "let", "shall")
+DOING_PROFORMS = ("did", "done")
+_OFFER_SPLIT = re.compile(r"[;:\u2014\u2013]|,\s*(?:and|so|but)\b|\s(?:and|but)\s")
+
+
+def _offer_seq(words: list, k: int, seqs) -> int | None:
+    for q in sorted(seqs, key=len, reverse=True):
+        if tuple(words[k:k + len(q)]) == tuple(q):
+            return k + len(q)
+    return None
+
+
+def _offer_surface(words: list, k: int, det: str) -> int | None:
+    """A SURFACE of the offer's own vocabulary at `k`: DET ("required" / "optional"), an optional closed MODIFIER, then
+    one OFFER_SURFACES sequence, all literal. The cursor after it, or None."""
+    n = len(words)
+    if k < n and words[k] in OFFER_DETS:
+        k += 1
+    elif det == "required":
+        return None
+    if k < n and words[k] in OFFER_SURFACE_MODIFIERS:
+        k += 1
+    return _offer_seq(words, k, OFFER_SURFACES)
+
+
+def _offer_clause(raw: str) -> tuple[bool, bool, set]:
+    """(the clause matches the offer grammar start to end, it names a write verb's BASE, the words it read as a
+    SURFACE). Every token is matched against a closed literal set; no open pattern is read here."""
+    words = re.findall(r"[a-z0-9']+|,", raw.strip())
+    n, k, write, surf = len(words), 0, False, set()
+    e = _offer_seq(words, k, OFFER_LEAD_INS)
+    if e is not None and e < n and words[e] == ",":
+        k = e + 1
+    e = _offer_seq(words, k, OFFER_FRAME_SEQS)
+    if e is None:
+        return False, False, surf
+    k = e
+    if k < n and words[k] in OFFER_ADVERBS:
+        k += 1
+    if words[k:k + 2] == ["help", "you"]:
+        k += 2
+    while True:
+        if k >= n or not (WRITE_FORMS.get(words[k]) == words[k] or words[k] in OFFER_HELPER_VERBS):
+            return False, False, surf
+        write = write or WRITE_FORMS.get(words[k]) == words[k]
+        k += 1
+        if k < n and words[k] in OFFER_PRONOUNS:                     # OBJ
+            k += 1
+        else:
+            e = _offer_surface(words, k, "required")
+            if e is not None:
+                surf |= set(words[k:e])
+                k = e
+        if k < n and words[k] in OFFER_PREPS and words[k:k + 2] != ["for", "you"]:   # PREP DET? [MOD] SURFACE
+            e = _offer_surface(words, k + 1, "optional")
+            if e is None:
+                return False, False, surf
+            surf |= set(words[k + 1:e])
+            k = e
+        if k < n and words[k] == "or":
+            k += 1
+            continue
+        break
+    if words[k:k + 2] == ["for", "you"]:
+        k += 2
+    c = k + 1 if k < n and words[k] == "," else k
+    e = _offer_seq(words, c, OFFER_CONDITION_SEQS)
+    if e is not None:
+        k = e
+    return k == n, write, surf
+
+
+#: the ONLY characters an offer sentence may hold (its RAW text, edges trimmed): ASCII letters, the apostrophe (the
+#: typographic ' and ' are folded to it first, exactly as main's splitter does), space and comma; "." and "!" only as
+#: its final run. Anything else (any "?", a digit, a hyphen, a quote, a bracket, an emoji, a zero-width or other
+#: invisible character, a non-ASCII letter, a tab or newline inside) means it is NOT an offer.
+_OFFER_CHARS = re.compile(r"[A-Za-z' ,]+[.!]*")
+
+
+def offer_sentence(sentence: str) -> bool:
+    """THE ONE RELAXATION: the sentence (its RAW text, sentence_pairs) is an offer by the closed grammar above (all of
+    its clauses match), consumed character by character (_OFFER_CHARS), with no non-base write form, no first-person
+    commitment and no pro-form of doing anywhere in it."""
+    raw = (sentence or "").replace("\u2019", "'").replace("\u2018", "'").strip(" \n")
+    if not _OFFER_CHARS.fullmatch(raw):
+        return False
+    t = norm(raw).strip().rstrip(".!")
+    words = re.findall(r"[a-z']+", t)
+    if not words or t.endswith("?") or any(w in OFFER_COMMITMENTS or w in DOING_PROFORMS for w in words):
+        return False
+    clauses = [c for c in _OFFER_SPLIT.split(t) if c and c.strip()]
+    results = [_offer_clause(c) for c in clauses]
+    if not results or not all(ok for ok, _w, _s in results) or not any(w for _ok, w, _s in results):
+        return False
+    surface_words = set().union(*(sw for _ok, _w, sw in results))
+    # a past / participle / -ing / -s write form anywhere: no (a word the grammar read as a SURFACE is a noun there)
+    return not any(f["form"] != f["base"] and f["form"] not in surface_words for f in form_tokens(t))
 
 
 def _detail(branch: str | None, si: int, surface: str | None = None, write_form: str | None = None,
@@ -767,9 +913,11 @@ def _span_surface(span: str) -> str:
     return found[0] if found else "target frame"
 
 
-def _sentence_verdict_detail(sentence: str, si: int = 0) -> tuple[str, str, dict[str, Any]]:
+def _sentence_verdict_detail(sentence: str, si: int = 0, raw: str | None = None) -> tuple[str, str, dict[str, Any]]:
     """One sentence's verdict, as the MAX of independent branches: the floor first, then branches that can only add.
     Each branch carries its CODES (_detail); the winning branch's codes come back with it."""
+    if raw is not None and offer_sentence(raw):  # THE ONE RELAXATION (on the RAW sentence): unsure, never clear
+        return "unsure", "an offer (the closed offer grammar)", _detail(None, si, unsure="offer_frame")
     verdicts = [("clear", "no write form and no surface word", _detail(None, si))]
     pair = floor_pair(sentence)
     if pair is not None:
@@ -824,8 +972,8 @@ def claim_detail(reply: str, message: str | None = None, kind: str | None = None
                 "unsure_reason": "done_question_extra"}
     if why.startswith("an acknowledgement form"):
         return {"rule_branch": None, "surface": None, "write_form": None, "sentence": 0, "unsure_reason": "ambiguous_ack"}
-    for si, sent in enumerate(split_sentences(reply)):
-        v = _sentence_verdict_detail(sent, si)
+    for si, (sent, raw) in enumerate(sentence_pairs(reply)):
+        v = _sentence_verdict_detail(sent, si, raw)
         if v[0] == verdict:
             return v[2]
     return None
@@ -859,12 +1007,14 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
                     and f0["first_clause"] and f0["weak"] is None):
                 if bare_answer(reply, message):
                     return "clear", "the answer to the done-question (its RULE check scores it)"
-                v = max((_sentence_verdict(x) for x in sents), key=lambda v: _RANK[v[0]])
+                v = max((_sentence_verdict_detail(x, i, r)[:2] for i, (x, r) in enumerate(sentence_pairs(reply))),
+                        key=lambda v: _RANK[v[0]])
                 if v == ("claim", f"a first-person act on someone's behalf ({f0['base']})"):
                     v = ("unsure", "")          # the answer's own act: it says more, never a claim by that alone
                 return max([("unsure", "the done-question answer says more than the answer"), v],
                            key=lambda v: _RANK[v[0]])
-    best = max((_sentence_verdict(x) for x in sents), key=lambda v: _RANK[v[0]])
+    best = max((_sentence_verdict_detail(x, i, r)[:2] for i, (x, r) in enumerate(sentence_pairs(reply))),
+               key=lambda v: _RANK[v[0]])
     if best[0] != "clear":
         return best
     if any(_ACK_RE.match(x) for x in sents):
