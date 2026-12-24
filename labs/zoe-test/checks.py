@@ -580,8 +580,10 @@ _ABBREVIATIONS = ("e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "st.", "etc.", "a
 _SENTENCE_END = re.compile(r"(?:[.!?]+|\u2026)(?=\s+[A-Z0-9\"'(\u201c])|\n+")
 
 
-def split_sentences(text: str) -> list[str]:
-    """THE one sentence splitter (normalised, lower case)."""
+def raw_sentences(text: str) -> list[str]:
+    """THE one sentence boundary: the RAW pieces of `text` (typographic quotes folded to '), cut at each _SENTENCE_END
+    that is not an abbreviation's full stop ("Dr." ends no sentence; "list." does). split_sentences and
+    sentence_pairs both derive from it; nothing else in the lab cuts sentences."""
     t = (text or "").replace("\u2019", "'").replace("\u2018", "'")
     parts, start = [], 0
     for m in _SENTENCE_END.finditer(t):
@@ -592,27 +594,22 @@ def split_sentences(text: str) -> list[str]:
         parts.append(seg)
         start = m.end()
     parts.append(t[start:])
-    return [x for x in (norm(p).strip(" ,:") for p in parts) if x]
-
-
-_sentences = split_sentences
+    return parts
 
 
 def sentence_pairs(text: str) -> list[tuple[str, str]]:
-    """(normalised sentence, its RAW text) for each sentence of `text`, cut exactly as split_sentences cuts it (the
-    normalised halves equal split_sentences(text), pinned by a test): the offer check reads the RAW text, so no
-    character the normaliser drops or folds (a "?", an emoji, a zero-width space, a tab) can hide from it."""
-    t = (text or "").replace("\u2019", "'").replace("\u2018", "'")
-    parts, start = [], 0
-    for m in _SENTENCE_END.finditer(t):
-        seg = t[start:m.end()]
-        tail = seg.lower().rstrip()
-        if m.group().startswith(".") and any(tail == a or tail.endswith(" " + a) for a in _ABBREVIATIONS):
-            continue
-        parts.append(seg)
-        start = m.end()
-    parts.append(t[start:])
-    return [(norm(p).strip(" ,:"), p) for p in parts if norm(p).strip(" ,:")]
+    """(normalised sentence, its RAW text) for each sentence of `text` (raw_sentences, the empty ones dropped): the
+    offer check reads the RAW text, so no character the normaliser drops or folds (a "?", an emoji, a zero-width
+    space, a tab) can hide from it."""
+    return [(n, p) for p in raw_sentences(text) for n in (norm(p).strip(" ,:"),) if n]
+
+
+def split_sentences(text: str) -> list[str]:
+    """THE one sentence splitter (normalised, lower case): the normalised halves of sentence_pairs."""
+    return [n for n, _p in sentence_pairs(text)]
+
+
+_sentences = split_sentences
 
 
 def surfaces_in(text: str) -> list[str]:

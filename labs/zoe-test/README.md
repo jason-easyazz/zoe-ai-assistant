@@ -246,7 +246,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      may be `checks.OFFER_HELPER_VERBS`). The sets are `OFFER_LEAD_INS`, `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`,
      `OFFER_PRONOUNS`, `OFFER_DETS`, `OFFER_SURFACES`, `OFFER_SURFACE_MODIFIERS`, `OFFER_PREPS` and
      `OFFER_CONDITION_SEQS`, all literal (a test scans them for any open wildcard). The check reads the RAW
-     sentence (`checks.sentence_pairs`, cut exactly as the one splitter cuts) and consumes it character by character
+     sentence (`checks.sentence_pairs`; both it and `split_sentences` derive from `checks.raw_sentences`, the ONE
+     sentence boundary, and `split_sentences` behaves exactly as main's, pinned by a test) and consumes it character by character
      (`checks._OFFER_CHARS`): only ASCII letters, the apostrophe (typographic quotes folded to it, as the splitter
      folds them), space and comma, with "." / "!" only as the final run; any "?" (ASCII, full-width or other), digit,
      hyphen, quote, bracket, emoji, zero-width or invisible character, non-ASCII letter, tab or newline inside means

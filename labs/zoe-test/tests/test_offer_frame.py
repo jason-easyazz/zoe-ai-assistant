@@ -378,9 +378,26 @@ def test_property_any_disallowed_character_inserted_into_an_offer_unmakes_it():
     assert bad == [], f"{len(bad)} still offers, e.g. {bad[:3]}"
 
 
-def test_sentence_pairs_cut_exactly_as_the_one_splitter():
-    for x in CORPUS[:2000] + NOT_OFFERS:
-        assert [n for n, _r in checks.sentence_pairs(x)] == checks.split_sentences(x), repr(x)
+def test_split_sentences_behaves_exactly_as_mains_over_the_whole_corpus():
+    """The one boundary moved into raw_sentences (both splitters derive from it): split_sentences must still cut
+    every sentence exactly as main's did, over the whole differential corpus and the bad-character cases."""
+    corpus = CORPUS + NOT_OFFERS + [s for s, _w in SAMPLE]
+    each(corpus, at_least=4300, what="split corpus")
+    bad = [x for x in corpus if checks.split_sentences(x) != MAIN.split_sentences(x)]
+    assert bad == [], f"{len(bad)} cut differently from main, e.g. {bad[:3]}"
+    assert all([n for n, _r in checks.sentence_pairs(x)] == checks.split_sentences(x) for x in corpus[:500])
+
+
+def test_only_raw_sentences_holds_the_boundary_logic():
+    """No second (or third) copy of the sentence boundary anywhere in the lab: only raw_sentences reads
+    _SENTENCE_END or _ABBREVIATIONS."""
+    users = []
+    for f in sorted(LAB.glob("*.py")):
+        for node in ast.walk(ast.parse(f.read_text())):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    isinstance(n, ast.Name) and n.id in ("_SENTENCE_END", "_ABBREVIATIONS") for n in ast.walk(node)):
+                users.append(f"{f.name}:{node.name}")
+    assert users == ["checks.py:raw_sentences"], users
 
 
 def test_the_typographic_apostrophe_is_folded_as_the_splitter_folds_it():
