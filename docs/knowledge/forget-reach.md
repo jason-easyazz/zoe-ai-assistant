@@ -179,7 +179,7 @@ row past its near bar (squared L2 about 0.93), so the reply was "I don't have an
 stayed served. Now the two "nothing saved" sentences have ONE producer, `forget_topic.nothing_saved_reply`, which first asks
 `nothing_saved_floor`: a not-forgotten row of the member's own in any status a forget reaches (approved, pending, disputed,
 superseded), or a recent turn of theirs, naming the leading part of the words gets one fixed sentence (could not tell which memory,
-nothing removed, the Memories page), never "nothing saved"; a read that fails says it could not check. Nothing is removed on that
+nothing removed, the Memories page), never "nothing saved"; a read that fails says it could not check. That read has the owner in the query (`user_id` equality, no wing branch): another member's row in the member's wing is never read. A request that already erased a row (the entity sweep of pending or older rows holding its words) answers with the removed sentence, never "nothing removed". Nothing is removed on that
 alone: the reach is unchanged, a reworded description is still not forgotten by those words (the one-row forget follows in its own
 pull request). Pinned by `tests/test_forget_nothing_saved_floor.py`.
 

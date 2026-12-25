@@ -4827,6 +4827,21 @@ _FORGET_CASCADE_INCOMPLETE = (
     "so I can't say it's forgotten yet. Please tell me again in a moment.")
 
 
+class _NoPlan:
+    """The entity forget's plan stand-in when no approved row matched: nothing is parked, but an erase's result is recorded
+    (``removed``: rows it took) and a failure is a no-op, like the real plan's ``failed`` with nothing parked. Pure."""
+
+    def __init__(self) -> None:
+        self.removed = 0
+
+    def note_erase(self, *, result: Any = None) -> None:
+        if isinstance(result, dict):
+            self.removed += int(result.get("rows_removed") or 0)
+
+    def failed(self) -> None:
+        return None
+
+
 async def _forget_entity_unconfirmed(user_id: str) -> str:
     """An entity forget stopped before its cascade ran. Two durable records finish it
     even if the member never repeats it: the planned rows are parked before the archive (``pending-erases.json``, finished by
@@ -5455,7 +5470,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         # FTS5 index, the write-ahead log and orphan HNSW dirs - once the archive has succeeded (the archive
         # is the fail-safe: a failed erase leaves a hidden row, never a recalled one). ZOE_MEMORY_PHYSICAL_ERASE=0
         # restores archive-only. Counts only are logged; never the name.
-        plan = None  # No approved rows means there is no row plan to retain.
+        # No approved rows means there is no row plan to retain: a recorder in its place, so the no-match sweep's erase result is
+        # still noted (``note_erase`` used to raise on None there, and the erase read as failed) and counted - a later reply never
+        # says nothing was removed when this request erased rows (#3156)
+        plan = _NoPlan()
+        _no_plan = plan
 
         async def _erase_named(archived_ids: list[str]) -> None:
             if not hasattr(svc, "erase_rows"):
@@ -5517,20 +5536,22 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             # find nothing too. A true name ("Marlo", "Marlo Finch") keeps main's strict whole-name forget exactly.
             import forget_topic
             if forget_topic.is_possessive_thing(name):
-                _as_topic = await forget_topic.forget_reworded(user_id, name, acting=acting)
+                _as_topic = await forget_topic.forget_reworded(user_id, name, acting=acting, removed=_no_plan.removed)
                 if _as_topic is not None:
                     return _as_topic + _cascade + _forget_permanence_note()
             else:
                 # a TRUE name: the erasure above is main's, unchanged; only the reply is checked against recall - what it serves
                 # the member about that name in other words is read back (never erased), and "nothing saved" only when it serves nothing
-                _back = await forget_topic.read_back(svc, user_id, name)
+                _back = "" if _no_plan.removed else await forget_topic.read_back(svc, user_id, name)
                 if _back:
                     return (_back + _cascade + _forget_permanence_note()
                             + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
             # "nothing saved" has ONE producer, which first asks the truth floor: never while the member's own rows (or a recent
             # turn) name the leading part of it in other words (#3156). It reads the member's rows itself, every status a forget
             # reaches (approved, pending, disputed, superseded): the listing above holds approved and superseded only
-            _none, _ = await forget_topic.nothing_saved_reply(svc, user_id, name, entity=True)
+            # A row this request already erased above (a pending / older version holding the words) makes it "removed", never
+            # "nothing removed": the producer then gives the removed reply
+            _none, _ = await forget_topic.nothing_saved_reply(svc, user_id, name, entity=True, removed=_no_plan.removed)
             return (_none + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden

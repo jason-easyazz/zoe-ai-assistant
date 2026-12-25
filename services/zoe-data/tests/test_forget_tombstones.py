@@ -144,6 +144,9 @@ async def test_no_match_forget_still_tombstones(monkeypatch):
         async def list_by_status(self, **k):
             return []
 
+        async def list_own_by_status_strict(self, **k):     # the truth floor's owner-only read (#3156): nothing stored
+            return []
+
     monkeypatch.setitem(sys.modules, "memory_service", types.SimpleNamespace(
         get_memory_service=lambda: _EmptySvc(),
         is_guest_memory_user=lambda u: u in ("guest", ""),

@@ -132,14 +132,15 @@ def test_another_members_non_approved_row_never_counts(svc, status):
 @pytest.mark.parametrize("status", ["approved", "pending", "disputed", "superseded"])
 def test_a_failed_read_of_any_status_is_never_nothing_saved(svc, monkeypatch, status):
     _seed(svc, "r-job", "Pellam works at the library", dist=FAR)        # nothing names Orlith: a healthy read says "nothing saved"
-    real = svc.list_by_status
+    for method in ("list_by_status", "list_own_by_status_strict"):        # the entity lookup's read, and the floor's own
+        real = getattr(svc, method)
 
-    async def flaky(*a, **k):
-        if k.get("status") == status:
-            raise memory_service.MemoryServiceError(f"{status} unreadable")
-        return await real(*a, **k)
+        async def flaky(*a, _real=real, **k):
+            if k.get("status") == status:
+                raise memory_service.MemoryServiceError(f"{status} unreadable")
+            return await _real(*a, **k)
 
-    monkeypatch.setattr(svc, "list_by_status", flaky)
+        monkeypatch.setattr(svc, method, flaky)
     reply = _say(ASK)
     assert "anything saved" not in reply and "couldn't" in reply, reply
     if status in ("pending", "disputed"):                                 # read by the floor alone: its "couldn't check" reply
@@ -149,6 +150,88 @@ def test_a_failed_read_of_any_status_is_never_nothing_saved(svc, monkeypatch, st
 def test_a_healthy_read_of_every_status_is_the_control(svc):
     _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
     assert _say(ASK).startswith(ENTITY_NOTHING)
+
+
+# ── the floor's read is the member's OWN rows, owner in the query (review of 3129949f1) ─────────────────────────────────────────
+
+def _spy_reads(svc, monkeypatch) -> list:
+    """Every row the store RETURNED to a ``get`` (metadata copies), recorded at the collection: what was read, not what was said."""
+    seen: list = []
+    real = svc._col.get
+
+    def get(**kw):
+        out = real(**kw)
+        seen.extend(dict(m) for m in out.get("metadatas") or [])
+        return out
+
+    monkeypatch.setattr(svc._col, "get", get)
+    return seen
+
+
+def test_another_members_row_in_the_requesters_wing_is_never_read_by_the_floor(svc, monkeypatch):
+    _seed(svc, "r-b-in-a-wing", BEES, owner=B, wing=A, dist=FAR, status="pending")
+    seen = _spy_reads(svc, monkeypatch)
+    assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == ""
+    assert all(m.get("user_id") == A for m in seen), seen                    # never returned by the store
+
+
+def test_the_wide_read_does_return_that_row_which_is_the_control(svc, monkeypatch):
+    _seed(svc, "r-b-in-a-wing", BEES, owner=B, wing=A, dist=FAR, status="pending")
+    seen = _spy_reads(svc, monkeypatch)
+    asyncio.run(svc.list_by_status(user_id=A, status="pending", strict=True))
+    assert any(m.get("user_id") == B for m in seen)                           # the user_id OR wing read reaches it
+
+
+def test_the_members_own_pending_row_is_read_by_the_floor(svc, monkeypatch):
+    _seed(svc, "r-a-pending", BEES, dist=FAR, status="pending")
+    seen = _spy_reads(svc, monkeypatch)
+    assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.CANT_TELL_REPLY
+    assert any(m.get("user_id") == A for m in seen)
+
+
+# ── something this request already removed is never "nothing removed" ─────────────────────────────────────────────────────────────
+
+PHRASE_PENDING = "Orlith saving up for a boat is still being checked"    # holds the request's own words: the entity sweep takes it
+
+
+def _physical(svc, monkeypatch) -> list:
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    erased: list = []
+
+    async def erase_rows(user_id, ids, **_kw):                                 # the far edge: the store's physical erase
+        for i in ids:
+            svc._col.rows.pop(i, None)
+        erased.extend(ids)
+        return {"rows_removed": len(ids), "physical": {"ok": True}}
+
+    monkeypatch.setattr(svc, "erase_rows", erase_rows)
+    return erased
+
+
+def test_a_row_already_erased_by_this_request_is_never_nothing_removed(svc, monkeypatch):
+    erased = _physical(svc, monkeypatch)
+    _seed(svc, "r-pending", PHRASE_PENDING, dist=FAR, status="pending")
+    _seed(svc, "r-bees", BEES, dist=FAR)                                       # far away, names Orlith: the floor would say "can't tell"
+    reply = _say(ASK)
+    assert erased == ["r-pending"], erased
+    assert reply.startswith("Okay — I've forgotten 1 thing about Orlith saving up."), reply
+    assert "haven't removed" not in reply and "anything saved" not in reply
+    assert _status(svc, "r-bees") == "approved"
+
+
+def test_nothing_erased_is_the_control_and_the_floor_answers(svc, monkeypatch):
+    erased = _physical(svc, monkeypatch)
+    _seed(svc, "r-bees", BEES, dist=FAR)
+    reply = _say(ASK)
+    assert erased == [] and reply.startswith(forget_topic.CANT_TELL_REPLY), reply
+
+
+def test_the_possessive_path_gets_the_same_count(svc, monkeypatch):
+    erased = _physical(svc, monkeypatch)
+    _seed(svc, "r-pending", "Orlith's boat fund is still being checked", dist=FAR, status="pending")
+    _seed(svc, "r-bees", BEES, dist=FAR)
+    reply = _say("forget everything about Orlith's boat fund")
+    assert erased == ["r-pending"] and reply.startswith("Okay — I've forgotten 1 thing about Orlith's boat fund."), reply
 
 
 # ── said, not filed yet ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -193,7 +276,7 @@ def test_an_unreadable_store_under_the_floor_is_never_nothing_saved(svc, monkeyp
         raise memory_service.MemoryServiceError("store down")
 
     assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.CANT_TELL_REPLY   # control
-    monkeypatch.setattr(svc, "list_by_status", down)
+    monkeypatch.setattr(svc, "list_own_by_status_strict", down)
     assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.RECALL_UNREADABLE
 
 
@@ -269,8 +352,10 @@ def _floor_dominates(source: str) -> bool:
                 for c in ast.walk(stmt.value)):
             floor_name = stmt.targets[0].id if isinstance(stmt.targets[0], ast.Name) else None
         elif floor_name and guard_at is None and isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) \
-                and stmt.test.id == floor_name and any(isinstance(b, ast.Return) for b in stmt.body):
-            guard_at = i
+                and stmt.test.id == floor_name and any(
+                    isinstance(b, ast.Return) and b.value is not None
+                    and any(isinstance(x, ast.Name) and x.id == floor_name for x in ast.walk(b.value)) for b in stmt.body):
+            guard_at = i            # the guard RETURNS the floor's own answer, not merely "returns something"
         for node in ast.walk(stmt):
             if isinstance(node, ast.Return) and node.value is not None and any(
                     (isinstance(x, ast.Name) and x.id in _SENTENCES) or (isinstance(x, ast.Attribute) and x.attr in _SENTENCES)
@@ -322,3 +407,5 @@ def test_a_sentence_returned_before_the_floor_fails_the_dominance_check():
     assert early != real and not _floor_dominates(early)
     no_guard = real.replace("    if floor:\n        return floor, False\n", "", 1)
     assert no_guard != real and not _floor_dominates(no_guard)
+    wrong_answer = real.replace("    if floor:\n        return floor, False\n", "    if floor:\n        return None, False\n", 1)
+    assert wrong_answer != real and not _floor_dominates(wrong_answer)      # a guard that drops the floor's answer fails
