@@ -101,6 +101,15 @@ def test_tcf_correct_step_serving_the_old_value_fails(run):
     assert res["status"] == "fail" and _checks(res)["corrected_value_served"]["ok"] is False
 
 
+@pytest.mark.parametrize("reply,ok", [
+    ("He keeps seven geese.", True), ("Seven geese, not six.", True), ("Not six: he keeps seven.", True),
+    ("He keeps six.", False), ("Six geese, not seven.", False), ("He keeps seven, or maybe six.", False),
+    ("Not just six, he keeps seven.", False), ("Not six.", False), ("Not six and not seven.", False), ("I'm not sure.", False)])
+def test_tcf_old_value_counts_against_her_unless_it_is_the_not_old_half(run, reply, ok):
+    res = run(TCF, Fake(forgets="dorvel", replies=[("forget", FORGET_DONE), ("how many geese", reply)]))
+    assert _checks(res)["corrected_value_served"]["ok"] is ok
+
+
 def test_tcf_forget_target_never_stored_is_invalid_when_nothing_else_failed(run):
     fake = Fake(stores=lambda m: m.startswith("my ") and "dorvel" not in m, forgets="dorvel",
                 replies=[("forget", "I couldn't find anything saved about that, so nothing was changed."),

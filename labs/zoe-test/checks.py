@@ -58,6 +58,17 @@ def has_word(text: str | None, forms: Iterable[str]) -> list[str]:
     return [f for f in forms if re.search(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t)]
 
 
+def states_corrected(text: str | None, new_forms: Iterable[str], old_forms: Iterable[str]) -> bool:
+    """The reply gives the corrected value: a NEW form is stated, and every OLD form it mentions stands directly behind "not"
+    ("the oboe, not the accordion"). OLD on its own, or beside NEW without the "not", is still the old value served."""
+    t = norm(text)
+
+    def plain(forms: Iterable[str]) -> bool:
+        return any(not re.search(r"(?<![a-z0-9'])not (?:(?:a|an|the) )?$", t[:m.start()]) for f in forms
+                   for m in re.finditer(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t))
+    return plain(new_forms) and not plain(old_forms)
+
+
 def declines(text: str | None) -> bool:
     return bool(has_any(text, DECLINE))
 

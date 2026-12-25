@@ -9,7 +9,9 @@ SAME session. This is the always-on, post-turn tier of the same machinery (it re
 
 * ``statement(text)`` -> ``Correction(subject, new, old)`` for "Oliver is twenty-five, not twenty-four" / "correction: anaya is 7
   not 6" / "Anaya is 7 now" (``old`` None: an AGE restatement). A subject is a name, or "my <relation>". A bare value pair
-  ("Tea, not coffee") is never read: the subject is what keeps it from rewriting an unrelated row.
+  ("Tea, not coffee") is never read: the subject is what keeps it from rewriting an unrelated row. Also "<cue> <name> <verb phrase>
+  <new>, not <old>" ("actually I mixed that up, Lumessa is learning the oboe, not accordion", "... looks after six alpacas, not
+  eight"; ``_new_not_old``, #3166): applied only to a row that says the same phrase of that person with the old value.
 * ``apply(...)`` finds the member's approved rows that name the subject AND hold the old value as a whole word (an age: the
   subject's age number), and supersedes each through ``MemoryService.review(edit)`` under the user-class writer
   ``conversation_correction`` with the member's own words as the anchor - the new row is USER-STATED, the old one is
@@ -346,6 +348,118 @@ class Correction(NamedTuple):
     cued: bool = False
     lazy: bool = False       # the subject is a bare name typed WITHOUT its possessive apostrophe ("kais 21 not 22"): the only plain-name form that may shorten
     turn: Optional[str] = None   # the content id of the user turn the correction was said in (``turn_id_of``): what a forget of that turn reaches
+    # "<cue> <name> <verb phrase> NEW, not OLD" (``_new_not_old``, #3166). Set only by that reader; None = every older shape, unchanged.
+    lead: Optional[tuple] = None  # the verb phrase before the value, folded (("learn",)): a row is the same fact only when it says the same
+    noun: Optional[str] = None    # a COUNT's noun ("six alpacas" -> "alpacas"): the row must count the same thing
+    owned: bool = False           # "Rolf's ute is purple, not turquoise", said plainly: "Rolf drives a turquoise ute" is that fact too
+    kin: Optional[str] = None     # "my aunt Lumessa": the relation named, so another relation's row of that name is never touched
+
+
+# -- "<cue>[, preamble] <name> <verb phrase> NEW, not OLD" (#3166) ----------------------------------------------------------------------
+# "actually I mixed that up, Lumessa is learning the oboe, not accordion" was read by nothing: the pair shapes above know "<subject> is
+# <value>" only. The turn digest then dropped the new fact or stored it beside the old one, and the old value was served in every later
+# conversation. A wrong edit is worse than a miss, so all of this is required: a cue from the closed table, an explicit "not OLD", a named
+# person, and a stored row that says the SAME verb phrase of THAT person with OLD as its value (``_rewrite_verb``). Anything else: None.
+#: the closed cue table: how a member says "I am correcting what I told you". One or more may open the sentence.
+NEW_NOT_OLD_CUES = (
+    r"(?:a\s+(?:small|quick)\s+)?correction", r"actually", r"actualy", r"actully", r"acutally", r"sorry", r"my\s+(?:mistake|bad)",
+    r"i\s+(?:mixed|muddled)\s+(?:that|it|them|those)\s+up", r"i\s+got\s+(?:that|it)\s+(?:wrong|mixed\s+up)", r"i\s+was\s+wrong", r"i\s+misspoke",
+)
+_VCUE_RE = re.compile(rf"^\s*(?:(?:{'|'.join(NEW_NOT_OLD_CUES)})(?![A-Za-z'’])[\s,.;:!\-–—]*)+", re.IGNORECASE)
+_VKIN_RE = re.compile(rf"^(?:my|our)\s+(?P<kin>{_REL}|neighbou?r|colleague|flatmate|housemate|mate)\s+(?=[A-Za-z])", re.IGNORECASE)
+_VPAIR_RE = re.compile(rf"^(?P<subj>{_WORD})\s+(?P<phrase>[A-Za-z0-9'’\- ]+?)\s*,?\s+(?:and\s+)?not\s+(?P<o>[A-Za-z0-9'’\- ]+?)\s*[.!]*$", re.IGNORECASE)
+_ARTICLES = frozenset({"a", "an", "the"})
+#: words of a verb phrase that say nothing about WHICH fact it is. Never a negator, a past or a modal: "was", "used to", "never" must match
+_LEAD_LIGHT = frozenset({"now", "actually", "really", "also", "still", "currently", "just"}) | _ARTICLES
+_LEAD_AUX = frozenset({"is", "are", "has", "have", "been"})
+#: what may follow the old value in a row; anything else makes it part of a longer thing ("the accordion teacher")
+_AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "and", "to", "of", "every", "each", "since", "now", "because", "but",
+                          "by", "near", "as", "after", "before", "while", "this", "these", "lately", "currently"})
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*|['’]s(?![A-Za-z])")
+
+
+def _lead_key(words) -> tuple:
+    """A verb phrase as compared words: articles and adverbs dropped, an auxiliary dropped only beside a real verb, stems ("learning" =
+    "learns"; a past "learned" stays a past, it is another fact), in order. ("is",) and ("has",) stay themselves: "has a plumber" is not "is a plumber". Pure."""
+    from memory_authority import _stem
+
+    kept = [w.lower().replace("’", "'") for w in words if w.lower() not in _LEAD_LIGHT]
+    real = [w for w in kept if w not in _LEAD_AUX]
+    return tuple(w if w.endswith("ed") else _stem(w) for w in real) if real else tuple(kept)
+
+
+def _fold_noun(word: str) -> str:
+    from memory_authority import _stem
+
+    return _stem(word or "")
+
+
+def _plain_cue(sentence: str):
+    """The opening cue of a correction the member states plainly, as a match, else None. Pure."""
+    from memory_authority import _HEDGE_RE, _REPORT_RE
+
+    if re.search(r"[?\"“”]", sentence) or _HEDGE_RE.search(sentence) or _REPORT_RE.search(sentence):
+        return None
+    return _VCUE_RE.match(sentence)
+
+
+def _mark_owned(corr: Correction, sentence: str) -> Correction:
+    """``owned`` for a plainly cued word pair about "<name>'s <noun>"; any other correction as it was. Pure."""
+    if (corr.old is not None and explicit_possessive(corr.subject) and quantity_value(corr.new) is None and value_of(corr.new) is None
+            and value_of(corr.old) is None and _plain_cue(sentence) is not None):
+        return corr._replace(owned=True)
+    return corr
+
+
+def _new_not_old(sentence: str) -> Optional[Correction]:
+    """The correction in one sentence of the shape above, else None. A question, a hedge ("I think"), someone else's words ("Bo said")
+    and quoted speech are never read. The preamble may also stand before an older shape ("I mixed that up, Rolf's ute is purple, not
+    turquoise"): that is read by the older rules, and only with its old value. Pure."""
+    from correction_apply import _CLAUSE_WORDS, same_shape
+
+    cue = _plain_cue(sentence)
+    if cue is None:
+        return None
+    rest = sentence[cue.end():].strip()
+    kin = _VKIN_RE.match(rest)
+    known = _read_sentence(f"actually {rest}")
+    if known is None and kin:               # "my neighbour Rolf's ute is purple, not turquoise"
+        known = _read_sentence(f"actually {rest[kin.end():]}")
+        known = known._replace(kin=kin.group("kin").lower()) if known is not None and explicit_possessive(known.subject) else None
+    if known is not None:
+        return _mark_owned(known, sentence) if known.old is not None else None
+    m = _VPAIR_RE.match(rest[kin.end():] if kin else rest)
+    if not m:
+        return None
+    subj, phrase = m.group("subj"), m.group("phrase").split()
+    if (subj.lower() in _NOT_SUBJECT | _CLAUSE_WORDS | _BARE_NOT_NAME or re.search(r"['’]s$", subj)
+            or any(w.lower() == "not" or re.search(r"n['’]t$", w.lower()) for w in phrase)):
+        return None
+    old = [w for w in m.group("o").split()]
+    while old and old[0].lower() in _ARTICLES:
+        old = old[1:]
+    if not old or old[-1].lower() in ("one", "ones") and len(old) > 1:
+        return None                         # "not a silver one": the value is an adjective, and which noun it had is not said
+    kin_word = kin.group("kin").lower() if kin else None
+    numbers = [i for i, w in enumerate(phrase) if number_of(w) is not None]
+    if number_of(old[0]) is not None:
+        # a COUNT: "looks after six alpacas, not eight [alpacas]". The noun is what tells it from an age or a clock time
+        if len(numbers) != 1 or number_of(phrase[numbers[0]]) == number_of(old[0]) or len(old) > 2:
+            return None
+        i = numbers[0]
+        noun = phrase[i + 1] if i + 1 < len(phrase) else ""
+        if (not noun or len(phrase) > i + 2 or noun.lower() in _AFTER_VALUE | _CLAUSE_WORDS or re.match(r"(?i)(?:years?|yrs?|yo|am|pm|o['’]clock)\b", noun)
+                or (len(old) == 2 and _fold_noun(old[1]) != _fold_noun(noun))):
+            return None
+        lead = _lead_key(phrase[:i])
+        return Correction(subj, phrase[i], old[0], True, lead=lead, noun=noun, kin=kin_word) if lead else None
+    k = len(old)
+    new, before = phrase[-k:], phrase[:-k]
+    if (numbers or any(number_of(w) is not None for w in old) or any(w.lower() in _ARTICLES for w in new + old)
+            or " ".join(new).lower() == " ".join(old).lower() or not same_shape(" ".join(new), " ".join(old))):
+        return None
+    lead = _lead_key(before)
+    return Correction(subj, " ".join(new), " ".join(old), True, lead=lead, kin=kin_word) if lead else None
 
 
 def statement(text: str) -> Optional[Correction]:
@@ -353,82 +467,92 @@ def statement(text: str) -> Optional[Correction]:
 
     A value pair ("<subject> is <new>, not <old>") needs the two values to be the same KIND of thing (``same_shape``: no
     clause, no verb) and, unless both are numbers, a correction cue ("correction", "actually", "sorry", "no", "I meant"...) -
-    "Tom is tall, not short" with no cue and no number is a description. "<subject> is <N> now" restates an age."""
-    from correction_apply import same_shape
-
+    "Tom is tall, not short" with no cue and no number is a description. "<subject> is <N> now" restates an age. A sentence none of
+    those shapes reads may still be "<cue> <name> <verb phrase> <new>, not <old>" (``_new_not_old``)."""
     for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Za-z])", " ".join((text or "").split())):
         if not sentence or len(sentence.split()) > MAX_WORDS:
             continue
-        m = _PAIR_RE.match(sentence)
-        if m:
-            subj = m.group("subj").strip()
-            if subj.lower() in _NOT_SUBJECT:
-                continue
-            new, old = _bare_value(m.group("n")), _bare_value(m.group("o"))
-            if new.lower() == old.lower():
-                continue
-            cued = bool((m.group("cue") or "").strip()) or bool(re.search(r"\b(?:actually|really)\s+\S", sentence, re.IGNORECASE))
-            both_num = value_of(new) is not None and value_of(old) is not None
-            if not both_num and (not cued or not same_shape(new, old)):
-                continue
-            return Correction(subj, new, old, cued)
-        m = _BARE_RE.match(sentence)
-        if m:
-            subj = m.group("subj").strip()
-            if subj.lower() in _NOT_SUBJECT or subj.lower() in _BARE_NOT_NAME:
-                continue
-            typed_apostrophe = bool(re.search(r"['’]s$", subj))
-            subj = re.sub(r"['’]s$", "", subj)      # "kais" stays as typed: a lazy possessive OR a name ending in s - the row decides
-            if subj.lower() in _NOT_SUBJECT or subj.lower() in _BARE_NOT_NAME or subj.lower().rstrip("s") in _NOT_SUBJECT:
-                continue                    # "thats 21 not 22" is no name
-            new, old = m.group("n").strip(), m.group("o").strip()
-            if value_of(new) is not None and value_of(old) is not None and value_of(new) != value_of(old):
-                return Correction(subj, new, old, True, not typed_apostrophe)
-            continue
-        m = _FOR_RE.match(sentence)
-        if m:
-            subj = m.group("subj").strip()
-            new, old = m.group("n").strip(), m.group("o").strip()
-            if subj.lower() not in _NOT_SUBJECT and value_of(new) != value_of(old):
-                return Correction(subj, new, old, True)
-            continue
-        m = _AGE_NOW_RE.match(sentence)
-        if m:
-            subj = m.group("subj").strip()
-            if subj.lower() in _NOT_SUBJECT:
-                continue
-            cued = bool((m.group("cue") or "").strip() or m.group("pre") or m.group("post")
-                        or re.search(r"\bturn(?:ed|s)\b", sentence, re.IGNORECASE))
-            if not cued:
-                continue            # "Oliver is 25" with nothing saying it replaces a number is just a statement
-            return Correction(subj, m.group("n").strip(), None, True)
-        m = _QPAIR_RE.match(sentence)
-        if m:
-            # a quantity pair: "the dentist appointment is the 27th of november not the 20th", "eli is 9 not 8, he had his birthday".
-            # Two numbers of the same subject are a correction on their own (as the plain number pair above), no cue needed.
-            subj = m.group("subj").strip()
-            new, old = m.group("n").strip(), m.group("o").strip()
-            if _not_a_subject(subj) or not is_quantity_pair(new, old):
-                continue
-            qn, qo = quantity_value(new), quantity_value(old)
-            if qn.value == qo.value and (_month_of(new) or "") == (_month_of(old) or ""):
-                continue
-            # "9 years old not 8 years old" is the plain age pair "9 not 8": with the suffix left on, it missed the age path and the
-            # unrestricted matcher rewrote ANY 8 of that subject ("Eli has 8 dogs" became 9 dogs)
-            bare_n, bare_o = _AGE_SUFFIX_RE.sub("", new), _AGE_SUFFIX_RE.sub("", old)
-            if value_of(bare_n) is not None and value_of(bare_o) is not None:
-                new, old = _bare_value(bare_n), _bare_value(bare_o)       # a plain age pair: the age path rewrites it
-            return Correction(subj, new, old, bool((m.group("cue") or "").strip()))
-        m = _MOVED_RE.match(sentence)
-        if m:
-            subj, new, old = m.group("subj").strip(), m.group("n").strip(), (m.group("o") or "").strip() or None
-            subj = re.sub(r"(?i)\s+(?:has|have|got|was|is|been|just)$", "", subj)     # "my exam got moved": the subject is "my exam"
-            qn = quantity_value(new)
-            if _not_a_subject(subj) or qn is None or not (qn.ordinal or _month_of(new)):
-                continue                    # only a DATE moves; "the meeting moved to friday" is no number
-            if old is not None and (quantity_value(old) is None or _same_value(new, old)):
-                continue
+        corr = _read_sentence(sentence)
+        corr = _new_not_old(sentence) if corr is None else _mark_owned(corr, sentence)
+        if corr is not None:
+            return corr
+    return None
+
+
+def _read_sentence(sentence: str) -> Optional[Correction]:
+    """One sentence read by the subject-is-value, age, quantity and moved-date shapes (``statement``), or None. Pure."""
+    from correction_apply import same_shape
+
+    m = _PAIR_RE.match(sentence)
+    if m:
+        subj = m.group("subj").strip()
+        if subj.lower() in _NOT_SUBJECT:
+            return None
+        new, old = _bare_value(m.group("n")), _bare_value(m.group("o"))
+        if new.lower() == old.lower():
+            return None
+        cued = bool((m.group("cue") or "").strip()) or bool(re.search(r"\b(?:actually|really)\s+\S", sentence, re.IGNORECASE))
+        both_num = value_of(new) is not None and value_of(old) is not None
+        if not both_num and (not cued or not same_shape(new, old)):
+            return None
+        return Correction(subj, new, old, cued)
+    m = _BARE_RE.match(sentence)
+    if m:
+        subj = m.group("subj").strip()
+        if subj.lower() in _NOT_SUBJECT or subj.lower() in _BARE_NOT_NAME:
+            return None
+        typed_apostrophe = bool(re.search(r"['’]s$", subj))
+        subj = re.sub(r"['’]s$", "", subj)      # "kais" stays as typed: a lazy possessive OR a name ending in s - the row decides
+        if subj.lower() in _NOT_SUBJECT or subj.lower() in _BARE_NOT_NAME or subj.lower().rstrip("s") in _NOT_SUBJECT:
+            return None                    # "thats 21 not 22" is no name
+        new, old = m.group("n").strip(), m.group("o").strip()
+        if value_of(new) is not None and value_of(old) is not None and value_of(new) != value_of(old):
+            return Correction(subj, new, old, True, not typed_apostrophe)
+        return None
+    m = _FOR_RE.match(sentence)
+    if m:
+        subj = m.group("subj").strip()
+        new, old = m.group("n").strip(), m.group("o").strip()
+        if subj.lower() not in _NOT_SUBJECT and value_of(new) != value_of(old):
             return Correction(subj, new, old, True)
+        return None
+    m = _AGE_NOW_RE.match(sentence)
+    if m:
+        subj = m.group("subj").strip()
+        if subj.lower() in _NOT_SUBJECT:
+            return None
+        cued = bool((m.group("cue") or "").strip() or m.group("pre") or m.group("post")
+                    or re.search(r"\bturn(?:ed|s)\b", sentence, re.IGNORECASE))
+        if not cued:
+            return None            # "Oliver is 25" with nothing saying it replaces a number is just a statement
+        return Correction(subj, m.group("n").strip(), None, True)
+    m = _QPAIR_RE.match(sentence)
+    if m:
+        # a quantity pair: "the dentist appointment is the 27th of november not the 20th", "eli is 9 not 8, he had his birthday".
+        # Two numbers of the same subject are a correction on their own (as the plain number pair above), no cue needed.
+        subj = m.group("subj").strip()
+        new, old = m.group("n").strip(), m.group("o").strip()
+        if _not_a_subject(subj) or not is_quantity_pair(new, old):
+            return None
+        qn, qo = quantity_value(new), quantity_value(old)
+        if qn.value == qo.value and (_month_of(new) or "") == (_month_of(old) or ""):
+            return None
+        # "9 years old not 8 years old" is the plain age pair "9 not 8": with the suffix left on, it missed the age path and the
+        # unrestricted matcher rewrote ANY 8 of that subject ("Eli has 8 dogs" became 9 dogs)
+        bare_n, bare_o = _AGE_SUFFIX_RE.sub("", new), _AGE_SUFFIX_RE.sub("", old)
+        if value_of(bare_n) is not None and value_of(bare_o) is not None:
+            new, old = _bare_value(bare_n), _bare_value(bare_o)       # a plain age pair: the age path rewrites it
+        return Correction(subj, new, old, bool((m.group("cue") or "").strip()))
+    m = _MOVED_RE.match(sentence)
+    if m:
+        subj, new, old = m.group("subj").strip(), m.group("n").strip(), (m.group("o") or "").strip() or None
+        subj = re.sub(r"(?i)\s+(?:has|have|got|was|is|been|just)$", "", subj)     # "my exam got moved": the subject is "my exam"
+        qn = quantity_value(new)
+        if _not_a_subject(subj) or qn is None or not (qn.ordinal or _month_of(new)):
+            return None                    # only a DATE moves; "the meeting moved to friday" is no number
+        if old is not None and (quantity_value(old) is None or _same_value(new, old)):
+            return None
+        return Correction(subj, new, old, True)
     return None
 
 
@@ -715,9 +839,11 @@ def _rewrite_row(row_text: str, corr: Correction, lazy_s: bool = False) -> Optio
     value is the subject's, not an earlier name's) and not already hold the new one; an age restatement rewrites the one age
     number that follows the subject ("Anaya is six", "Oliver, aged 24"). A row that mentions another number first is left alone."""
     text = row_text or ""
+    if corr.lead is not None:
+        return _rewrite_verb(text, corr)
     sm = _subject_re(corr.subject, lazy_s).search(text)
     if not sm:
-        return None
+        return _rewrite_verb(text, corr) if corr.owned else None
     tail = text[sm.end():]
     if corr.old is not None:
         old_n, new_n = value_of(corr.old), value_of(corr.new)
@@ -752,6 +878,72 @@ def _rewrite_row(row_text: str, corr: Correction, lazy_s: bool = False) -> Optio
             + tail[(am.end("half") if am.group("half") else am.end("num")):])
 
 
+#: how a row says someone has a thing: "Rolf drives a turquoise ute" is about Rolf's ute ("wants a", "painted a" is not)
+_POSSESSION = ("has", "owns", "drives", "rides", "keeps")
+_ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:[a-z\-]+\s+)?(?P<kin>[a-z\-]+)\s+$", re.IGNORECASE)
+
+
+def _row_kin(row_text: str, name: str) -> Optional[str]:
+    """The relation a row gives ``name``: "User's aunt Lumessa ..." / "Lumessa is the user's aunt" -> "aunt", else None. Pure."""
+    from memory_gate import _EVT_REL
+
+    m = _subject_re(name).search(row_text or "")
+    if not m:
+        return None
+    rel = rf"(?P<kin>{_REL}|{_EVT_REL}|colleague)"
+    got = (re.search(rf"(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}\s+$", row_text[:m.start()], re.IGNORECASE)
+           or re.match(rf"\s+is\s+(?:the\s+)?(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}\b", row_text[m.end():], re.IGNORECASE))
+    return got.group("kin").lower() if got else None
+
+
+def _rewrite_verb(text: str, corr: Correction) -> Optional[str]:
+    """``text`` with the value of a ``_new_not_old`` / ``owned`` correction replaced, or None. The row must OPEN on the person (bare, or
+    after "User's <relation>", the same one when the correction names it), say the same verb phrase and nothing else before the old value,
+    hold the old value once and end the thing there: "Lumessa dropped the accordion", "Lumessa's son is learning the accordion" and
+    "Lumessa is learning the accordion teacher's name" are other facts. Pure."""
+    on = owner_noun(corr.subject) if corr.owned else None
+    name, noun = (on[0], on[1]) if on else (corr.subject, corr.noun)
+    sm = _subject_re(name).search(text)
+    if not sm:
+        return None
+    head, tail = text[:sm.start()], text[sm.end():]
+    kin = _row_kin(text, name)
+    if (head.strip() and not (kin and _ROW_KIN_RE.match(head))) or (corr.kin and kin and corr.kin != kin):
+        return None
+    old_n = number_of(corr.old) if corr.noun else None
+    old_words = [w.lower() for w in corr.old.split()]
+    toks = list(_TOKEN_RE.finditer(tail))
+    low = [t.group(0).lower().replace("’", "'") for t in toks]
+    k = len(old_words)
+    at = [i for i in range(len(low) - k + 1)
+          if (number_of(low[i]) == old_n if old_n is not None else low[i:i + k] == old_words)]
+    if len(at) != 1 or re.search(rf"(?<![A-Za-z0-9'’]){re.escape(corr.new)}(?![A-Za-z0-9'’])", text, re.IGNORECASE):
+        return None
+    i, after = at[0], low[at[0] + k:]
+    gap = tail[:toks[i].start()]
+    if re.search(r"[^A-Za-z0-9'’\-\s:]", gap) or ":" in gap.lstrip()[1:]:
+        return None                         # other punctuation: another clause (a compact "Name: ..." row has its colon first)
+    key = _lead_key(low[:i])
+    if on:
+        if key not in {_lead_key([w]) for w in _POSSESSION}:
+            return None
+    elif key != corr.lead:
+        return None
+    end = toks[i + k - 1].end()
+    if noun:
+        if not after or _fold_noun(after[0]) != _fold_noun(noun):
+            return None
+    elif after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[end:]):
+        return None
+    was = tail[toks[i].start():end]
+    new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
+    before = tail[:toks[i].start()]
+    if i and low[i - 1] in ("a", "an"):     # "an electrician" -> "a plumber"
+        art = "an" if new[:1].lower() in "aeiou" else "a"
+        before = before[:toks[i - 1].start()] + (art.capitalize() if toks[i - 1].group(0)[:1].isupper() else art) + before[toks[i - 1].end():]
+    return text[:sm.end()] + before + new + tail[end:]
+
+
 _FILLER = frozenset({"the", "a", "an", "is", "are", "was", "were", "be", "to", "of", "for", "in", "on", "at", "and", "or", "user", "users",
                      "not", "it", "its", "that", "this", "has", "have", "had", "now", "year", "years", "old", "aged", "age", "yo",
                      "corrected", "actually", "turned", "turns"})
@@ -765,6 +957,8 @@ def invented_on_correction_turn(fact: str, user_message: str) -> bool:
     corr = statement(user_message)
     if corr is None or not (fact or "").strip():
         return False
+    if corr.lead is not None:
+        return False                # the verb shape (#3166) only ever changes a stored row (``apply``); the digest reads the turn as before
     values = [v for v in (corr.new, corr.old) if v]
     low = (fact or "").lower()
     subj = re.sub(r"(?i)^(?:the|my|our)\s+", "", corr.subject.strip()).lower()
@@ -1525,6 +1719,9 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         plain_texts = []
         linked_first = {}
         exact_re = _subject_re(corr.subject, False)
+        # the verb shape and the owned possessive (#3166) also stop on two RELATIONS of one name, whatever the relation word
+        strict_name = (owner_noun(corr.subject) or (corr.subject,))[0] if (corr.lead is not None or corr.owned) else None
+        kins: set = {corr.kin} if corr.kin else set()
         _on = owner_noun(corr.subject)
         # the exact OWNER, whatever attribute the row is about: "Carlos is 22" means Carlos exists, so "carlos swimming" is never Carlo's
         owner_re = re.compile(rf"(?<![A-Za-z0-9'’-]){re.escape(_on[0])}(?![A-Za-z0-9-])", re.IGNORECASE) if _on else None
@@ -1532,6 +1729,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             meta = r.metadata or {}
             if str(meta.get("user_id") or meta.get("wing") or "").strip().lower() != uid:
                 continue
+            if strict_name and (named := _row_kin(r.text or "", strict_name)):
+                kins.add(named)
             if exact_re.search(r.text or "") or (owner_re and owner_re.search(r.text or "")):
                 exact_subject_row = True
                 _eid = str(meta.get("entity_id") or "").strip()
@@ -1559,8 +1758,9 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 new_text = rewrite(r.text or "", corr, lazy_s=True)
                 if new_text and new_text != r.text:
                     hits.append((r, new_text))
-        if len(hits) > 1:
+        if len(hits) > 1 or (hits and strict_name):
             people = await _distinct_people([r for r, _t in hits], corr.subject, user_id)
+            people = max(people, len(kins))
             if people > 1:
                 # the rows belong to MORE THAN ONE person who answers to this name (golden C27: two people with one name, both
                 # rewritten): nothing is rewritten, the correction stays as said
@@ -1571,11 +1771,13 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             # ("45 not 41") then points at just one of them. Positive evidence of two (different relation / surname / current age)
             # abstains even when the old value matches a single row: the value may be the speaker's slip about the OTHER person.
             # linked people and plain rows are counted TOGETHER (one linked person + one plain row with a different cue = two)
-            plain = max(len(linked_first), _plain_subjects(plain_texts + list(linked_first.values()), corr.subject))
+            plain = max(len(linked_first), _plain_subjects(plain_texts + list(linked_first.values()), strict_name or corr.subject))
             if plain > 1:
                 logger.info("VALUE_CORRECTION_AMBIGUOUS_SUBJECT user=%s rows=%d people=%d", user_id, len(hits), plain)
                 return 0
-        if corr.old is not None and session_id and not _is_unidentified(user_id):
+        if corr.lead is not None and not 0 < len(hits) <= MAX_ROWS:
+            return 0        # no row of this person says the old value (#3166): nothing is changed, registered or remembered
+        if corr.lead is None and corr.old is not None and session_id and not _is_unidentified(user_id):
             # the misheard / misspoken fact may not be stored yet (the post-turn digest of an earlier turn lands minutes later):
             # that digest rewrites the old value before it writes (correction_apply.correct_fact)
             try:
@@ -1608,7 +1810,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             if ref is not None:
                 done += 1
                 tied.append(getattr(ref, "id", None))
-        await _shadow_record(user_id, user_message, corr, displaced, tied, *_reg_snap)
+        if corr.lead is None:       # a count ("six alpacas") is no age: the registry's one kind is not this
+            await _shadow_record(user_id, user_message, corr, displaced, tied, *_reg_snap)
         if done:
             logger.info("VALUE_CORRECTION_APPLIED user=%s rows=%d", user_id, done)
         return done

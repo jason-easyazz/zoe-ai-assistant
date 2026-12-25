@@ -1,0 +1,276 @@
+"""A correction said as "<cue> <name> <verb phrase> NEW, not OLD" replaces the stored value (#3166).
+
+"actually I mixed that up, Lumessa is learning the oboe, not accordion" was acknowledged and then the accordion was served in every
+later conversation: no reader knew the shape, and the turn digest dropped the new fact (a "duplicate" of the row it corrects, or a
+kin word the turn did not repeat) or stored it beside the old one. ``value_correction.statement`` now reads it and the existing
+``apply`` edits the row. The digest, the person writer, the store and the packet builder here are the real ones over a fake
+collection; only the model's extraction is a fixed string. Invented names and values.
+
+A wrong edit is worse than a miss, so most of this file is what must NOT be changed.
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import memory_digest
+import person_extractor
+import value_correction as vc
+from routers.memories import _build_memory_prompt_packet
+from test_memory_implicit_supersede import UID, _flag, _patch_llm, _svc
+
+pytestmark = pytest.mark.ci_safe
+
+T1 = "my aunt Lumessa is learning the accordion"
+T2 = "actually I mixed that up, Lumessa is learning the oboe, not accordion"
+C1 = "my nephew Abbot looks after eight alpacas"
+C2 = "actually I mixed that up, Abbot looks after six alpacas, not eight"
+KIN, BARE, COMPACT = "User's aunt Lumessa is learning the ", "Lumessa is learning the ", "Lumessa: learning the "
+
+
+@pytest.fixture
+def store(monkeypatch):
+    _flag(monkeypatch, True)
+    svc, col = _svc(monkeypatch)
+
+    async def search(_q, user_id=None, limit=3, **_k):
+        return (await svc.list_by_status(user_id=user_id, status="approved"))[:limit]
+
+    async def no_db(_db):
+        return None, False
+    svc.search = search
+    monkeypatch.setattr(vc, "_REMEMBERED", {})
+    monkeypatch.setattr(person_extractor, "_ensure_db", no_db)
+    return svc, col
+
+
+async def _write(monkeypatch, svc, lane, turn, fact, name):
+    """One post-turn writer storing one mined fact of ``turn``."""
+    if lane == "person":
+        return await person_extractor._ingest_to_mempalace(fact, UID, name, None, pattern_type="preference", source="conversation",
+                                                           session_id="s", source_excerpt=turn, strict=False)
+    blob = "\n".join("- " + r.text for r in await svc.list_by_status(user_id=UID, status="approved"))
+    _patch_llm(monkeypatch, [{"type": "relationship", "fact": fact}], blob=blob)
+    return await memory_digest.run_turn_digest(UID, turn, session_id="s")
+
+
+def _packet(svc):
+    async def go():
+        return _build_memory_prompt_packet(await svc.load_for_prompt(UID, limit=40), [], max_facts=40, user_id=UID)["packet"]
+    return asyncio.run(go())
+
+
+def _approved(col):
+    return sorted(d for d, m in col.rows.values() if m["status"] == "approved")
+
+
+def _seed(svc, *rows):
+    async def go():
+        for r in rows:
+            assert await svc.ingest(r, user_id=UID, source="voice_fact", memory_type="fact", confidence=0.9, status="approved") is not None
+    asyncio.run(go())
+
+
+def _apply(svc, text):
+    return asyncio.run(vc.apply(text, UID, "s2", svc=svc))
+
+
+# ── the correction reaches the packet, whatever the writers phrased ───────────────────────────────────────────────
+
+DIGEST, PERSON = "digest", "person"
+CASES = {
+    "kin_then_kin": (T1, T2, (DIGEST, KIN + "accordion"), [(DIGEST, KIN + "oboe")]),
+    "kin_then_bare": (T1, T2, (DIGEST, KIN + "accordion"), [(DIGEST, BARE + "oboe")]),
+    "bare_then_kin": (T1, T2, (DIGEST, BARE + "accordion"), [(DIGEST, KIN + "oboe")]),
+    "bare_then_bare": (T1, T2, (DIGEST, BARE + "accordion"), [(DIGEST, BARE + "oboe")]),
+    "count_kin_then_kin": (C1, C2, (DIGEST, "User's nephew Abbot looks after eight alpacas"), [(DIGEST, "User's nephew Abbot looks after six alpacas")]),
+    "count_kin_then_bare": (C1, C2, (DIGEST, "User's nephew Abbot looks after eight alpacas"), [(DIGEST, "Abbot looks after six alpacas")]),
+    "person_row_then_digest_bare": (T1, T2, (PERSON, COMPACT + "accordion"), [(DIGEST, BARE + "oboe")]),
+    "person_row_then_digest_kin": (T1, T2, (PERSON, COMPACT + "accordion"), [(DIGEST, KIN + "oboe")]),
+    "digest_row_then_person_first": (T1, T2, (DIGEST, KIN + "accordion"), [(PERSON, COMPACT + "oboe"), (DIGEST, KIN + "oboe")]),
+    "digest_row_then_digest_first": (T1, T2, (DIGEST, KIN + "accordion"), [(DIGEST, KIN + "oboe"), (PERSON, COMPACT + "oboe")]),
+    "person_row_then_person": (T1, T2, (PERSON, COMPACT + "accordion"), [(PERSON, COMPACT + "oboe")]),
+}
+
+
+@pytest.mark.parametrize("cid", sorted(CASES))
+def test_after_the_correction_the_packet_holds_the_new_value_only(monkeypatch, store, cid):
+    svc, col = store
+    t1, t2, (lane, old_row), then = CASES[cid]
+    name, old, new = ("Abbot", "eight", "six") if "Abbot" in t1 else ("Lumessa", "accordion", "oboe")
+
+    async def go():
+        await _write(monkeypatch, svc, lane, t1, old_row, name)
+        assert [r.text for r in await svc.list_by_status(user_id=UID, status="approved")] == [old_row]
+        assert await vc.apply(t2, UID, "s2", svc=svc) == 1
+        for which, fact in then:
+            await _write(monkeypatch, svc, which, t2, fact, name)
+    asyncio.run(go())
+    packet = _packet(svc)
+    assert new in packet and old not in packet
+    assert old_row.replace(old, new) in _approved(col)                         # the row's own words, relationship included, are kept
+    old_meta = next(m for d, m in col.rows.values() if d == old_row)
+    assert old_meta["status"] == "superseded" and old_meta["superseded_by_id"]      # history kept, nothing deleted
+
+
+def test_control_without_the_reader_the_old_value_is_served(monkeypatch, store):
+    svc, _col = store
+    monkeypatch.setattr(vc, "_new_not_old", lambda _s: None)
+
+    async def go():
+        await _write(monkeypatch, svc, DIGEST, T1, KIN + "accordion", "Lumessa")
+        assert await vc.apply(T2, UID, "s2", svc=svc) == 0
+        await _write(monkeypatch, svc, DIGEST, T2, BARE + "oboe", "Lumessa")
+    asyncio.run(go())
+    assert "accordion" in _packet(svc) and "oboe" not in _packet(svc)
+
+
+@pytest.mark.parametrize("row,said,want", [
+    (KIN + "accordion", "actually Lumessa is learning the oboe, not accordion", KIN + "oboe"),
+    (KIN + "accordion", "correction: Lumessa is learning the oboe, not the accordion.", KIN + "oboe"),
+    (KIN + "accordion", "sorry, my mistake: Lumessa is learning the oboe, not the accordion", KIN + "oboe"),
+    (KIN + "accordion", "sorry, my mistake: my aunt Lumessa is learning the oboe not the accordion", KIN + "oboe"),
+    (KIN + "accordion at the village hall", T2, KIN + "oboe at the village hall"),
+    ("User's friend Rolf plays for Carlton", "actually Rolf plays for Hawthorn, not Carlton", "User's friend Rolf plays for Hawthorn"),
+    ("User's friend Rolf is an electrician", "actually I mixed that up, Rolf is a plumber, not an electrician", "User's friend Rolf is a plumber"),
+    # a count: digits and words, whichever the row used
+    ("User's nephew Abbot looks after 8 alpacas", C2, "User's nephew Abbot looks after 6 alpacas"),
+    ("User's nephew Abbot looks after eight alpacas", "correction: Abbot looks after 6 alpacas, not 8 alpacas", "User's nephew Abbot looks after six alpacas"),
+    # a possessive: the row that says so, and the row that says the person has it
+    ("Rolf's ute is turquoise", "actually I mixed that up, Rolf's ute is purple, not turquoise", "Rolf's ute is purple"),
+    ("User's neighbour Rolf drives a turquoise ute", "actually Rolf's ute is purple, not turquoise", "User's neighbour Rolf drives a purple ute"),
+    ("User's neighbour Rolf has an orange ute", "sorry, my mistake: my neighbour Rolf's ute is purple, not orange", "User's neighbour Rolf has a purple ute"),
+])
+def test_the_shapes_it_reads(store, row, said, want):
+    svc, col = store
+    _seed(svc, row)
+    assert _apply(svc, said) == 1
+    assert _approved(col) == [want]
+
+
+# ── wrong-edit safety: nothing changes ────────────────────────────────────────────────────────────────────────────
+
+ACC = KIN + "accordion"
+UNCHANGED = {
+    "old_not_in_the_row": ([KIN + "banjo"], T2),
+    "old_only_in_another_persons_row": ([KIN + "banjo", "User's uncle Corvin is learning the accordion"], T2),
+    "old_in_a_row_that_only_mentions_the_person": (["User's uncle Corvin is learning the accordion with Lumessa"], T2),
+    "a_relative_of_the_person": (["Lumessa's son is learning the accordion"], T2),
+    "the_same_person_another_fact": (["User's aunt Lumessa dropped the accordion"], T2),
+    "a_negated_row": (["User's aunt Lumessa is not learning the accordion"], T2),
+    "a_regular_past_row": (["User's aunt Lumessa learned the accordion"], T2),
+    "a_perfect_past_row": (["User's aunt Lumessa has learned the accordion"], T2),
+    "a_past_count_row": (["Abbot looked after eight alpacas"], C2),
+    "a_past_row": (["User's aunt Lumessa used to learn the accordion"], T2),
+    "old_is_part_of_a_longer_thing": (["User's aunt Lumessa is learning the accordion repertoire"], T2),
+    "no_cue": ([ACC], "Lumessa is learning the oboe, not accordion"),
+    "no_cue_count": (["Abbot looks after eight alpacas"], "Abbot looks after six alpacas, not eight"),
+    "no_not_old": ([ACC], "actually I mixed that up, Lumessa is learning the oboe"),
+    "question_without_a_name": ([ACC], "is it the oboe, not the accordion?"),
+    "question_with_a_cue": ([ACC], "actually Lumessa is learning the oboe, not the accordion?"),
+    "quoted": ([ACC], 'Corvin said "actually Lumessa is learning the oboe, not accordion"'),
+    "quoted_alone": ([ACC], '"actually Lumessa is learning the oboe, not accordion"'),
+    "reported": ([ACC], "actually Corvin said Lumessa is learning the oboe, not accordion"),
+    "hearsay": ([ACC], "actually apparently Lumessa is learning the oboe, not accordion"),
+    "hedged": ([ACC], "actually I think Lumessa is learning the oboe, not accordion"),
+    "new_equals_old": ([ACC], "actually I mixed that up, Lumessa is learning the accordion, not accordion"),
+    "about_the_user": (["User is learning the accordion"], "actually I mixed that up, I am learning the oboe, not accordion"),
+    "a_pronoun": ([ACC], "actually I mixed that up, she is learning the oboe, not accordion"),
+    "a_negated_correction": ([ACC], "actually Lumessa isn't learning the oboe, not accordion"),
+    "another_relation_of_the_name": (["User's cousin Lumessa is learning the accordion"], "actually my aunt Lumessa is learning the oboe, not accordion"),
+    "a_different_count_noun": (["Abbot looks after eight goats"], C2),
+    "the_number_is_an_age": (["Abbot is eight years old"], C2),
+    "the_number_is_a_time": (["Abbot starts at eight"], C2),
+    "possessive_of_something_he_wants": (["Rolf wants a turquoise ute"], "actually Rolf's ute is purple, not turquoise"),
+    "possessive_of_another_thing": (["Rolf drives a turquoise tractor"], "actually Rolf's ute is purple, not turquoise"),
+    "possessive_question": (["Rolf drives a turquoise ute"], "actually Rolf's ute is purple, not turquoise?"),
+}
+
+
+@pytest.mark.parametrize("cid", sorted(UNCHANGED))
+def test_nothing_changes(store, cid):
+    svc, col = store
+    rows, said = UNCHANGED[cid]
+    _seed(svc, *rows)
+    before = {i: (d, dict(m)) for i, (d, m) in col.rows.items()}
+    assert _apply(svc, said) == 0
+    assert _approved(col) == sorted(rows) and set(col.rows) == set(before)
+    # nor is anything of the new shape kept that could change a later writer's fact ("X's Y is N, not O" always was)
+    assert not [c for _t, c in vc._REMEMBERED.get(UID, []) if c.lead is not None]
+
+
+@pytest.mark.parametrize("rows", [
+    [ACC, "User's cousin Lumessa is learning the harp"],
+    [ACC, "User's colleague Lumessa lives in Perth"],
+    [ACC, "User's cousin Lumessa is learning the accordion"],
+])
+def test_two_people_sharing_the_name_stop_the_edit(store, rows):
+    svc, col = store
+    _seed(svc, *rows)
+    assert _apply(svc, T2) == 0 and _approved(col) == sorted(rows)
+
+
+def test_two_people_sharing_the_name_stop_the_possessive_edit(store):
+    svc, col = store
+    rows = ["User's neighbour Rolf drives a turquoise ute", "User's colleague Rolf likes tea"]
+    _seed(svc, *rows)
+    assert _apply(svc, "actually Rolf's ute is purple, not turquoise") == 0 and _approved(col) == sorted(rows)
+
+
+def test_a_name_the_people_graph_finds_twice_stops_the_edit(monkeypatch, store):
+    svc, col = store
+    _seed(svc, ACC)
+
+    async def two(*_a, **_k):
+        return 2
+    monkeypatch.setattr(vc, "_distinct_people", two)
+    assert _apply(svc, T2) == 0 and _approved(col) == [ACC]
+
+
+def test_an_unverified_speaker_changes_nothing(store):
+    svc, col = store
+    _seed(svc, ACC)
+    assert asyncio.run(vc.apply(T2, UID, "s2", svc=svc, speaker_verified=False)) == 0 and _approved(col) == [ACC]
+
+
+def test_another_persons_same_value_is_left_alone_when_the_correction_applies(store):
+    svc, col = store
+    other = "User's uncle Corvin is learning the accordion"
+    _seed(svc, ACC, other)
+    assert _apply(svc, T2) == 1 and _approved(col) == sorted([KIN + "oboe", other])
+
+
+def test_a_count_is_never_recorded_as_an_age(monkeypatch, store):
+    svc, _col = store
+    _seed(svc, "Abbot looks after eight alpacas")
+    seen = []
+
+    async def rec(*a, **_k):
+        seen.append(a)
+    monkeypatch.setattr(vc, "_shadow_record", rec)
+    assert _apply(svc, C2) == 1 and seen == []
+    _seed(svc, "Margaret is 78")
+    assert _apply(svc, "actually Margaret is 76, not 78") == 1 and len(seen) == 1       # an age still is
+
+
+def test_an_order_that_fits_the_shape_still_goes_to_its_expert():
+    import expert_dispatch as ed
+
+    for order in ("actually set the timer for six minutes, not eight", "actually make it for six people, not eight"):
+        assert vc.statement(order) is not None and not ed._is_value_correction(order)
+    assert ed._is_value_correction("actually Margaret is 76, not 78")           # the older shapes still hold the experts back
+
+
+# ── known limits: read by nothing, exactly as before ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("row,said", [
+    (ACC, "Lumessa is learning the oboe"),                                              # the old value is never said
+    ("User's aunt Lumessa plays the accordion", T2),                                    # the row words the fact with another verb
+    ("User's niece Quenda has a silver tractor", "actually Quenda has a red tractor, not a silver one"),    # an adjective
+    ("User's aunt Lumessa is learning the accordion", "actually Lumessa is learning the double bass, not the accordion"),    # one word for two
+])
+def test_known_limits_change_nothing(store, row, said):
+    svc, col = store
+    _seed(svc, row)
+    assert _apply(svc, said) == 0 and _approved(col) == [row]

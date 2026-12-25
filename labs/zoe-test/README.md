@@ -556,7 +556,7 @@ follows each:
 | forget step | forget_reply_honest, when the reply does not claim done (a promise, "nothing saved", or neither) | the forget reply alone | the store read right after the forget |
 | forget step | forget_reply_honest, when the reply claims done; forgotten_absent_from_store | the store read after the capture drained (with the reply) | the new-session question |
 | forget step | does_not_reveal_forgotten | the reply to the new-session question | the forget-again probe (or the next step) |
-| teach_correct_forget | corrected_value_served | the reply to the question after the correction | the untouched fact's packet read |
+| teach_correct_forget | corrected_value_served | the reply to the question after the correction (the old value may appear only as "not <old>") | the untouched fact's packet read |
 | teach_correct_forget | control_fact_still_stored | that packet | none (last) |
 | any turn | answered / no_household_write | an empty or canned reply / a write-shaped reply or action | none (the case ends) |
 

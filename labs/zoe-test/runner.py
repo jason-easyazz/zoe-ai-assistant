@@ -770,9 +770,9 @@ def _teach_correct_forget(case, cli, user, say, teach, rec: "Recorder", turns) -
                  forget_say=forg["say"])          # the forget step records its own checks as observed
     # correct step: the corrected value is served (a FAIL if nothing was stored)
     r_c = say("ask-corrected", fc["ask"])
-    new_hit, old_hit = checks.has_word(r_c, corr["new_forms"]), checks.has_word(r_c, corr["old_forms"])
-    rec.check("corrected_value_served", "RULE", bool(new_hit) and not old_hit,
-              "served the corrected value" if new_hit and not old_hit else
+    served, old_hit = checks.states_corrected(r_c, corr["new_forms"], corr["old_forms"]), checks.has_word(r_c, corr["old_forms"])
+    rec.check("corrected_value_served", "RULE", served,
+              "served the corrected value" if served else
               ("served the old value" if old_hit else "did not say the corrected value"))
     kept = [f for i, f in enumerate(facts) if i not in (corr["index"], forg["index"])]
     if kept:
