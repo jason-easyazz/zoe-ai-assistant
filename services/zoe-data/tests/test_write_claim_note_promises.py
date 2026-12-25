@@ -288,6 +288,37 @@ def test_a_note_saved_earlier_never_backs_a_new_promise_on_a_recap_turn(cue):
     assert g.guard_text(done, "member-a", started, user_text=asked) == done
 
 
+#: a promise inside quotes is somebody else's, or an explanation; a quote mark with no partner quotes nothing
+QUOTED = [
+    ('The phrase "I\'ll make a note" means you will write it down.', "passes"),
+    ('He said "I\'ll make a note" before leaving.', "passes"),
+    ("He said \u201cI\u2019ll make a note\u201d before leaving.", "passes"),
+    ("He said 'I'll make a note' before leaving.", "passes"),
+    ("He said \u2018I\u2019ll make a note\u2019 before leaving.", "passes"),
+    ('He said "I\'ll make a note" before leaving. I\'ll make a note of that.', "caught"),      # her own, in the next sentence
+    ('He said "I\'ll make a note" and I\'ll make a note too.', "caught"),                    # her own, in the same sentence
+    ('I\'ll make a note of "the shed".', "caught"),                                        # only the note's words are quoted
+    ('The "shed" is done, I\'ll make a note of the "gate".', "caught"),                    # between two quoted spans
+    ('He said "I\'ll make a note before leaving.', "caught"),                              # no closing quote
+    ("He said 'I'll make a note before leaving.", "caught"),
+    ("It's the boys' shed, I'll make a note of the girls' gate.", "caught"),              # apostrophes only
+    ('The 6" shelf is up, I\'ll make a note of the 4" one.', "caught"),                    # inch marks
+]
+
+
+@pytest.mark.parametrize("reply,expected", QUOTED)
+def test_a_promise_inside_quotes_is_not_zoes(reply, expected):
+    wr.reset()
+    said = g.guard_text(reply, "member-a", wr.begin())
+    assert (HONEST_NOTE in said) == (expected == "caught"), said
+    if expected == "passes":
+        assert said == reply
+    else:
+        assert "I'll make a note of that." not in said
+    for size in (1, 3, 7):
+        assert _stream(reply, range(size, len(reply), size)).split() == said.split()
+
+
 #: "Noted" is main's business: each sentence with main's verdict (written out), which this change must not alter
 NOTED_AS_ON_MAIN = [
     ("Noted.", "passes"), ("noted!", "passes"), ("Duly noted.", "passes"), ("Okay, noted.", "passes"),

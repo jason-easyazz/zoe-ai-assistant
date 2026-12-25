@@ -672,6 +672,9 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
 _NOTE_FIELDS = ("phrases", "subjects", "adverbs", "joiners", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
+# A quoted span: a pair of double, curly or single quotes, each at a word's outer edge (so the apostrophe in "I'll" and the inch mark
+# in 6" are none). A quote with no partner in the sentence quotes nothing.
+_QUOTED = re.compile(r"""(?<!\w)(?:"[^"]*(?<=\S)"|\u201c[^\u201d]*\u201d|['\u2018](?=\S).+?(?<=\S)['\u2019])(?!\w)""", re.S)
 
 
 def _at(toks: list, i: int, phrases_: tuple) -> bool:
@@ -692,6 +695,11 @@ def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
         k -= 1
     # each subject at its FULL length ("i am going to" is four words)
     return next((k - len(p) for p in n["subjects"] if k >= len(p) and tuple(toks[k - len(p):k]) == p), -1)
+
+
+def _in_quotes(text: str, i: int) -> bool:
+    """Is the word ``toks[i]`` inside a quoted span? Those are words Zoe reports or explains, not her own."""
+    return any(len(tokenize(text[:q.start()])) <= i < len(tokenize(text[:q.end()])) for q in _QUOTED.finditer(text))
 
 
 def _note_clauses(text: str, lang: "_Lang") -> list:
@@ -732,14 +740,14 @@ def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
 def _note_promise(text: str, lang: "_Lang") -> bool:
     """Does this sentence promise a note? The phrase may sit anywhere in it (its first ``LEAD_TOKENS`` words, like every claim), right
     behind a subject of its own (``_note_subject``); the sentence's mood must be ``promise``; and no negation stands before it in its subject's own
-    clause ("I don't think I'll make a note"). A negation in another clause changes nothing."""
+    clause ("I don't think I'll make a note"). A negation in another clause changes nothing. A subject inside quotes is not Zoe's."""
     if not lang.note_promise:
         return False
     toks = tokenize(text)
     for k in range(min(len(toks), LEAD_TOKENS)):
         size = next((len(p) for p in lang.note_promise["phrases"] if tuple(toks[k:k + len(p)]) == p), 0)
         s = _note_subject(toks, k, lang) if size else -1
-        if s < 0:
+        if s < 0 or _in_quotes(text, s):
             continue
         before = toks[max(c for c in _note_clauses(text, lang) if c <= s):s]
         negations = tuple(tuple(b.split()) for b in lang.blockers if b not in lang.promise_blockers) + lang.note_promise["denials"]
