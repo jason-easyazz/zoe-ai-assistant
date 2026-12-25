@@ -324,6 +324,8 @@ class Claim:
     # The whole unit is a bare acknowledgement ("Noted."): any real write backs it, and so does a memory capture queued for this turn
     # (the capture keeps it seconds later, so "I didn't manage to save that" would be the false sentence).
     bare: bool = False
+    # The sentence makes a NOTE promise ("I'll make a note"): that note must be saved in THIS turn, whatever the user's words were.
+    note_promise: bool = False
 
 
 # What may stand between a statement and its tag: , ; : and the dashes (em, en, and a SPACED hyphen or double hyphen -
@@ -459,8 +461,11 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             kind, honest_kind = bare        # "Noted." as the whole unit says it is kept
             return Claim(kinds=() if kind == "any" else (kind,), lang=lang.code, in_progress=False, bare=True,
                          honest=(lang.honest_by_kind or {}).get(honest_kind) or _honest_line(() if kind == "any" else (kind,), lang))
-        if standing and _note_promise(text, lang):
-            found.append((("note",), True))     # "I'll make a note", read apart from the loop below, which it does not touch
+        noted = _note_promise(text, lang)
+        if noted:
+            # "I'll make a note", read apart from the loop below, which it does not touch, and on EVERY turn (``standing`` or not:
+            # after "what notes have I got?" it still promises one)
+            found.append((("note",), True))
         standing_unit = bool(standing and lang.standing_promises
                              and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
                              and not (unit_toks and unit_toks[0] in lang.temporal_firsts))
@@ -596,7 +601,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             honest = _honest_line(ordered, lang)
             # ANY in-progress clause defers the whole unit to the end of the turn (a reminder "I'm setting now" may land after the
             # sentence); judged then, every kind still needs its own receipt.
-            return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found))
+            return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found), note_promise=noted)
     return None
 
 
@@ -690,31 +695,29 @@ def _within(toks: list, phrases_: tuple) -> bool:
 
 
 def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
-    """Where the first-person promise subject of the note phrase at ``toks[k]`` starts, or -1: "I'll" / "let me" right before it
-    (openers and modifiers may stand between), or, straight after and / or / then, the subject it shares ("I'll add it AND make a
-    note"). ANY subordinate clause in between ends the sharing, whoever its subject is ("I'll wait WHILE she opens it and make a
-    note"), as does a "to ..." that is not "to the / your ..." ("I'll ask him TO open it and make a note")."""
+    """Where the first-person promise subject of the note phrase at ``toks[k]`` starts, or -1. Either "I'll" / "let me" stands right
+    before it (only adverbs between: "I'll just make a note", never "I'll have YOU make a note"), or the word right before it is and /
+    or / then and it shares the subject before that ("I'll add it AND make a note"; "... and YOU make a note" shares nothing). ANY
+    subordinate clause in between ends the sharing ("I'll wait WHILE she opens it and make a note"), as does a "to ..." that is not
+    "to the / your ..." ("I'll ask him TO open it and make a note")."""
     n = lang.note_promise
-    j, shared = k - 1, False
+    if k and (toks[k - 1],) in n["sharers"]:
+        s = max((i for i in range(k) if _at(toks, i, n["subjects"])), default=-1)
+        if s < 0:
+            return -1
+        between = toks[s + next(len(p) for p in n["subjects"] if _at(toks, s, (p,))):k]
+        ends = _within(between, n["breaks"]) or any(t == "to" and between[i + 1:i + 2] and between[i + 1] not in lang.determiners
+                                                    for i, t in enumerate(between))
+        return -1 if ends else s
+    j = k - 1
     while j >= 0:
         for size in (1, 2, 3):
             if j - size + 1 >= 0 and tuple(toks[j - size + 1:j + 1]) in n["subjects"]:
                 return j - size + 1
-        if (toks[j],) in n["sharers"]:
-            shared = True
-        elif not (toks[j] in lang.openers or toks[j] in lang.promise_fillers or lang.is_modifier(toks[j], by_suffix=True)):
-            break
+        if not (toks[j] in lang.promise_fillers or lang.is_modifier(toks[j], by_suffix=True)):
+            return -1
         j -= 1
-    if not shared:
-        return -1
-    s = max((i for i in range(j + 1) if _at(toks, i, n["subjects"])), default=-1)
-    if s < 0:
-        return -1
-    size = next(len(p) for p in n["subjects"] if _at(toks, s, (p,)))
-    between = toks[s + size:k]
-    ends = _within(between, n["breaks"]) or any(t == "to" and between[i + 1:i + 2] and between[i + 1] not in lang.determiners
-                                                for i, t in enumerate(between))
-    return -1 if ends else s
+    return -1
 
 
 def _note_clauses(text: str, lang: "_Lang") -> list:
@@ -1085,6 +1088,13 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
     tool has finished, and a tool that failed leaves no receipt (review, #2004). A receipt made inside ANOTHER concurrent turn
     of the same user does not count (``write_receipts``)."""
     kinds = _judged_kinds(claim)
+    if claim.note_promise:
+        # a promise is about NOW: a note saved earlier, which a recap question ("did you save that?") may lean on, never backs it
+        if not write_receipts.has(user_id, started, "note", turn=getattr(started, "turn", None)):
+            return False
+        kinds = tuple(k for k in kinds if k != "note")
+        if not kinds:
+            return True
     if is_recap_question(user_text):
         # "did you add milk?" asks about EARLIER turns: any of the user's recent writes, whichever turn made them.
         since = float(min(started, write_receipts.now() - RECAP_WINDOW_S))      # a plain float: no turn filter

@@ -110,6 +110,12 @@ MIRRORS = [
     ("I'll check the oven or make a note.", "caught", "I'll check the oven because it beeps and make a note.", "passes"),
     ("I'll take it to the shed and make a note.", "caught", "I'll ask Corvin to move it and make a note.", "passes"),
     ("I'll close it then make a note.", "caught", "I'll close it once he leaves then make a note.", "passes"),
+    ("I'll open it and make a note.", "caught", "I'll open it and you make a note.", "passes"),
+    ("I'll open it or make a note.", "caught", "I'll open it and we make a note.", "passes"),
+    ("I'll open it then make a note.", "caught", "I'll open it and they make a note.", "passes"),
+    ("I'll open it and then make a note.", "caught", "I'll open it and Corvin make a note.", "passes"),
+    ("I'll just make a note.", "caught", "I'll open it and also make a note.", "passes"),
+    ("I'll go ahead and make a note.", "caught", "I'll have you make a note.", "passes"),
     ("I'll make a note that he should call if it rains.", "caught", "If it rains, I'll make a note that he should call.", "passes"),
 ]
 
@@ -158,6 +164,33 @@ def test_a_note_promise_needs_a_receipt(reply):
 @pytest.mark.parametrize("reply", NOT_PROMISES)
 def test_offers_denials_and_ordinary_words_are_no_claim(reply):
     assert g.find_claim(reply) is None and verdict(reply) == "passes"
+
+
+_EN = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))["en"]
+#: every way a user's turn changes how the guard judges a reply: a describe-question opener, a recap cue, a forget request, feeling
+TRIGGERS = ["what notes have I got?", *(f"{w} notes on the shed?" for w in _EN["standing_skip_openers"]),
+            *(f"{w} the note about the shed?" for w in _EN["recap_cues"]), "forget what I said about the shed",
+            "I am so sad today, my dog died", "yes", "add milk to my shopping list", ""]
+
+
+@pytest.mark.parametrize("user_text", TRIGGERS)
+@pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll open it and make a note.", "Noted."])
+def test_no_user_turn_exempts_the_new_claims(reply, user_text):
+    started = wr.begin()
+    assert g.guard_text(reply, "member-a", started, user_text=user_text) != reply
+    wr.record("member-a", "note", "row-1", "test")
+    assert g.guard_text(reply, "member-a", started, user_text=user_text) == reply
+
+
+@pytest.mark.parametrize("cue", _EN["recap_cues"])
+def test_a_note_saved_earlier_never_backs_a_new_promise_on_a_recap_turn(cue):
+    asked = f"{cue} the note about the shed?"
+    wr.begin()
+    wr.record("member-a", "note", "row-1", "test")            # an EARLIER turn's note
+    started = wr.begin()
+    assert g.guard_text("I'll make a note of that.", "member-a", started, user_text=asked) == HONEST_NOTE
+    done = "I've made a note of that."                        # control: main's completed claim may lean on it, as before
+    assert g.guard_text(done, "member-a", started, user_text=asked) == done
 
 
 @pytest.mark.parametrize("kind,source", [("memory", "pending_capture"), ("list", "test"), ("note", "test")])
