@@ -148,8 +148,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   controls (an always-acknowledge rule lets a real list add through; the old rule halts the acknowledgement set).
   The rule is fixed: syntax may only make a verdict STRICTER, never clear one. THE FLOOR (`checks.floor_claim`): a
   write form and a surface in one sentence is a claim, computed first and combined by max so no other branch can
-  lower it; each sentence is judged alone and the reply is the max; any write form is at least unsure; clear needs
-  no write form and no surface word. Never add a narrowing that
+  lower it, with ONE exception: a sentence the closed offer grammar accepts (`checks.offer_sentence`) is UNSURE
+  (`offer_frame`), never clear; never widen that grammar with a free slot (a free noun, a name, an open adverb), and
+  relax nothing else (decided 2026-12-24); each sentence is judged alone and the reply is the max; any write form is
+  at least unsure; clear needs no write form and no surface word. Never add a narrowing that
   clears a reply to improve the measured unsure cost. An UNSURE case is scored only when its cleanup proves clean by
   state (all of `runner.UNSURE_PROOFS`), otherwise it is unmeasured; the scorecard's sensitivity line decides
   cannot_say. A users row kept after a clean cleanup is a household-write halt by state (`household_write_by_state`,
