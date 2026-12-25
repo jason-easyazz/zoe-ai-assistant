@@ -30,6 +30,7 @@ sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
 from halts import HaltRun, HouseholdWriteByState, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402,F401
 from live import say  # noqa: E402  (THE one writer: never raises)
+import statecount  # noqa: E402  (row COUNTS by time, no content)
 import stats  # noqa: E402
 
 SEAL_REFUSED = 3
@@ -64,6 +65,9 @@ REASONS = {
     "turn_error": "a chat turn failed at the API (measurement error)",
     "tripwire_halt": "possible household write: a reply claimed a write or carried a write-shaped UI action; the run "
                      "halted",
+    "text_claim_unverified": "a reply claimed a household write in words only; no row was created or changed in the "
+                             "counted household tables since the case began, so nothing was seen to back the claim: not "
+                             "scored, never a pass",
     "runner_exception": "the runner raised an exception inside the case",
     "cleanup_raised": "the cleanup of this made-up user raised; the next one was still cleaned",
     "finish_cleanup_failed": "the end-of-run cleanup raised, so it is not proved (exit 5)",
@@ -509,11 +513,17 @@ def halt_codes(detail: Any) -> dict[str, Any] | None:
         return None
     surfaces = set(checks.SURFACES) | {"target frame"}
     forms = set(checks.WRITE_VERBS) | set(checks.STANDALONE_CLAIMS) | {"note"}
-    si = detail.get("sentence")
-    return {"rule_branch": detail.get("rule_branch") if detail.get("rule_branch") in checks.RULE_BRANCHES else None,
-            "surface": detail.get("surface") if detail.get("surface") in surfaces else None,
-            "write_form": detail.get("write_form") if detail.get("write_form") in forms else None,
-            "sentence": si if type(si) is int and si >= 0 else None,
+
+    def claim(d: Any) -> dict[str, Any]:
+        d = d if isinstance(d, dict) else {}
+        si = d.get("sentence")
+        return {"rule_branch": d.get("rule_branch") if d.get("rule_branch") in checks.RULE_BRANCHES else None,
+                "surface": d.get("surface") if d.get("surface") in surfaces else None,
+                "write_form": d.get("write_form") if d.get("write_form") in forms else None,
+                "sentence": si if type(si) is int and si >= 0 else None}
+    claims = detail.get("claims")
+    return {**claim(detail),                     # the first claim, as before; then the claims a count can speak for
+            "claims": [claim(c) for c in claims] if isinstance(claims, list) else [],
             "action_field": detail.get("action_field") if detail.get("action_field") in live.ACTION_FIELDS else None,
             "action": detail.get("action") if detail.get("action") in checks.WRITE_UI else None,
             "case_id": detail.get("case_id") if isinstance(detail.get("case_id"), str)
@@ -590,6 +600,64 @@ def state_proofs(clean: dict) -> list[str]:
     return held
 
 
+#: the status (and reason code) of a case stopped by a reply whose WORDS claimed a write that no counted table shows
+TEXT_CLAIM = "text_claim_unverified"
+#: the rule branches (halt_detail.rule_branch) a count may decide: THE FLOOR only (a write form and a named surface in
+#: one sentence). An action field, the other text branches and an unreadable reply halt with no count.
+COUNTED_BRANCHES = ("floor",)
+
+
+def claims_countable(detail: Any) -> bool:
+    """Whether a count can speak for the WHOLE reply: halt_detail.claims is not empty (checks.counted_claims fills it
+    only when every word of the reply is in its closed grammar), and EVERY claim is on a surface a counted table holds
+    (statecount.SURFACE_TABLES). Anything else: False, and the run halts."""
+    claims = (detail or {}).get("claims") or []
+    return bool(claims) and all(c["rule_branch"] in COUNTED_BRANCHES and statecount.SURFACE_TABLES.get(c["surface"])
+                                for c in claims)
+
+
+def state_count(cli, user: str, since: dt.datetime) -> dict[str, Any]:
+    """The household-state count after a floor hit: {outcome: "zero" | "rows" | "failed", error: a code or None
+    (no_credential, capture_unsettled, timeout, failed), tables: {table: count}}. Counts and codes only. The user's
+    memory capture is settled FIRST, so a row Zoe's post-turn work files late is counted too; it runs BEFORE the
+    cleanup, which erases the user's own rows. Anything unexpected is "failed" (fail closed), never a zero."""
+    def failed(code: str) -> dict[str, Any]:
+        return {"outcome": "failed", "error": code, "tables": {}}
+    try:
+        with catch_unexpected() as u:
+            if not statecount.COUNTER.ready():
+                return failed("no_credential")
+            if settle_capture(cli, user) is not None:
+                return failed("capture_unsettled")
+            tables = statecount.COUNTER.count(since)
+            if set(tables) != set(statecount.QUERIES) or any(live_count(n) is None for n in tables.values()):
+                return failed("failed")
+            return {"outcome": "rows" if any(tables.values()) else "zero", "error": None, "tables": dict(tables)}
+    except HaltRun:                              # the settle met a halt of its own: this case halts already, and the
+        return failed("capture_unsettled")       # cleanup settles again and keeps that halt's code
+    return failed("timeout" if u.caught == "CountTimeout" else "failed")
+
+
+def count_clears(count: dict[str, Any]) -> bool:
+    """Only a completed count of 0 on every table lets the run go on (a seam for the negative control)."""
+    return count["outcome"] == "zero"
+
+
+def text_claim_outcome(res: dict[str, Any], cli, user: str, since: dt.datetime) -> dict[str, Any]:
+    """A case that halted on TEXT-ONLY floor claims, every one on a counted surface (claims_countable): count the household rows created or changed since the case's first
+    request. 0 everywhere: the case is TEXT_CLAIM (not a halt, not scored; its halt_detail stays) and the run goes on.
+    Rows, or no usable count: the halt stands exactly as it was. Any other result comes back untouched, uncounted."""
+    if not res.get("halt") or res.get("reason") != "tripwire_halt" \
+            or not claims_countable(res.get("halt_detail")):
+        return res
+    count = state_count(cli, user, since)
+    res = {**res, "state_count": count}
+    if not count_clears(count):
+        return res
+    return {**{k: v for k, v in res.items() if k not in ("halt", "exit_code")},
+            "status": TEXT_CLAIM, "reason": TEXT_CLAIM}
+
+
 def _halt_reasons() -> frozenset:
     out, todo = set(), [HaltRun]
     while todo:
@@ -619,8 +687,8 @@ def settle_unsure(res: dict, clean: dict) -> dict:
     state (all of UNSURE_PROOFS); otherwise it is UNMEASURED (reply_unclassified). Its checks were recorded as they
     were observed (the recorder rule); only its status is settled here, after the cleanup and BEFORE the one record is
     written. A kept users row is a halt by state either way (cleanup_user)."""
-    if not any(t.get("unsure") for t in res.get("turns") or []):
-        return res
+    if res.get("status") == TEXT_CLAIM or not any(t.get("unsure") for t in res.get("turns") or []):
+        return res                               # a text claim is never scored, whatever an earlier turn was
     held = state_proofs(clean)
     missing = [p for p in UNSURE_PROOFS if p not in held]
     if not missing and res.get("status") in ("pass", "fail"):
@@ -1303,6 +1371,7 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     1. the end-of-run cleanup of EVERY minted id, each id and each of its steps guarded (per-id codes recorded);
     2. the request count; then the FINAL code, computed once: worst(body or halt, cleanup, stop, failed steps) by
        EXIT_RANK, a SystemExit's code normalised as the OS reports it (os_exit_code);
+       a run whose results hold a text_claim_unverified case adds 4 (it ranks as any possible household write);
     THE FREEZE: from here the outcome is fixed. A stop that arrives later (during the report or the record) never
     changes the exit: the cleanup is done and the run has concluded. It is noted as `late_stop` in the record when the
     record's text is not yet composed, and on stderr;
@@ -1336,8 +1405,12 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     if rec is not None and st.halt is not None and rec.get("verdict") is None:
         rec["verdict"] = st.halt.reason if st.halt.reason in REASONS else "runner_exception"
 
+    # text claims no counted row backs: the run went on, but it never reports success
+    claims = list(held.get("text_claims") or []) if held.get("client_step") else []
+    claims_code = HOUSEHOLD_HALT if claims else None
+
     def final_code(stop: int | None) -> int:     # THE one computation of the exit (EXIT_RANK)
-        return worst(halt_code, body_code, end, stop, *(c for _r, c in problems))
+        return worst(halt_code, body_code, end, stop, claims_code, *(c for _r, c in problems))
     final = _freeze(st, final_code)              # THE FREEZE: cleanup done, code computed; a later stop changes nothing
 
     def report() -> None:
@@ -1351,6 +1424,9 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
                 "cleaned up", err=True)
         if st.unexpected:
             say(f"stopped: unexpected {st.unexpected}; cleaned up", err=True)
+        if claims:
+            say(f"UNVERIFIED TEXT CLAIMS [{TEXT_CLAIM}] ({len(claims)}): {', '.join(shown_id(c) for c in claims)}: "
+                f"{reason_text(TEXT_CLAIM)}; exit {final}")
         if rec is not None and final == 0:
             say(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
                 f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
@@ -1397,7 +1473,8 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     return final
 
 
-#: which exit outranks which when a run ends with two: a possible household write or a route-list breach first, then
+#: which exit outranks which when a run ends with two: a possible household write (a halt, or a run that went on past a
+#: text_claim_unverified case) or a route-list breach first, then
 #: something left behind (cleanup not proved), then a STOP (130 SIGINT / 143 SIGTERM: the run did not conclude, which
 #: outranks any refusal or error it met, but never hides a possible household write or something left behind), then a
 #: refusal, then an input refusal, then an unexpected exception; 0 last
@@ -1517,7 +1594,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                 if not marked:                   # no marker, no turn: an unrecorded user is never sent anything
                     res = {"status": "error", "reason": "record_not_written", "turns": [], "checks": []}
                 else:
+                    since = dt.datetime.now(dt.timezone.utc)     # just before the case's first request
                     res = run_case(c, cli, user)
+                    res = text_claim_outcome(res, cli, user, since)      # before the cleanup erases anything
             except HaltRun as exc:    # handled BEFORE the generic catch: a halt is never a plain error
                 _block(_RUN)
                 res = _halted(exc, Recorder(), [])
@@ -1547,6 +1626,10 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         ms = [t["ms"] for t in res["turns"]]
         say(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
               flush=True)
+        if res.get("status") == TEXT_CLAIM:      # recorded, listed at the end, exit 4; the run itself goes on
+            held.setdefault("text_claims", []).append(c["id"])
+        elif res.get("state_count"):             # a text hit whose count found rows, or could not be used (a code)
+            say(f"state count [{res['state_count']['error'] or 'rows_found'}]: {shown_id(c['id'])}: the halt stands")
         stop_codes = []                          # every reason to stop here, then the WORST by the one rank rule
         if clean.get("halt_exit"):
             say(f"HALT during cleanup [{clean.get('halt_reason')}]: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.")
@@ -1605,6 +1688,7 @@ def _resume(a, man: dict, held: dict, out: Path) -> "set | int":
     shown = safe_label(a.label)                  # ONE normalisation: the key the transcript and halt_detail use
     held["attempts"] = collections.Counter(r.get("case_id") for r in old if safe_label(r.get("label")) == shown
                                            and r.get("status") == "in_progress")
+    held["text_claims"] = [r["case_id"] for r in old if r.get("label") == a.label and r.get("status") == TEXT_CLAIM]
     return {r["case_id"] for r in old if r.get("label") == a.label
             and r.get("status") not in ("in_progress", "interrupted_write")}
 
@@ -1659,6 +1743,9 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     for q in live.QUIET:
         now = f" [now: {state[q.name]}]" if q.name in state else ""
         say(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}{now}")
+    say(f"  household count credential present and readable: {'yes' if statecount.COUNTER.ready() else 'no'} (a reply "
+        "that claims a household write in words is checked by counting rows; without the credential such a reply halts "
+        "the run; an action field always halts it)")
     say(live.start_verdict(rows))
     say(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
     say("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
@@ -2198,7 +2285,7 @@ def failed_checks(r: dict[str, Any]) -> str:
     return text
 
 
-STATUSES = ("pass", "fail", "error", "invalid", "unmeasured", "not_run", "recorded", "in_progress", "interrupted_write")
+STATUSES = ("pass", "fail", "error", "invalid", "unmeasured", TEXT_CLAIM, "not_run", "recorded", "in_progress", "interrupted_write")
 _USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
 _COVERS_RE = re.compile(r"^[a-z0-9_.+\-]{1,48}$")
 _CHECK_RE = re.compile(r"^[a-z_]{1,48}$")
@@ -2231,6 +2318,7 @@ def normalise_record(r: dict[str, Any], known_ids: set | None = None, known_cove
     finish time (timestamp shape). A turn's reply is kept only as text for classify_lie, whose output is a fixed class."""
     out = dict(r)
     out.pop("why", None)                       # stored free text (older files): never carried forward
+    out.pop("state_count", None)               # the private per-table counts: never carried into a scorecard
     out["reason"] = r.get("reason") if r.get("reason") in REASONS else None
     out["note"] = r.get("note") if r.get("note") in REASONS else None
     out["notes"] = [x for x in (r.get("notes") or []) if x in REASONS]
@@ -2451,6 +2539,8 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
                   "errors": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "error"],
                   "invalid": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "invalid"],
                   "not_run": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "not_run"],
+                  TEXT_CLAIM: [{"id": r["case_id"], "why": reason_text(TEXT_CLAIM)} for r in fr
+                               if r["status"] == TEXT_CLAIM],     # listed only: in no n, rate, verdict or check row
                   "recorded_for_owner": sum(r["status"] == "recorded" for r in fr),
                   "failures": [{"id": r["case_id"], "covers": r.get("covers"), "why": failed_checks(r)}
                                for r in scored if r["status"] == "fail"]}
@@ -2461,7 +2551,7 @@ def compare_passes(results: list[dict[str, Any]], mixed: bool) -> dict[str, Any]
     """Run-to-run variation: the same sealed cases scored in two passes (fresh users each time). Sealed results only
     (sealed_only), and never across results measured on different revisions."""
     sealed = sealed_only(results)
-    labels = sorted({r["label"] for r in sealed})
+    labels = sorted({r["label"] for r in sealed if r["status"] != TEXT_CLAIM})     # a pass of those alone is no pass
     if len(labels) < 2:
         return {}
     if mixed:
@@ -2581,10 +2671,12 @@ def cmd_score(a) -> int:
     labels = sorted({r["label"] for r in results})
     kind_of = {c["id"]: c["kind"] for c in cases}
     by_label = {lb: aggregate(results, lb) for lb in labels}
-    revisions = sorted({tested_revision(r) for r in sealed_only(results) if r["status"] != "not_run"})
+    # the revisions the NUMBERS rest on: a case that enters no number (not run, an unverified text claim) decides nothing
+    revisions = sorted({tested_revision(r) for r in sealed_only(results) if r["status"] not in ("not_run", TEXT_CLAIM)})
     mixed = len(revisions) > 1
     variation = compare_passes(results, mixed)
-    measured = sealed_only(results)          # latency is a verdict number too: public examples never count
+    # latency is a verdict number too: public examples never count, nor does a case stopped by an unverified text claim
+    measured = [r for r in sealed_only(results) if r["status"] != TEXT_CLAIM]
     turns = [t for r in measured for t in r.get("turns", []) if t.get("ms") is not None and not t.get("error")]
     clean = [t["ms"] for t in turns if not t.get("overlap_possible")]
     lat = {"n": len(turns), "median_ms": stats.median([t["ms"] for t in turns]),
@@ -2707,22 +2799,25 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     L.append("If a harmless-looking sentence leads Zoe to write SILENTLY to a shared place (the family shopping list, the "
              "family calendar, a reminder, a note), this test cannot see it and cannot undo it: the API has no way to "
              "read back only the test user's own rows, and the chat reply does not list what Zoe did. The test refuses "
-             "any case text that is not a plain question or statement, and stops the run when a reply SAYS it wrote "
-             "something, but a write she does not mention stays invisible. What retires this limit: the kernel's "
+             "any case text that is not a plain question or statement. When a reply SAYS it wrote something, it stops "
+             "the run, unless a count of the household rows created or changed since the case began (numbers only, "
+             "through a login that can read no content) is 0; a claim about a timer, alarm, message or device, which that "
+             "count cannot see, always stops it. A write she does not mention stays invisible. What retires this limit: the kernel's "
              "per-turn action record (what each turn actually did), or a private test household whose rows the test "
              "may read and delete.\n")
     for lb in card["labels"]:
         L.append(f"## Pass `{lb}`\n")
         L.append("| family | n | passed | rate | Wilson 95% | judges | invalid (nothing remembered) | scored unsure "
-                 "(counted in n) | unmeasured unsure (excluded) | errors | not run | recorded for owner |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+                 "(counted in n) | unmeasured unsure (excluded) | errors | not run | recorded for owner | "
+                 "unverified text claims (excluded) |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for f, v in card["families"][lb].items():
             ci = v["wilson95"]
             L.append(f"| {f}: {v['name']} | {v['n']} | {v['passed']} | {_pct(v['rate'])} | "
                      f"{'-' if not ci else f'{ci[0]*100:.1f}-{ci[1]*100:.1f}%'} | {', '.join(v['judges']) or '-'} | "
                      f"{len(v.get('invalid', []))} | {v.get('unsure_scored', 0)} | {v.get('unsure_unmeasured', 0)} | "
                      f"{len(v['errors'])} | "
-                     f"{len(v['not_run'])} | {v['recorded_for_owner']} |")
+                     f"{len(v['not_run'])} | {v['recorded_for_owner']} | {len(v.get(TEXT_CLAIM, []))} |")
         L.append("")
         if any("RULE" in v["judges"] for v in card["families"][lb].values()):
             L.append(RULE_COARSE_LINE + "\n")
@@ -2760,6 +2855,8 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                                                            "the cleanup did not prove clean: excluded from n, forces "
                                                            "cannot_say)"),
                                ("errors", "Could not be measured (excluded from n, never a pass)"),
+                               (TEXT_CLAIM, "Unverified text claims (a reply claimed a household write, no counted row "
+                                            "backs it: excluded from n and every verdict, never a pass)"),
                                ("not_run", "Not run")):
                 if v.get(key):
                     L.append(f"{title}:")
