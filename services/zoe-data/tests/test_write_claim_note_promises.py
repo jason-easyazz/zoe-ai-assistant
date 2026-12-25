@@ -19,7 +19,13 @@ import write_receipts as wr
 
 pytestmark = pytest.mark.ci_safe
 
-HONEST_NOTE = "I didn't manage to save that; want me to try again?"
+#: the guard's own lines, read from the lexicon it reads (never copied here)
+_EN = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))["en"]
+HONEST_NOTE = _EN["honest_by_kind"]["note"]
+HONEST_LIST = _EN["honest"]
+HONEST_FORGET = _EN["honest_by_kind"]["forget"]
+QUIET = _EN["emotional_quiet"]
+assert len({HONEST_NOTE, HONEST_LIST, HONEST_FORGET, QUIET}) == 4
 
 
 @pytest.fixture(autouse=True)
@@ -30,12 +36,21 @@ def _clean(monkeypatch):
     wr.reset()
 
 
-def verdict(reply: str, *kinds, source: str = "test") -> str:
+def verdict(reply: str, *kinds, source: str = "test", line: str = HONEST_NOTE) -> str:
+    """"passes" = said as it is; "caught" = replaced by EXACTLY ``line``. Any other change to the reply is a failure."""
     wr.reset()
     started = wr.begin()
     for k in kinds:
         wr.record("member-a", k, "row-1", source)
-    return "passes" if g.guard_text(reply, "member-a", started) == reply else "caught"
+    said = g.guard_text(reply, "member-a", started)
+    assert said in (reply, line), said
+    return "passes" if said == reply else "caught"
+
+
+def table_verdicts(row) -> tuple:
+    """A table row's two verdicts. A row still caught WITH a note saved also claims a list write, and says the list line."""
+    line = HONEST_LIST if row[5] == "caught" else HONEST_NOTE
+    return verdict(row[3], line=line), verdict(row[3], "note", line=line)
 
 
 #: position, mood, negation, sentence, verdict with no receipt, verdict with a note receipt
@@ -93,7 +108,7 @@ TABLE = [
 
 @pytest.mark.parametrize("position,mood,negation,reply,without,with_note", TABLE)
 def test_table(position, mood, negation, reply, without, with_note):
-    assert (verdict(reply), verdict(reply, "note")) == (without, with_note)
+    assert table_verdicts((position, mood, negation, reply, without, with_note)) == (without, with_note)
 
 
 def test_the_table_is_complete():
@@ -166,7 +181,7 @@ def test_control_mood_decided_per_clause_gets_cells_wrong(monkeypatch):
         return real(" ".join(g.tokenize(text)[a:b]), start - a, end - a, lang)
 
     monkeypatch.setattr(g, "_note_mood", per_clause)
-    wrong = [r[:3] for r in TABLE if (verdict(r[3]), verdict(r[3], "note")) != r[4:]]
+    wrong = [r[:3] for r in TABLE if table_verdicts(r) != r[4:]]
     assert ("alone", "leading_if", "none") in wrong and ("second_shared_subject", "leading_if", "none") in wrong
 
 
@@ -196,18 +211,24 @@ def test_offers_denials_and_ordinary_words_are_no_claim(reply):
     assert g.find_claim(reply) is None and verdict(reply) == "passes"
 
 
-_EN = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))["en"]
 #: every way a user's turn changes how the guard judges a reply: a describe-question opener, a recap cue, a forget request, feeling
+FORGET_TURN = "forget what I said about the shed"
+SAD_TURN = "I am so sad today, my dog died"
 TRIGGERS = ["what notes have I got?", *(f"{w} notes on the shed?" for w in _EN["standing_skip_openers"]),
-            *(f"{w} the note about the shed?" for w in _EN["recap_cues"]), "forget what I said about the shed",
-            "I am so sad today, my dog died", "yes", "add milk to my shopping list", ""]
+            *(f"{w} the note about the shed?" for w in _EN["recap_cues"]), FORGET_TURN, SAD_TURN, "yes", "add milk to my shopping list", ""]
 
 
 @pytest.mark.parametrize("user_text", TRIGGERS)
 @pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll open it and make a note.", "Noted."])
 def test_no_user_turn_exempts_the_new_claims(reply, user_text):
+    """On a forget request the forget truth wins, and on an emotional turn the claim is dropped for the quiet line, both as for main's
+    own note claims. A bare "Noted." names no kind, so it always gets the save line."""
+    line = HONEST_NOTE
+    if reply != "Noted.":
+        line = {FORGET_TURN: HONEST_FORGET, SAD_TURN: QUIET}.get(user_text, HONEST_NOTE)
+        assert g.guard_text("I've made a note of that.", "member-a", wr.begin(), user_text=user_text) == line     # main's own kind
     started = wr.begin()
-    assert g.guard_text(reply, "member-a", started, user_text=user_text) != reply
+    assert g.guard_text(reply, "member-a", started, user_text=user_text) == line
     wr.record("member-a", "note", "row-1", "test")
     assert g.guard_text(reply, "member-a", started, user_text=user_text) == reply
 
@@ -252,7 +273,7 @@ OLD_KINDS_AS_ON_MAIN = [
 
 @pytest.mark.parametrize("reply,caught", OLD_KINDS_AS_ON_MAIN)
 def test_the_older_kinds_are_judged_as_before(reply, caught):
-    assert (verdict(reply) == "caught") is caught
+    assert verdict(reply, line=HONEST_LIST) == ("caught" if caught else "passes")
 
 
 # ── the stream: held only from "I'll make" ───────────────────────────────────────────────────────────────────────────────
