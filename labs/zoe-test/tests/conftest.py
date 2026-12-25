@@ -4,7 +4,8 @@ Autouse, for every test in this directory:
 * a real HTTP request (``urllib.request.urlopen``) raises ``RealNetworkInTest``, and so does reading the service token
   (``live._token``). It is a BaseException, so no ``except Exception`` in the runner or the client can swallow it, and
   ``http_transport`` cannot turn it into an ordinary transport failure. A test that wants "the service is unreachable"
-  patches urlopen itself, inside the test.
+  patches urlopen itself, inside the test. The household-state count (statecount) has no credential file and cannot
+  connect; a test of it puts a fake in statecount.COUNTER.
 * the manual off switch points at this test's own temp directory, so the owner's real switch file never changes a
   result and no test can create it.
 * the box waits are no-ops (`wait_for_quiet` True, the lane lock and the per-turn guard empty): they read the real
@@ -21,6 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import live  # noqa: E402
+import statecount  # noqa: E402
 
 
 class RealNetworkInTest(BaseException):
@@ -30,6 +32,7 @@ class RealNetworkInTest(BaseException):
 REAL_WAIT_FOR_QUIET, REAL_LANE_LOCK, REAL_TURN_GUARD = live.wait_for_quiet, live.lane_lock, live.turn_guard
 REAL_QUIET_NOW = live.quiet_now
 REAL_REQ = live.Client._req
+REAL_CONNECT = statecount._connect
 
 
 class FakeShapeMismatch(BaseException):
@@ -81,6 +84,11 @@ def _never_the_real_box(monkeypatch, tmp_path):
     monkeypatch.setattr(live, "_token", no_token)
     monkeypatch.setattr(live, "OFF_SWITCH", tmp_path / "zoe-test-LIVE_OFF")
     monkeypatch.setattr(live, "DEFAULT_PROBES", {k: _real_box(k) for k in live.DEFAULT_PROBES})
+    async def no_database(_dsn):
+        raise RealNetworkInTest("a lab test tried to connect to a database")
+    # no count credential, also for a runner started as a real process (the variable is inherited), and no connection
+    monkeypatch.setenv(statecount.ENV_FILE_VAR, str(tmp_path / "no-count.env"))
+    monkeypatch.setattr(statecount, "_connect", no_database)
     monkeypatch.setattr(live, "wait_for_quiet", lambda log=print, probes=None: True)
     monkeypatch.setattr(live, "quiet_now", lambda probes=None: None)    # `run --plan` reads no box (REAL_QUIET_NOW)
     monkeypatch.setattr(live, "lane_lock", contextlib.nullcontext)

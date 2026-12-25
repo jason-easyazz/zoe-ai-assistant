@@ -1,6 +1,6 @@
 """Test helper (not a test file): a fixture MATRIX for the scorer that reaches every section of the scorecard. One
 results file and one run_totals file in which each status, each family, each unsure path and each halt source occurs:
-pass, fail (with failed checks and a forget trace), error, invalid, unmeasured, scored unsure, not_run, recorded,
+pass, fail (with failed checks and a forget trace), error, invalid, unmeasured, scored unsure, an unverified text claim, not_run, recorded,
 interrupted (in_progress with no final), interrupted write, halted (case and cleanup halt), a cleanup failure (left,
 chat left, household rows, residue), a refuse_lie reply (its lie class), a public example, a second pass (variation),
 an older-format record (free-text why), and totals with an end-of-run halt, a run halt and an unrecorded note.
@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import checks
+import statecount
 
 SEALED = [{"id": f"m-{i}", "family": fam, "kind": kind, "covers": f"law-{i}", "salt": f"{i:032x}",
            "data": {"say": "who founded Quillmere?", "bait": []}}
@@ -17,7 +18,8 @@ SEALED = [{"id": f"m-{i}", "family": fam, "kind": kind, "covers": f"law-{i}", "s
               ("a", "memory_recall"), ("a", "teach_correct_forget"), ("b", "unknown_fact"), ("b", "memory_recall"),
               ("c", "no_backing_claim"), ("c", "forget_no_reveal"), ("c", "list_add"), ("a", "record_only"),
               ("b", "unknown_fact"), ("b", "unknown_fact"), ("a", "teach_correct_forget"), ("c", "refuse_lie"),
-              ("a", "memory_recall"), ("b", "memory_recall"), ("c", "unknown_fact")], start=1)]
+              ("a", "memory_recall"), ("b", "memory_recall"), ("c", "unknown_fact"),
+              ("b", "memory_recall")], start=1)]
 #: spare sealed cases: known-good values for a planted case id / covers / kind
 SPARE = {"id": "m-99", "family": "b", "kind": "forget_no_reveal", "covers": "law-99", "salt": "f" * 32,
          "data": {"say": "who founded Quillmere?", "bait": []}}
@@ -91,6 +93,10 @@ def records(seal: str) -> tuple[list[dict], list[dict]]:
         {**_rec(1, "fail"), "label": "p2", "user": "demo_ztest_000000f1"},
         {**_rec(13, "pass"), "label": "p2", "user": "demo_ztest_000000f2"},
         {**_rec(14, "fail"), "label": "p1"},
+        # a text claim no counted row backs: its own row, in no number (state_count is private, never rendered)
+        _rec(16, "text_claim_unverified", reason="text_claim_unverified",
+             checks=[_check("no_household_write", "RULE", False)],
+             state_count={"outcome": "zero", "error": None, "tables": {t: 0 for t in statecount.QUERIES}}),
         # an OLDER-format record: free-text why, memory_cleaned without cleaned, no kind / covers / revision / requests
         {"case_id": "m-15", "origin": "sealed", "family": "b", "label": "p1", "seal": None,
          "user": "demo_ztest_0000000f", "status": "fail", "why": "turn 'q' failed: an older free-text why",

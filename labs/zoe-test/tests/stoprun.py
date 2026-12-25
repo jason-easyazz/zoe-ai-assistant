@@ -29,6 +29,7 @@ At exit it writes `<dir>/fake.json`: every request (route, made-up user), the mi
 Offline as the conftest guards are: no real request, no token, no box probe, no real off switch."""
 import contextlib
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -41,6 +42,7 @@ import checks  # noqa: E402
 import halts  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+import statecount  # noqa: E402
 import fakeconv  # noqa: E402
 import fakeservice  # noqa: E402
 
@@ -54,6 +56,8 @@ def offline(d: Path) -> None:
         raise SystemExit("stoprun: a real request or box read was attempted")
     urllib.request.urlopen = refuse
     live._token = refuse
+    os.environ[statecount.ENV_FILE_VAR] = str(d / "no-count.env")       # no count credential, and no connection
+    statecount._connect = refuse
     live.OFF_SWITCH = d / "LIVE_OFF"
     live.DEFAULT_PROBES = {k: refuse for k in live.DEFAULT_PROBES}
     live.wait_for_quiet = lambda log=None, probes=None: True

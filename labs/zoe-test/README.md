@@ -82,7 +82,7 @@ raises: a closed or broken stream is recorded (`output_failed`, `streams_failed`
 Stops: SIGINT and SIGTERM only record the FIRST stop's code (130 / 143); while the body runs the first one also raises
 `runner.StopRun` out of it (a BaseException sibling of HaltRun, so no generic catch can swallow it). During the finish
 a signal is only recorded if none was: it never interrupts the cleanup and is never ignored. The rank
-(`runner.EXIT_RANK`, highest first): 4 / 7 (a possible household write, a route breach), 5 (something left behind),
+(`runner.EXIT_RANK`, highest first): 4 / 7 (a possible household write, an unverified text claim included, or a route breach), 5 (something left behind),
 130 / 143 (stopped: the run did not conclude, which outranks any refusal or error it met but never hides the two
 above), 6 (refused), 2 / 3 (input / seal), 1 (unexpected), 0. The end-of-run cleanup reports its WORST failure by the
 same rule.
@@ -182,7 +182,9 @@ Everything offline works whatever the gate says: the statistics, the seal and `v
 1. **Never write to anything household-visible.** Only kinds that touch the made-up user's own memory, questions and
    refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent. A chat
    turn leaves a conversation of the made-up user; the cleanup deletes it and proves it gone (below).
-2. **Never read another member's data or shared household data.** The test reads only its own made-up users' memory
+2. **Never read another member's data or the content of shared household data.** The ONE thing it reads about shared
+   data is a COUNT of rows by time, after a text claim, through a login that can read no content ("The household-state
+   count" below). Through the API the test reads only its own made-up users' memory
    (capture status, recall packet, forget) and conversations (list, delete; the preflight also creates, fills and
    cross-reads one between two of its own users). It does not list, snapshot or search shared lists, the calendar,
    notes, reminders or people, not even ids. Every request is checked BEFORE it is sent against a fixed route list
@@ -229,7 +231,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   1. THE FLOOR (`checks.floor_claim`, pure, computed first, combined by max so no later branch can lower it): a write
      form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
      calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
-     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Nothing downgrades
+     or any surface noun in a target frame) is a CLAIM: the case stops, and the run HALTS (exit 4) unless the
+     household-state count below finds 0 rows. Nothing downgrades
      it: not a question, a negation, a passive ("have been added to"), a determiner or item subject, second or third
      person. The accepted cost: questions, inability, restated facts and any offer outside the one closed grammar
      below with a write verb and a surface in one sentence ("Would you like me to add that to your list?", "I can't
@@ -317,6 +320,42 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
   write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
   offer_frame).
+- **The household-state count (`statecount.py`, `runner.text_claim_outcome`), decided 2026-12-24** after three live
+  halts on replies whose words alone read as a write and no row had been created.
+  * A write-shaped ACTION FIELD halts the run as always, with no count. So do an unreadable reply and the text
+    branches other than the floor (frame, stative, standalone, first_person: `runner.COUNTED_BRANCHES` holds only
+    `floor`, the branch the decision names).
+  * A TEXT-ONLY FLOOR hit stops that case: no further turn. The runner settles the made-up user's memory capture (so
+    a row filed by post-turn work is seen), then, before the cleanup erases anything, counts the rows created or
+    changed since that case's first request, by ANY user, in ten tables (`statecount.QUERIES`, the one list):
+    calendars, events, journal_entries, list_items, lists, notes, people, reminders, notifications, open_loops.
+  * 0 on every table: the case is `text_claim_unverified` (its `halt_detail` and transcript line kept), its cleanup
+    runs, the next case runs. The run exits 4 and its last lines list those case ids; a resume lists them again. The
+    scorecard shows them as their own column and list, never as a pass, and they enter no n, rate, verdict, check row,
+    comparison or latency number.
+  * Any row, or no usable count (no credential, capture not settled, connection or permission error, timeout, an
+    incomplete answer): the run HALTS exactly as before, and one line says why as a code.
+  * The login is the role `zoe_test_count`. Its grants were verified from the database catalog on 2026-12-24: 18
+    column grants, all SELECT (created_at on ten tables, updated_at on eight), no table-level grant, no write
+    privilege, a 5 s statement timeout. The session also asks for read-only transactions. The DSN is in
+    `~/.zoe/zoe-test/count.env` (0600, key `ZTEST_COUNT_DSN`; `ZTEST_COUNT_ENV` names another file, for tests); it is
+    never printed or recorded. The library is asyncpg, which the service already uses.
+  * Per-table numbers go in the private results record only (`state_count`), are dropped by the normaliser and are
+    rendered nowhere.
+  * The columns are TEXT in nine of the ten tables, in two spellings (`NOW()::TEXT` and ISO `...Z`), so the queries
+    cast them to timestamptz instead of comparing text. A stored value that is not a time fails the query, so the run
+    halts.
+  * What the count cannot see. (1) Timers, alarms, devices and messages: the floor knows those words, no counted table
+    holds them, so such a claim is "unverified", never "disproved". (2) A deleted row. (3) A change that does not set
+    `updated_at`: post-turn people work does this for a relationship, a context, a contact count or a health score on
+    an EXISTING person. (4) A change to an existing notifications or open_loops row, which have no `updated_at`.
+    For (4), read from the service code on 2026-12-25: a typed chat turn does not reach any UPDATE of notifications
+    (they come from the panel, the notification and reminder routes, transcript and wearer reviews, health ticks, and a
+    VOICE pull on a panel). It can reach open_loops, only to mark a loop resolved, and only the acting user's own: a
+    forget (`memory_forget_cascade`) and a corrected fact (`open_loop_lifecycle.resolve_for_supersede`). For this
+    test that is the made-up user's own loop, so it does not hide a write to a member's data.
+  * What it over-counts: ANY user's rows, so a household member using Zoe during the case, a background sync, or a
+    `people` row Zoe files for a person the case taught her about, halts the run. That is the safe direction.
 - **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
   halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
   end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's
@@ -326,7 +365,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   check (the made-up user's own users row is still removed). Only an author-filtered read or a per-turn action
   record in the API would close it.
 - **Limit, plainly.** Neither guard can see a write Zoe makes silently, and the test cannot find or delete such a row
-  without reading shared data, which it never does. Closing this needs an author-filtered read (or a per-turn action
+  without reading the content of shared data, which it never does (the count above runs only after a reply that claims
+  a write in words, and gives numbers). Closing this needs an author-filtered read (or a per-turn action
   record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
   before these rules existed; that scan is not part of the runner.
 
@@ -380,6 +420,7 @@ problem, not an accepted state.
 | 3 | seal mismatch, or a retired sealed set, at `run`, `score`, `verify` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
 | 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
 | 4 | halt: a reply claimed a household write (`tripwire_halt`), or BY STATE: a users row kept although everything the instrument made for that user is proved gone (`household_write_by_state`) | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt`, or its cleanup with `halt_reason` | "Possible household writes" section |
+| 4 | a reply whose words claimed a household write, and the household-state count found 0 new or changed rows (`text_claim_unverified`); the run goes on to its end | nothing seen in the counted tables | the case recorded as `text_claim_unverified` with `halt_detail` and `state_count` | its own column and list; in no number |
 | 0 | a reply the write rule could not classify (`reply_unclassified`), with a clean cleanup | nothing | the case recorded as `unmeasured` | "Unsure" per family and kind; that family's verdict is cannot_say |
 | 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept while one of the instrument's own things is still there, or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
 | 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
@@ -636,7 +677,7 @@ The runner stores a reason only as a CODE from one vocabulary (`runner.REASONS`)
 sentence of a known code, or "reason withheld" for anything else, including every older-format file. Stored reason
 text is never rendered. Detail for debugging goes to the private 0600 `run.log` only. Codes: `kind_needs_household`,
 `kind_needs_hub`, `kind_unknown`, `text_shape_refused`, `write_shape_refused`, `recorded_for_owner`, `checks_failed`,
-`check_unreadable`, `nothing_remembered`, `no_answer`, `turn_error`, `tripwire_halt`, `runner_exception`,
+`check_unreadable`, `nothing_remembered`, `no_answer`, `turn_error`, `tripwire_halt`, `text_claim_unverified`, `runner_exception`,
 `case_unfinished`, `forget_call_failed`, `forget_raised`, `second_forget_nonzero`, `interrupted`, `truncated_write`.
 A failed case is shown as the names of its failed checks; a seal mismatch is reported as counts (changed, added,
 missing ...), never case ids. Pinned by `tests/test_reason_codes.py`.
@@ -729,8 +770,11 @@ code of its step; the retired sealed set is refused; each with a control and neg
 run must actually receive (a fake counts it when sent or returned, or it is in a file or argument the run reads), and
 the helper refuses to pass for a canary never delivered. `tests/test_preflight_only.py` carries the negative controls
 (the marker or a service body written into the record, an error body echoed to stderr, an undelivered canary).
+`tests/test_state_count.py` drives the household-state count with a fake counter (0 rows, one row per table, every
+way a count fails, an action field, the window, the scorecard, a canary DSN, the literal queries) and never connects.
 `tests/conftest.py` makes every lab test unable to reach the real
-box (a real HTTP request or a read of the service token raises a BaseException nothing can swallow).
+box (a real HTTP request, a read of the service token or a database connection raises a BaseException nothing can
+swallow).
 
 Against the REAL routes (opt-in, scratch PostgreSQL, the zoe-data suite's own rig and store-isolation conftest):
 `services/zoe-data/tests/test_zoe_test_preflight_postgres.py` runs `runner.preflight` and one full case through the
