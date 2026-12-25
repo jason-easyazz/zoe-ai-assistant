@@ -149,7 +149,7 @@ def _is_value_correction(text: str) -> bool:
 
         corr = value_correction.statement(text)
         # the "<name> <verb phrase> NEW, not OLD" reader (``lead``, #3166) is only sure once a stored row says the same; on words alone
-        # "actually set the timer for six minutes, not eight" fits it too, and that is the expert's
+        # "actually add eggs and six onions, not eight" fits it too, and that is the expert's
         return corr is not None and corr.lead is None
     except Exception:  # noqa: BLE001
         return False

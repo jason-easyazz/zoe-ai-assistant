@@ -349,7 +349,7 @@ class Correction(NamedTuple):
     lazy: bool = False       # the subject is a bare name typed WITHOUT its possessive apostrophe ("kais 21 not 22"): the only plain-name form that may shorten
     turn: Optional[str] = None   # the content id of the user turn the correction was said in (``turn_id_of``): what a forget of that turn reaches
     # "<cue> <name> <verb phrase> NEW, not OLD" (``_new_not_old``, #3166). Set only by that reader; None = every older shape, unchanged.
-    lead: Optional[tuple] = None  # the verb phrase before the value, folded (("learn",)): a row is the same fact only when it says the same
+    lead: Optional[tuple] = None  # the verb phrase before the value, as time + stems (("present", "learn")): a row is the same fact only when both match
     noun: Optional[str] = None    # a COUNT's noun ("six alpacas" -> "alpacas"): the row must count the same thing
     owned: bool = False           # "Rolf's ute is purple, not turquoise", said plainly: "Rolf drives a turquoise ute" is that fact too
     kin: Optional[str] = None     # "my aunt Lumessa": the relation named, so another relation's row of that name is never touched
@@ -371,21 +371,62 @@ _VPAIR_RE = re.compile(rf"^(?P<subj>{_WORD})\s+(?P<phrase>[A-Za-z0-9'’\- ]+?)\
 _ARTICLES = frozenset({"a", "an", "the"})
 #: words of a verb phrase that say nothing about WHICH fact it is. Never a negator, a past or a modal: "was", "used to", "never" must match
 _LEAD_LIGHT = frozenset({"now", "actually", "really", "also", "still", "currently", "just"}) | _ARTICLES
-_LEAD_AUX = frozenset({"is", "are", "has", "have", "been"})
+_LEAD_AUX = frozenset({"is", "are", "was", "were", "has", "have", "had", "been"})
 #: what may follow the old value in a row; anything else makes it part of a longer thing ("the accordion teacher")
 _AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "and", "to", "of", "every", "each", "since", "now", "because", "but",
                           "by", "near", "as", "after", "before", "while", "this", "these", "lately", "currently"})
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*|['’]s(?![A-Za-z])")
 
 
-def _lead_key(words) -> tuple:
-    """A verb phrase as compared words: articles and adverbs dropped, an auxiliary dropped only beside a real verb, stems ("learning" =
-    "learns"; a past "learned" stays a past, it is another fact), in order. ("is",) and ("has",) stay themselves: "has a plumber" is not "is a plumber". Pure."""
+def _phrase_time(words) -> Optional[str]:
+    """"present" or "past" for the verb phrase before a value, from its auxiliary and verb form; None when it cannot be told. "is
+    learning", "has been learning", "learns" and a compact row's "learning" are one present fact; "learned", "has/had learned", "was
+    learning" and "used to learn" are past. An irregular or bare form ("taught", "read") is not told apart: None. Pure."""
+    w = [x.lower().replace("’", "'") for x in words]
+    w = [x for x in w if x not in _LEAD_LIGHT or x in _ARTICLES]
+    if not w or w[0] in ("always", "sometimes", "perhaps", "nowadays"):
+        return None
+    first, rest = w[0], w[1:]
+
+    def ed(x: str) -> bool:
+        return len(x) > 4 and x.endswith("ed")
+    if first in ("was", "were", "had") or (first == "used" and rest[:1] == ["to"]):
+        return "past"
+    if first in ("is", "are"):
+        return "present"
+    if first in ("has", "have"):
+        if not rest or rest[0] in _ARTICLES or (rest[0] == "been" and len(rest) > 1 and rest[1].endswith("ing")):
+            return "present"
+        return "past" if ed(rest[0]) else None
+    if any(ed(x) or x in ("was", "were", "had") for x in rest):
+        return None
+    if ed(first):
+        return "past"
+    if (len(first) > 5 and first.endswith("ing")) or (len(first) > 3 and first.endswith("s") and not first.endswith("ss")):
+        return "present"
+    return None
+
+
+def _lead_key(words) -> Optional[tuple]:
+    """A verb phrase as compared: its time, then its words without articles, adverbs and the leading auxiliary, as stems, so every form
+    of one verb in one time is one key. ("present", "is") and ("present", "has") stay themselves: "has a plumber" is not "is a plumber",
+    and "is charged" keeps its form, it is not "charges". None when the time cannot be told, which matches nothing. Pure."""
     from memory_authority import _stem
 
-    kept = [w.lower().replace("’", "'") for w in words if w.lower() not in _LEAD_LIGHT]
-    real = [w for w in kept if w not in _LEAD_AUX]
-    return tuple(w if w.endswith("ed") else _stem(w) for w in real) if real else tuple(kept)
+    time = _phrase_time(words)
+    if time is None:
+        return None
+    kept = [w for w in (x.lower().replace("’", "'") for x in words) if w not in _LEAD_LIGHT]
+    n = 2 if kept[:2] == ["used", "to"] else 0
+    while not n or (n < len(kept) and kept[n] == "been"):
+        if kept[n] not in _LEAD_AUX:
+            break
+        n += 1
+    real = kept[n:]
+    if not real:
+        return (time, *kept)
+    passive = n and kept[n - 1] in ("is", "are", "was", "were", "been")
+    return (time, *(w if passive and w.endswith("ed") else _stem(w) for w in real))
 
 
 def _fold_noun(word: str) -> str:
@@ -898,7 +939,7 @@ def _row_kin(row_text: str, name: str) -> Optional[str]:
 
 def _rewrite_verb(text: str, corr: Correction) -> Optional[str]:
     """``text`` with the value of a ``_new_not_old`` / ``owned`` correction replaced, or None. The row must OPEN on the person (bare, or
-    after "User's <relation>", the same one when the correction names it), say the same verb phrase and nothing else before the old value,
+    after "User's <relation>", the same one when the correction names it), say the same verb phrase of the same time (``_phrase_time``) and nothing else before the old value,
     hold the old value once and end the thing there: "Lumessa dropped the accordion", "Lumessa's son is learning the accordion" and
     "Lumessa is learning the accordion teacher's name" are other facts. Pure."""
     on = owner_noun(corr.subject) if corr.owned else None

@@ -254,11 +254,41 @@ def test_a_count_is_never_recorded_as_an_age(monkeypatch, store):
     assert _apply(svc, "actually Margaret is 76, not 78") == 1 and len(seen) == 1       # an age still is
 
 
+PRESENT = ("is learning", "has been learning", "learns")
+PAST = ("learned", "was learning", "used to learn", "had learned")
+
+
+@pytest.mark.parametrize("row_time,row_verb", [("present", v) for v in PRESENT] + [("past", v) for v in PAST])
+@pytest.mark.parametrize("said_time,said_verb", [("present", v) for v in PRESENT] + [("past", v) for v in PAST])
+def test_a_correction_edits_only_a_row_of_the_same_time(store, said_time, said_verb, row_time, row_verb):
+    """Same time, whatever the surface form: edited, and the row keeps its OWN verb form. Another time: another fact, unchanged."""
+    svc, col = store
+    row = f"User's aunt Lumessa {row_verb} the accordion"
+    _seed(svc, row)
+    same = said_time == row_time
+    assert _apply(svc, f"actually Lumessa {said_verb} the oboe, not accordion") == int(same)
+    assert _approved(col) == [f"User's aunt Lumessa {row_verb} the oboe" if same else row]
+
+
+@pytest.mark.parametrize("row,said", [
+    ("Lumessa taught the choir", "actually Lumessa teaches the band, not choir"),                       # an irregular past
+    ("Lumessa always read the Herald", "actually Lumessa always reads the Argus, not Herald"),          # one spelling, two times
+    ("Lumessa will learn the accordion", "actually Lumessa learns the oboe, not accordion"),            # neither
+    ("Abbot charges eight dollars", "actually Abbot is charged six dollars, not eight"),                # the other way round
+])
+def test_a_time_or_voice_that_cannot_be_matched_changes_nothing(store, row, said):
+    svc, col = store
+    _seed(svc, row)
+    assert _apply(svc, said) == 0 and _approved(col) == [row]
+
+
 def test_an_order_that_fits_the_shape_still_goes_to_its_expert():
     import expert_dispatch as ed
 
-    for order in ("actually set the timer for six minutes, not eight", "actually make it for six people, not eight"):
-        assert vc.statement(order) is not None and not ed._is_value_correction(order)
+    for order in ("actually set the timer for six minutes, not eight", "actually make it for six people, not eight",
+                  "actually add eggs and six onions, not eight"):
+        assert not ed._is_value_correction(order)
+    assert vc.statement("actually add eggs and six onions, not eight") is not None      # words alone cannot tell this one: the guard does
     assert ed._is_value_correction("actually Margaret is 76, not 78")           # the older shapes still hold the experts back
 
 
