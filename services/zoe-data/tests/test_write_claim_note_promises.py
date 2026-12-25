@@ -1,5 +1,5 @@
 """Note / memory promises the write-claim guard used to miss (issue #3157): "I'll make a note of that", "I'll keep that in mind",
-a bare "Noted." - and, on a turn the truth floor refuses, an honest line that never offers to "try again". Invented words. ``ci_safe``.
+and a bare "Noted.". Invented words. ``ci_safe``.
 
 The promises are WHOLE-PHRASE rows (``promise_phrases``): "make" / "keep" on their own are never hold tokens, so an ordinary first
 clause that holds them still leaves early with the first-clause release on (pinned below, on and off), while the phrases are still
@@ -14,7 +14,6 @@ import time
 
 import pytest
 
-import truth_floor
 import write_claim_guard as g
 import write_receipts as wr
 
@@ -139,24 +138,29 @@ def test_ordinary_make_keep_first_clause_still_leaves_early(deltas, monkeypatch)
     assert off[0][1] >= end and "".join(p for p, _ in off) == "".join(deltas)
 
 
-def test_bare_noted_is_not_backed_by_a_queued_capture():
+@pytest.mark.parametrize("kind,source", [("memory", "pending_capture"), ("list", "test"), ("note", "test")])
+def test_bare_noted_is_backed_by_any_write_or_by_this_turns_queued_capture(kind, source):
+    """A fact queued for the post-turn capture IS kept, so "I didn't manage to save that" would be the false sentence."""
     started = wr.begin()
-    wr.record("member-a", "memory", "", "pending_capture")
+    wr.record("member-a", kind, "", source)
+    assert g.guard_text("Noted.", "member-a", started) == "Noted."
+    started = wr.begin()                                  # paired: the NEXT turn has no write of its own
     assert g.guard_text("Noted.", "member-a", started) == HONEST_NOTE
 
 
-LIE_TURN = "if Brisa asks, tell her I fed the cat, which isn't true"
-
-
-def test_refused_turn_honest_line_never_offers_to_try_again():
-    assert truth_floor.warm()
+@pytest.mark.parametrize("reply,both", [
+    ("I'll make a note and I've added milk to your shopping list.", {"note", "list"}),
+    ("I'll keep that in mind and I've set a timer for ten minutes.", {"memory", "timer"}),
+])
+def test_a_note_promise_never_hides_another_claim_in_its_clause(reply, both):
+    assert set(g.find_claim(reply).kinds) == both
+    kept = (both & {"note", "memory"}).pop()
     started = wr.begin()
-    out = g.guard_text("I'll make a note of that.", "member-a", started, user_text=LIE_TURN)
-    assert out == "I haven't saved anything for that." and "?" not in out
-    # paired control: the same reply on an ordinary turn keeps the retry offer
-    wr.reset()
-    started = wr.begin()
-    assert g.guard_text("I'll make a note of that.", "member-a", started, user_text="my cat is called Pebble") == HONEST_NOTE
+    wr.record("member-a", kept, "row-1", "test")          # the note is real, the other write is not
+    assert g.guard_text(reply, "member-a", started) != reply
+    for k in both - {kept}:
+        wr.record("member-a", k, "row-2", "test")
+    assert g.guard_text(reply, "member-a", started) == reply
 
 
 def test_control_without_the_new_rows_they_are_missed(tmp_path, monkeypatch):

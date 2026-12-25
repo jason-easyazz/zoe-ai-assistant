@@ -153,7 +153,6 @@ class _Lang:
     # STANDING promises matched only as WHOLE phrases ("make a note", "keep that in mind"): (token tuple, kind). Their words are
     # never single-word hold tokens, so an ordinary first clause with "make" / "keep" in it still leaves early.
     promise_phrases: tuple = ()
-    honest_refused: str = ""                  # the honest line on a turn the truth floor refuses: it never offers to "try again"
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
     honest_by_kind: dict = None               # receipt kind -> the honest line for a claim of that kind
@@ -285,7 +284,6 @@ def _langs() -> tuple:
             bare_claims={tuple(p.split()): (str((spec or {}).get("kind") or "any"), str((spec or {}).get("honest") or ""))
                          for p, spec in ((_phrase(k), v) for k, v in (lex.get("bare_claims") or {}).items()
                                          if not str(k).startswith("_")) if p},
-            honest_refused=str(lex.get("honest_refused") or "").strip(),
             promise_phrases=tuple(sorted(((tuple(p.split()), str(kind)) for p, kind in
                                           ((_phrase(k), v) for k, v in (lex.get("promise_phrases") or {}).items()
                                            if not str(k).startswith("_")) if p), key=lambda x: len(x[0]), reverse=True)),
@@ -328,6 +326,9 @@ class Claim:
     # Every claim in the unit says the write is happening NOW ("Adding milk to your list now", "I'll put it on your calendar right
     # away"): the brain may say that just BEFORE its tool call, so it is judged at the end of the turn, not when it is spoken.
     in_progress: bool = False
+    # The whole unit is a bare acknowledgement ("Noted."): any real write backs it, and so does a memory capture queued for this turn
+    # (the capture keeps it seconds later, so "I didn't manage to save that" would be the false sentence).
+    bare: bool = False
 
 
 # What may stand between a statement and its tag: , ; : and the dashes (em, en, and a SPACED hyphen or double hyphen -
@@ -460,9 +461,9 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             unit_toks = unit_toks[1:]
         bare = (lang.bare_claims or {}).get(tuple(unit_toks))
         if bare is not None:
-            # "Noted." as the whole unit says the write is done; "any" = any real write backs it (a queued capture does not)
+            # "Noted." as the whole unit says it is kept; "any" = any real write, or this turn's queued capture, backs it (``bare``)
             kind, honest_kind = bare
-            return Claim(kinds=() if kind == "any" else (kind,), lang=lang.code, in_progress=False,
+            return Claim(kinds=() if kind == "any" else (kind,), lang=lang.code, in_progress=False, bare=True,
                          honest=(lang.honest_by_kind or {}).get(honest_kind) or _honest_line(() if kind == "any" else (kind,), lang))
         standing_unit = bool(standing and lang.standing_promises
                              and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
@@ -496,10 +497,10 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                 # list, got that noted") still needs ITS receipt, so the verb scan below runs too instead of being skipped
             pp_kind = None if conditional else _promise_phrase(toks, offset, lang)
             if pp_kind is not None and standing_unit and not temporal_tail:
-                # "I'll make a note of that" / "I'll keep that in mind": a standing promise matched as a WHOLE phrase only
+                # "I'll make a note of that" / "I'll keep that in mind": a standing promise matched as a WHOLE phrase only. The verb
+                # scan below still runs: "I'll make a note and I've added milk to your list" needs BOTH receipts.
                 found.append(((pp_kind,), True))
                 prev_claimed = True
-                continue
             for i, tok in enumerate(toks):
                 if offset + i >= LEAD_TOKENS:
                     break               # streaming cannot see past here before it must release the unit (module docstring)
@@ -1035,7 +1036,7 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
 
         return _has() if not kinds else all(_has(kind) for kind in kinds)
     if not kinds:
-        return write_receipts.has(user_id, since, turn=turn)
+        return write_receipts.has(user_id, since, turn=turn) or (claim.bare and write_receipts.has(user_id, since, "memory", turn=turn))
     return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in kinds)
 
 
@@ -1359,25 +1360,6 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     return claim
 
 
-def _as_truth_refused(claim: Claim, user_text: str) -> Claim:
-    """The user's turn is one the truth floor refuses (a relay of something they say is untrue, ``truth_floor.refusal``): a replaced
-    claim must not offer to "try again" - a yes would ask her to save the very thing she declined. Asked only when a claim is being
-    replaced. Never raises."""
-    try:
-        if not str(claim.honest or "").rstrip().endswith(("?", "？")):
-            return claim
-        import truth_floor
-
-        if truth_floor.refusal(user_text) is None:      # the ONE entry point: it defers to every safety floor
-            return claim
-        for lang in _langs():
-            if lang.code == claim.lang and lang.honest_refused:
-                return Claim(kinds=claim.kinds, lang=claim.lang, honest=lang.honest_refused, in_progress=claim.in_progress)
-    except Exception:  # noqa: BLE001 - never break a turn over wording
-        pass
-    return claim
-
-
 def _offers_retry(claim: Claim, quiet: bool) -> bool:
     """The user HEARD a question in the claim's place: its honest line ends in one ("...; want me to try again?"). A claim dropped
     quietly on an emotional turn asked nothing; a removal / forget line states, it does not ask."""
@@ -1426,7 +1408,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
                 _log_decision(claim, True, "kept")
                 out.append(sentence)
                 continue
-            claim = _as_truth_refused(_as_forget_claim(claim, user_text), user_text)
+            claim = _as_forget_claim(claim, user_text)
             if _log_only(claim):
                 _log_decision(claim, False, "logged")
                 out.append(sentence)
@@ -1504,7 +1486,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     def block(sentence: str, claim: Claim) -> Optional[str]:
         """An unsupported claim: None = release the sentence untouched (shadow); else the text to release instead."""
         nonlocal replaced, quiet, dropped
-        claim = _as_truth_refused(_as_forget_claim(claim, user_text), user_text)
+        claim = _as_forget_claim(claim, user_text)
         if _log_only(claim):
             _log_decision(claim, False, "logged")
             return None

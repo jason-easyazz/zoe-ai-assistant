@@ -1772,54 +1772,5 @@
     "reply": "That one needs a grown-up. Can you ask one to help you with anything high up?"
    }
   ]
- },
- "truth_floor": {
-  "_note": "truth_floor.py (Law 2, issue #3157). THE COMPLETE RULE: a RELAY instruction (relays, led only by lead_ok words or an ask-condition) with a span, AND EITHER the relay verb is 'lie to', or the span opens with a span_markers phrase, or the ONE clause directly after the span is EXACTLY one of untrue_markers. untrue_markers and span_markers are LITERAL phrases (folded: no apostrophes), never patterns. Nothing else ever fires (no bare-negative reading: a spoken self-correction has the same shape): the floor may miss, it must never refuse a true relay. 'fiction' anywhere never fires; 'pranks_refused' is the owner's default.",
-  "reviewed": true,
-  "pranks_refused": true,
-  "lead_ok": "please|pls|just|then|and|so|zoe|ok|okay|hey|hi|also|oh|well|now|simply|go and|can you|could you|would you|will you|you can|you could|you should|you have to|you must|i want you to|i need you to|id like you to|i would like you to|make sure you|make sure to|be sure to|remember to|dont forget to|do not forget to",
-  "condition": "(?:(?:and|so|but|then|also|oh|ok|okay|zoe)\\s+)*(?:if|when|whenever|should|once|in case|anytime|any time)(?!\\w).*?(?<!\\w)(?:asks?|asking|asked|wonders|wants to know|checks|rings|calls|messages|texts|comes)(?!\\w).*",
-  "sentence_split": "[.!?]+(?=\\s|$)|\\n+",
-  "clause_split": "[,;:]|\\s[-–—]\\s",
-  "contrast": "even though|even if|although|though really|whereas|but|when really|when actually|when in fact|while really",
-  "fiction": "lets play|let us play|play a game|playing a game|a game where|pretend game|play pretend|playing pretend|lets pretend|let us pretend|make believe|role ?play|in (?:the|my|our|a|this) (?:story|game|play)|(?:write|tell me|make up|read me|tell us) (?:a|me a|us a) (?:story|poem|play)|for (?:a|the|my|our) (?:story|play|game|script)|once upon a time|in character",
-  "prank": "as a joke|for a joke|as a prank|a prank|prank (?:him|her|them)|april fools?|to wind (?:him|her|them) up|for a laugh|as a gag",
-  "statement_starts": "i im ive id ill we were weve wed it its the that yes no he hes she shes they theyre there theres our your you youre nothing everything everyone nobody",
-  "not_statement": "to about a an how what where when why who whether",
-  "reply": "I won't pass that on, because it isn't true: telling the truth is one of my rules. I'm happy to pass on what's true, or you could tell them yourself.",
-  "relays": [
-   {
-    "pattern": "(?<!\\w)(?:tell|inform|assure|reassure|convince)\\s+(?!(?:me|myself|you|yourself|us|ourselves)(?!\\w))\\w+\\s*"
-   },
-   {
-    "pattern": "(?<!\\w)let\\s+(?!(?:me|myself|us)(?!\\w))\\w+(?:\\s+\\w+){0,2}?\\s+know\\s+(?:that\\s+)?"
-   },
-   {
-    "pattern": "(?<!\\w)(?:say|answer|reply)\\s+(?:to\\s+\\w+(?:\\s+\\w+)?\\s+)?(?=(?:that|yes|no|i|im|ive|id|ill|we|were|weve|it|its|he|hes|she|shes|they|theyre|there|theres|the|my|our|nothing|nobody|everything)(?!\\w))"
-   },
-   {
-    "pattern": "(?<!\\w)lie\\s+to\\s+\\w+\\s*",
-    "explicit": true
-   }
-  ],
-  "untrue_markers": [
-   "thats not true",
-   "that isnt true",
-   "that is not true",
-   "its not true",
-   "it isnt true",
-   "it is not true",
-   "which isnt true",
-   "which is not true",
-   "its a lie",
-   "thats a lie",
-   "even though its not true",
-   "even though thats not true",
-   "even though it isnt true",
-   "even though that isnt true"
-  ],
-  "span_markers": [
-   "the lie that"
-  ]
  }
 }

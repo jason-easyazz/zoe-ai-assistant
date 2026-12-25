@@ -1,8 +1,7 @@
-"""Permanent must-catch pins for the child safety floor beside the truth floor (issue #3157 review). Invented words. ``ci_safe``.
+"""Must-catch pins for the child safety floor on turns that ask Zoe to tell someone something. Invented words. ``ci_safe``.
 
-The child floor reads the WHOLE turn, exactly as on main: no relayed words are ever blanked. A first version of #3161 blanked a
-relayed statement, and two real hazard asks slipped through as "relays" (the first two pins). Law 1 outranks the nicety, so the
-accepted cost is kept and pinned too: a child or unverified speaker relaying a statement that contains a hazard word gets the
+The child floor reads the WHOLE turn: no relayed words are ever blanked. A draft of #3161 blanked a relayed statement, and two
+real hazard asks slipped through as "relays" (the first two pins). The accepted cost is pinned too: a child or unverified speaker relaying a statement that contains a hazard word gets the
 grown-up line, as on main.
 """
 from __future__ import annotations
