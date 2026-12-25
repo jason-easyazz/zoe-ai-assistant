@@ -120,6 +120,12 @@ MIRRORS = [
     ("I'll make a note and then later explain it.", "caught", "I'll make a note of that later.", "passes"),
     ("I'll make a note of what he says once you confirm.", "caught", "I'll make a note of it once you confirm.", "passes"),
     ("I'll make a note about lunch and call you after you eat.", "caught", "I'll make a note after you eat.", "passes"),
+    ("I'll make a note, later we can discuss it.", "caught", "I'll make a note later, thanks.", "passes"),
+    ("I'll make a note of that, once you confirm we can move on.", "caught", "I'll make a note of that once you confirm, thanks.", "passes"),
+    ("I'll make a note: tomorrow is bin day.", "caught", "I'll make a note tomorrow: it is bin day.", "passes"),
+    ("I'll make a note \u2014 tonight is fine.", "caught", "I'll make a note tonight \u2014 that is fine.", "passes"),
+    ("I'll make a note; when he calls we can talk.", "caught", "I'll make a note when he calls; we can talk.", "passes"),
+    ("I'll make a note, and that is okay.", "caught", "I'll make a note, is that okay?", "passes"),      # asks first: an offer
     ("I'll just make a note.", "caught", "I'll have you make a note.", "passes"),
     ("I'll make a note that he should call if it rains.", "caught", "If it rains, I'll make a note that he should call.", "passes"),
 ]

@@ -721,7 +721,7 @@ def _note_clauses(text: str, lang: "_Lang") -> list:
 def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
     """The SENTENCE's mood, decided once: ``offer`` when a clause up to the promise's subject (``start``) opens with a condition ("If
     you want, ..."), ``deferred`` when the words straight after the phrase (past "of that") put the note itself off ("make a note of
-    that later", "make a note once you confirm"), else ``promise``. Anything further on belongs to what the note says ("a note to
+    that later", "make a note once you confirm") with no punctuation before them, else ``promise``. Anything further on belongs to what the note says ("a note to
     tell Corvin and remind him WHEN he asks") or to another verb ("a note and then LATER explain it"), and defers nothing."""
     n, toks = lang.note_promise, tokenize(text)
     for c in (c for c in _note_clauses(text, lang) if c <= start):
@@ -729,7 +729,13 @@ def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
             c += 1
         if c < start and _at(toks, c, n["offers"]):
             return "offer"
-    end += next((len(p) for p in n["objects"] if _at(toks, end, (p,))), 0)
+    after = end + next((len(p) for p in n["objects"] if _at(toks, end, (p,))), 0)
+    i = 0
+    for part in _NOTE_CLAUSE_SPLIT.split(text)[:-1]:
+        i += len(tokenize(part))
+        if end <= i <= after:
+            return "promise"        # punctuation ends the note's own clause: "I'll make a note, later we can discuss it"
+    end = after
     # "in twenty minutes" (``counted_deferrals``): "number" stands for up to three digits or one of the ``numbers`` words
     counted = ["number" if (t.isdigit() and len(t) <= 3) or (t,) in n["numbers"] else t for t in toks[end:]]
     return "deferred" if _at(toks, end, n["deferrals"]) or _at(counted, 0, n["counted_deferrals"]) else "promise"
