@@ -141,9 +141,14 @@ CARRIED = [
 ]
 
 
-def test_a_carried_subject_beside_a_list_claim_adds_no_note_claim():
-    assert g.find_claim("I'll add it to your list and make a note.").kinds == ("list",)
-    assert set(g.find_claim("I'll add it to your list and I'll make a note.").kinds) == {"list", "note"}
+def test_mains_add_claim_already_names_a_note_beside_the_list(tmp_path, monkeypatch):
+    """"I'll add it to your list and make a note": main's own "add" promise names both nouns, so this one is caught without any rule here."""
+    kinds = g.find_claim("I'll add it to your list and make a note.").kinds
+    _without_rows(monkeypatch, tmp_path)
+    try:
+        assert g.find_claim("I'll add it to your list and make a note.").kinds == kinds == ("list", "note")
+    finally:
+        g._langs.cache_clear()
 
 
 @pytest.mark.parametrize("own_subject,carried", CARRIED)
@@ -443,7 +448,7 @@ def test_the_hold_starts_only_at_the_subject_and_the_verb():
     lead = "the forecast is fine and dry all day long "           # nine words: the verb is the unit's twelfth
     for held in ("so I'll make ", "I will make ", "I will make a "):
         assert g._could_become_claim(lead + held), held
-    for free in ("so I'll open it and make ", "so I'll have you make ", "so then make ", "I will make sure ", "and please keep ", "so I'll keep "):
+    for free in ("so I'll check it and make ", "so I'll have you make ", "so then make ", "I will make sure ", "and please keep ", "so I'll keep "):
         assert not g._could_become_claim(lead + free), free
     assert g.has_claim_token("let me make a note of it") and not g.has_claim_token("I'll make") and not g.has_claim_token("keep that in mind")
 
