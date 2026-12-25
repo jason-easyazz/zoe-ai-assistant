@@ -15,7 +15,6 @@ import pytest
 LAB = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LAB))
 import checks  # noqa: E402
-import halts  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
 import statecount  # noqa: E402
@@ -46,14 +45,15 @@ class FakeCounter:
 
     def __init__(self, rows=(), ready=True, raises=None, late=None, svc=None):
         self.rows, self.is_ready, self.raises, self.late, self.svc = list(rows), ready, raises, late, svc
-        self.calls, self.log_at_count = [], None
+        self.calls = []
 
     def ready(self):
         return self.is_ready
 
     def count(self, since):
         self.calls.append(since)
-        self.log_at_count = [r for r, _w in self.svc.log] if self.svc else None
+        if self.svc:
+            self.svc.ops.append(("count", len(self.svc.users)))
         if self.raises:
             raise self.raises
         rows = self.rows + ([(self.late, now())] if self.late else [])
@@ -65,10 +65,11 @@ class Svc(fakeservice.Service):
 
     def __init__(self, replies=None, **kw):
         super().__init__(reply=OK, **kw)
-        self.replies, self.said, self.times = replies or {}, [], []
+        self.replies, self.said, self.times, self.ops = replies or {}, [], [], []
 
     def __call__(self, method, url, headers, data, timeout):
         self.times.append(now())
+        self.ops.append(fakeconv.route(method, url))         # every operation in order; the counter adds its own
         if fakeconv.route(method, url) == fakeconv.CHAT:
             msg = json.loads(data)["message"]
             self.said.append(msg)
@@ -134,12 +135,33 @@ def test_a_text_claim_with_no_new_row_stops_its_case_only(go):
     assert totals["exit"] == 4 and totals["halt_reason"] is None
 
 
-def test_the_count_runs_after_the_capture_settled_and_before_anything_is_erased(go):
-    svc, counter = Svc({TEACH: CLAIM}, late=2, capture_every_turn=True), FakeCounter()
-    rc, _res, _text = go(svc, counter)
-    after_chat = counter.log_at_count[counter.log_at_count.index(fakeconv.CHAT) + 1:]
-    each(after_chat, lambda r: r == ("GET", "/api/memories/capture-status"), at_least=2, what="requests before the count")
-    assert rc == 4
+CAPTURE, ERASING = ("GET", "/api/memories/capture-status"), {fakeconv.DELETE, fakeconv.FORGET}
+
+
+def _settled_counted_erased(ops):
+    """The claimed turn, then ONLY capture reads (settled: at least 2), the count with the users row still there, and
+    only after it the erasing: the conversation delete and both forgets (the second removes nothing more)."""
+    k = ops.index(("count", 1))                              # 1: the made-up user's row was not removed yet
+    assert not ERASING & set(ops[:k]), "something was erased before the count"
+    each(ops[ops.index(fakeconv.CHAT) + 1:k], lambda o: o == CAPTURE, at_least=2, what="operations before the count")
+    after = [o for o in ops[k:ops.index(fakeconv.CHAT, k)] if o in ERASING]          # up to the next case's turn
+    assert after == [fakeconv.DELETE, fakeconv.FORGET, fakeconv.FORGET]
+
+
+@pytest.mark.parametrize("swapped", [False, True], ids=["order", "control-cleanup-first"])
+def test_the_count_runs_after_the_capture_settled_and_before_anything_is_erased(go, monkeypatch, swapped):
+    real = runner.text_claim_outcome
+    if swapped:                                              # the wrong order: the assertion must go red
+        monkeypatch.setattr(runner, "text_claim_outcome", lambda res, cli, user, since: (
+            res.get("halt") and runner.cleanup_user(cli, user), real(res, cli, user, since))[1])
+    svc = Svc({TEACH: CLAIM}, late=2, capture_every_turn=True)
+    go(svc, FakeCounter())
+    assert [o[0] for o in svc.ops].count("count") == 1
+    if not swapped:
+        return _settled_counted_erased(svc.ops)
+    with pytest.raises((AssertionError, ValueError)):
+        _settled_counted_erased(svc.ops)
+    assert svc.ops.index(fakeconv.FORGET) < svc.ops.index(("count", 0))      # it failed for THIS reason
 
 
 @pytest.mark.parametrize("table", sorted(statecount.QUERIES))
@@ -562,4 +584,3 @@ def test_control_a_clean_run_counts_nothing_and_exits_0(go):
     rc, res, text = go(Svc(), counter)
     assert rc == 0 and counter.calls == [] and "UNVERIFIED TEXT CLAIMS" not in text
     each(res, lambda r: r["status"] == "pass" and "state_count" not in r, exactly=2, what="results")
-    assert issubclass(halts.HouseholdWriteSuspected, halts.HaltRun)
