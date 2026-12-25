@@ -184,11 +184,54 @@ def _spy_reads(svc, monkeypatch) -> list:
     return seen
 
 
+class _Ledger(memory_forgotten.MemoryBackend):
+    """The in-memory ledger, counting its reads; ``down``: every read fails (writes still work)."""
+
+    def __init__(self, down: bool = False) -> None:
+        super().__init__()
+        self.reads, self.down = [], down
+
+    async def active_hashes(self, user_id, now_iso):
+        self.reads.append(user_id)
+        if self.down:
+            raise RuntimeError("ledger unreadable")
+        return await super().active_hashes(user_id, now_iso)
+
+
+def _ledger(monkeypatch, down: bool = False) -> _Ledger:
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)
+    ledger = _Ledger(down)
+    memory_forgotten.set_backend(ledger)
+    memory_forgotten.reset_state()
+    return ledger
+
+
 def test_another_members_row_in_the_requesters_wing_is_never_read_by_the_floor(svc, monkeypatch):
+    """The four status reads and the ledger read all HAPPEN (counted), and none returns that row."""
     _seed(svc, "r-b-in-a-wing", BEES, owner=B, wing=A, dist=FAR, status="pending")
-    seen = _spy_reads(svc, monkeypatch)
+    _seed(svc, "r-a-job", "Pellam works at the library", dist=FAR)            # A's own row: the reads do return something
+    ledger, seen, asked, real = _ledger(monkeypatch), _spy_reads(svc, monkeypatch), [], svc._col.get
+    monkeypatch.setattr(svc._col, "get", lambda **kw: (asked.append(kw["where"]), real(**kw))[1])
     assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == ""
-    assert all(m.get("user_id") == A for m in seen), seen                    # never returned by the store
+    assert asked == [{"$and": [{"user_id": A}, {"status": st}]} for st in ("approved", "pending", "disputed", "superseded")], asked
+    assert ledger.reads == [A]
+    assert [m.get("user_id") for m in seen] == [A], seen                      # A's row, and never B's
+
+
+# ── the forget ledger is read whether or not anything matches (review of 40054556b) ───────────────────────────────────────────────
+
+@pytest.mark.parametrize("topic", ["all of the things", "the kayak fund"], ids=["empty-lead", "unmatched-lead"])
+def test_a_ledger_that_cannot_be_read_is_never_nothing_saved(svc, monkeypatch, topic):
+    ledger = _ledger(monkeypatch, down=True)
+    assert asyncio.run(forget_topic.execute(A, topic)).startswith(forget_topic.RECALL_UNREADABLE)
+    assert ledger.reads                                                       # it was asked, and it failed
+
+
+@pytest.mark.parametrize("topic", ["all of the things", "the kayak fund"], ids=["empty-lead", "unmatched-lead"])
+def test_a_healthy_ledger_is_the_control(svc, monkeypatch, topic):
+    ledger = _ledger(monkeypatch)
+    assert asyncio.run(forget_topic.execute(A, topic)).startswith(TOPIC_NOTHING)
+    assert ledger.reads
 
 
 def test_the_wide_read_does_return_that_row_which_is_the_control(svc, monkeypatch):
