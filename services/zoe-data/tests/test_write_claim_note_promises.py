@@ -202,7 +202,8 @@ def test_the_hold_starts_only_at_the_subject_and_the_verb():
     for free in ("and please keep ", "so then make ", "so I'll keep you ", "I will make sure ", "and please keep that "):
         assert not g._could_become_claim(lead + free), free
     assert g.has_claim_token("I'll keep that in mind") and g.has_claim_token("let me make a note of it")
-    assert not any(g.has_claim_token(x) for x in ("keep that in mind", "please make a note", "she will keep it in mind", "I'll keep"))
+    # ("make a note" always holds one: "note" is a claim word of its own on main)
+    assert not any(g.has_claim_token(x) for x in ("keep that in mind", "please keep this in mind", "she will keep it in mind", "I'll keep"))
 
 
 def _timing(monkeypatch, deltas, on):
