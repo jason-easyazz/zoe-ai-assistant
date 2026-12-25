@@ -176,10 +176,10 @@ def world(monkeypatch):
         finally:
             await c.close()
 
-    async def poll(panel, user, req=None):
+    async def poll(panel, user, req=None, limit=50):
         req = req if req is not None else _LOCAL                  # a request on the home network unless a test names one
         async with ctx() as db:
-            return await ui_actions.get_pending_ui_actions(panel_id=panel, limit=50, user=user, db=db, request=req)
+            return await ui_actions.get_pending_ui_actions(panel_id=panel, limit=limit, user=user, db=db, request=req)
 
     async def deliver(panel, who, key, summary="Added."):
         result = {"handled": True, "spoken_summary": summary, "intent": {"domain": "lists", "action": "add"},
@@ -194,7 +194,7 @@ def world(monkeypatch):
 
     try:
         yield types.SimpleNamespace(ack=lambda a, u, p=None, req=None: run(ack(a, u, p, req)), run=run,
-                                    fetch=lambda sql, *a: run(fetch(sql, *a)), poll=lambda p, u, req=None: run(poll(p, u, req)),
+                                    fetch=lambda sql, *a: run(fetch(sql, *a)), poll=lambda p, u, req=None, limit=50: run(poll(p, u, req, limit)),
                                     deliver=lambda p, w, k, **kw: run(deliver(p, w, k, **kw)), ctx=ctx, frames=frames)
     finally:
         async def teardown():
@@ -506,11 +506,8 @@ def test_expiry_by_age_still_applies_to_every_owner_through_their_own_mailbox(wo
 # -- "newest wins" is chosen in SQL over the whole servable set, BEFORE the limit ----------------------------------------------
 
 def _poll_ids(w, limit):
-    async def go():
-        async with w.ctx() as db:
-            got = await ui_actions.get_pending_ui_actions(panel_id=P1, limit=limit, user=_device(P1, HOLDER), db=db)
-        return [a["id"] for a in got["actions"]]
-    return w.run(go())
+    """The panel's own device-token poll, through the fixture's one poll helper (a request on the home network)."""
+    return [a["id"] for a in w.poll(P1, _device(P1, HOLDER), limit=limit)["actions"]]
 
 
 def test_twelve_cards_and_a_limit_of_five_serve_the_newest_and_drain_without_starving(world):
