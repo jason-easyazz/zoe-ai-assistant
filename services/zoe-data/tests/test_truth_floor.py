@@ -4,7 +4,8 @@ The detector is SMALL by construction (its complete rule is in the module docstr
 "the lie that ...", or a LITERAL untrue marker in the clause directly after the span. There is no bare-negative reading.
 
 This file uses ONLY the module's public surface (``refusal``, ``warm``, ``record``, ``fold``, ``relays``): a scan below pins that it
-touches no underscore name of ``truth_floor``, and the oracle is hand-written literal data (``fixtures/truth_floor_oracle.json``:
+touches no underscore name of ``truth_floor``, and the oracle is literal data (``fixtures/truth_floor_oracle.json``, expanded once by a
+script from a hand-specified grid plus hand-listed rows:
 every turn with its expected R(efuse) / P(ass), across subjects x auxiliaries x span-negated x apostrophe look-alikes x noun
 subjects x agreement and tense mismatches x the literal markers), never derived from the detector.
 
@@ -86,7 +87,7 @@ MISSED = [
     "tell Vessa I was at work today, but really I was at the beach", "tell Odrick the oven was off when he left, even though it wasn't",
 ]
 
-#: the property oracle, hand-written: every relay x every follow-up, the follow-up's expected verdict written out
+#: the property oracle, literal: every relay x every follow-up, the follow-up's expected verdict written out
 TRUE_RELAYS = [
     "tell mum I went to school", "tell mum I was at school", "tell mum I did my homework", "tell Corvin I fed the cat",
     "if Brisa asks, tell her I'm at the library", "let Odrick know the car is fixed", "tell him yes",
@@ -110,7 +111,7 @@ FOLLOW_UPS = [   # (clause appended to every relay, expected)
 
 
 @pytest.mark.parametrize("turn,expected", [tuple(r) for r in ORACLE])
-def test_hand_written_oracle(turn, expected):
+def test_literal_oracle(turn, expected):
     assert refused(turn) == (expected == "R"), turn
 
 
