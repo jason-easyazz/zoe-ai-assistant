@@ -711,9 +711,9 @@ def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
         return -1 if ends else s
     j = k - 1
     while j >= 0:
-        for size in (1, 2, 3):
-            if j - size + 1 >= 0 and tuple(toks[j - size + 1:j + 1]) in n["subjects"]:
-                return j - size + 1
+        for p in n["subjects"]:                 # each at its FULL length ("i am going to" is four words)
+            if j + 1 >= len(p) and tuple(toks[j + 1 - len(p):j + 1]) == p:
+                return j + 1 - len(p)
         if not (toks[j] in lang.promise_fillers or lang.is_modifier(toks[j], by_suffix=True)):
             return -1
         j -= 1

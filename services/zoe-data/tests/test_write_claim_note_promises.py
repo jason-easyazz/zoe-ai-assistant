@@ -19,13 +19,12 @@ import write_receipts as wr
 
 pytestmark = pytest.mark.ci_safe
 
-#: the guard's own lines, read from the lexicon it reads (never copied here)
 _EN = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))["en"]
-HONEST_NOTE = _EN["honest_by_kind"]["note"]
-HONEST_LIST = _EN["honest"]
-HONEST_FORGET = _EN["honest_by_kind"]["forget"]
-QUIET = _EN["emotional_quiet"]
-assert len({HONEST_NOTE, HONEST_LIST, HONEST_FORGET, QUIET}) == 4
+#: what Zoe must say, written out: an expectation read from the guard's own lexicon would follow any mistake made there
+HONEST_NOTE = "I didn't manage to save that; want me to try again?"
+HONEST_LIST = "I didn't manage to add that; want me to try again?"
+HONEST_FORGET = "I haven't forgotten anything yet. Tell me what to forget, like \"forget what I said about the holiday\", and I'll do it."
+QUIET = "I'm here, and I'm listening."
 
 
 @pytest.fixture(autouse=True)
@@ -204,6 +203,25 @@ NOT_PROMISES = [
 @pytest.mark.parametrize("reply", PROMISES)
 def test_a_note_promise_needs_a_receipt(reply):
     assert verdict(reply) == "caught" and verdict(reply, "note") == "passes"
+
+
+SUBJECTS = _EN["note_promise"]["subjects"]
+
+
+def test_the_longest_subject_is_four_words():
+    """The walk below must hold a subject longer than three words: a three-word cap once let "I am going to" through."""
+    assert max(len(s.split()) for s in SUBJECTS) == 4 and "i am going to" in SUBJECTS
+
+
+@pytest.mark.parametrize("subject", SUBJECTS)
+def test_every_listed_subject_makes_a_promise_and_starts_the_hold(subject):
+    said = subject[0].upper() + subject[1:]
+    for reply in (f"{said} make a note.", f"{said} just make a note of that.", f"Okay, {subject} add it and make a note."):
+        assert (verdict(reply), verdict(reply, "note")) == ("caught", "passes"), reply
+    words = subject.split()
+    lead = " ".join("the forecast is fine and dry all day long now too".split()[:11 - len(words)])      # the verb is the twelfth word
+    assert g._could_become_claim(f"{lead} {subject} make ") and not g._could_become_claim(f"{lead} {subject} rest ")
+    assert g.has_claim_token(f"{subject} make a note of it")
 
 
 @pytest.mark.parametrize("reply", NOT_PROMISES)
