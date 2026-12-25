@@ -285,14 +285,12 @@ async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
       * otherwise: ``owner`` is the caller's OWN authenticated identity ("" for a guest), and ``guest_rows`` is True only with
         ADDRESS proof (a unique, fresh registered address). A recent token sighting at an address proves the panel used it, not
         that this caller is the panel, so an address never reaches any member's row but the caller's own."""
-    how = ""
     try:
-        if str((user or {}).get("panel_id") or "").strip() == str(panel_id):
-            how = "credential"                 # an authenticated device token, scoped to exactly this panel (auth.py)
-        elif request is not None:
-            import panel_principal
+        import panel_principal
 
-            how = await panel_principal.request_proof(request, panel_id, db)
+        # the ONLY source of proof: request_proof (the public-tunnel check first, for every kind; a device token's panel_id
+        # counts only through it, never on its own)
+        how = await panel_principal.request_proof(request, panel_id, db, user)
     except Exception:  # noqa: BLE001 - fail closed: the caller's own rows only
         how = ""
     if how == "credential":

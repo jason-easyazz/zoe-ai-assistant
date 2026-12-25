@@ -527,15 +527,25 @@ async def _panel_is_active(db: Any, panel_id: str) -> bool:
     return await _registry_has(db, "SELECT 1 FROM panels WHERE panel_id = ? AND is_active = 1 LIMIT 1", panel_id)
 
 
-async def request_proof(request: Any, panel_id: str, db: Any = None) -> str:
-    """HOW ``request`` proves it is the panel ``panel_id``: ``"credential"`` (its kiosk credential names it - minted from the
-    panel's device token), ``"address"`` (its trusted client address is that panel's alone and recently seen with its token),
-    or ``""`` (not proven). A caller that must not rest on an address (another owner's queued voice row) asks for the
-    credential; ``request_is_this_panel`` accepts either. Never over the Cloudflare tunnel. Never raises."""
+async def request_proof(request: Any, panel_id: str, db: Any = None, user: Optional[Mapping[str, Any]] = None) -> str:
+    """HOW ``request`` proves it is the panel ``panel_id`` - THE one place for every kind of proof, the tunnel check FIRST:
+      * a request that crossed the public (Cloudflare) tunnel proves NOTHING - not a device token, not a kiosk credential, not
+        an address - unless ``ZOE_PANEL_TOKEN_VIA_CF=panel`` explicitly lets a device token count there (its documented escape
+        hatch; the kiosk credential and the address never count over the tunnel);
+      * ``"credential"``: the principal is a verified DEVICE TOKEN scoped to this panel (``user["panel_id"]``, set only by
+        ``auth`` / the relay after verifying it), or the request's kiosk credential names it;
+      * ``"address"``: its trusted client address is that panel's alone and recently seen with its own token;
+      * ``""``: not proven.
+    A caller that must not rest on an address (another owner's queued voice row) asks for the credential. Never raises."""
     try:
         pid = str(panel_id or "").strip()
-        if not pid or request is None or _via_public_tunnel(request):
+        if not pid or request is None:
             return ""
+        token_here = str((user or {}).get("panel_id") or "").strip() == pid
+        if _via_public_tunnel(request):
+            return "credential" if (token_here and device_token_via_cf_is_panel()) else ""
+        if token_here:
+            return "credential"
         kiosk_panel = panel_kiosk_credential.credential_panel_id(request)
         if kiosk_panel and kiosk_panel == pid and await _with_registry(db, _panel_is_active, pid):
             return "credential"

@@ -64,6 +64,15 @@ def KIOSK(panel):
 
 
 ELSEWHERE = _Req("10.20.30.99")      # a LAN caller that merely NAMES the panel id
+_LOCAL = _Req("10.20.30.200")        # an unregistered home-network address: no address proof, no tunnel
+
+
+def VIA_TUNNEL(req):
+    """The same request as it arrives through the public tunnel (the edge adds a header a caller cannot remove)."""
+    out = _Req(req.headers.get("x-real-ip", ""))
+    out.headers = {**req.headers, "cf-ray": "ray-1"}
+    out.cookies = dict(getattr(req, "cookies", {}) or {})
+    return out
 
 
 def KIOSK_CRED(panel):
@@ -168,6 +177,7 @@ def world(monkeypatch):
             await c.close()
 
     async def poll(panel, user, req=None):
+        req = req if req is not None else _LOCAL                  # a request on the home network unless a test names one
         async with ctx() as db:
             return await ui_actions.get_pending_ui_actions(panel_id=panel, limit=50, user=user, db=db, request=req)
 
@@ -177,6 +187,7 @@ def world(monkeypatch):
         await voice_tts._broadcast_skybridge_ui(panel, result, utterance="add milk", turn_key=key, deliver_to=who)
 
     async def ack(action_id, user, panel=None, req=None):
+        req = req if req is not None else _LOCAL
         async with ctx() as db:
             body = {"status": "success", **({"panel_id": panel} if panel else {})}
             return await ui_actions.ack_ui_action(action_id, body, user=user, db=db, request=req)
@@ -1236,7 +1247,8 @@ A, B, C = HOLDER, CHILD, OTHER                       # A signed in at P1; B boun
 
 
 def _make_req(proof):
-    return {"none": ELSEWHERE, "address": KIOSK(P1), "credential": KIOSK_CRED(P1)}[proof]
+    return {"none": ELSEWHERE, "address": KIOSK(P1), "credential": KIOSK_CRED(P1),
+            "address_via_tunnel": VIA_TUNNEL(KIOSK(P1)), "credential_via_tunnel": VIA_TUNNEL(KIOSK_CRED(P1))}[proof]
 
 
 def _make_user(identity):
@@ -1265,6 +1277,8 @@ async def _inv_row(w, owner, panel, kind, key, age_s, marked):
 def _expected(identity, proof, holder_stale, row):
     """The invariant, computed independently of the service: may this caller reach this row?"""
     owner, panel, marked, in_window = row
+    if proof.endswith("_via_tunnel"):
+        proof = "none"                                   # through the public tunnel nothing proves the panel
     authorised = identity in (A, B) or (identity == "guest" and holder_stale)          # C is bound to nothing: 403
     if not authorised or panel != P1:
         return False
@@ -1275,7 +1289,8 @@ def _expected(identity, proof, holder_stale, row):
     return owner == own or (proof == "address" and owner == "guest")
 
 
-_INV_CALLERS = [(i, p, st) for i in ("guest", A, B, C) for p in ("none", "address", "credential") for st in (False, True)]
+_INV_CALLERS = [(i, p, st) for i in ("guest", A, B, C)
+                for p in ("none", "address", "credential", "address_via_tunnel", "credential_via_tunnel") for st in (False, True)]
 
 
 @pytest.mark.parametrize("identity,proof,holder_stale", _INV_CALLERS,
@@ -1471,3 +1486,64 @@ def test_the_throttle_caps_stamps_in_flight(world, monkeypatch):
     assert hits[:50].count(True) == 1                                          # one panel: one stamp per window
     assert in_flight <= panel_principal._SEEN_MAX_TASKS and sum(hits) == in_flight   # never more than the cap in flight
     assert panel_principal.note_credentialed_seen(KIOSK(P1), P1) is False      # no running loop here: nothing started
+
+
+
+# -- the public tunnel proves nothing: not a device token, not a kiosk credential, not an address -----------------------------
+
+_PANEL_TOKEN = {"user_id": "guest", "role": "guest", "panel_id": P1}   # what auth makes of the panel's verified device token
+
+
+def _tunnel_world(w):
+    w.deliver(P1, CHILD, "t1")                                               # another member's marked card, inside the window
+    card = _card_rows(w, P1)[0]["id"]
+    old = w.run(_inv_row(w, HOLDER, P1, "plain", "holder-old", 7200, False))   # the holder's row the poll would expire
+    s_old = w.run(_inv_row(w, HOLDER, P1, "card", "h-card-old", 30, False))
+    w.run(_inv_row(w, HOLDER, P1, "card", "h-card-new", 5, False))
+    return card, old, s_old
+
+
+def test_a_valid_token_through_the_tunnel_gets_nothing_under_the_default(world, monkeypatch):
+    w = world
+    monkeypatch.delenv("ZOE_PANEL_TOKEN_VIA_CF", raising=False)
+    card, old, s_old = _tunnel_world(w)
+    remote = VIA_TUNNEL(_Req("203.0.113.7"))
+    assert w.poll(P1, dict(_PANEL_TOKEN), remote)["actions"] == []          # no marked row, no holder row
+    assert w.ack(card, dict(_PANEL_TOKEN), P1, remote)["status"] == "already_acked"
+    assert _row_status(w, old) == "queued" and _row_status(w, s_old) == "queued"   # nothing expired or superseded
+    local = w.poll(P1, dict(_PANEL_TOKEN), _LOCAL)["actions"]               # the same token at home: the panel
+    assert card in [a["id"] for a in local]
+    assert _row_status(w, old) == "failed" and _row_status(w, s_old) == "skipped"
+
+
+def test_the_escape_hatch_lets_a_token_count_through_the_tunnel_as_documented(world, monkeypatch):
+    w = world
+    monkeypatch.setenv("ZOE_PANEL_TOKEN_VIA_CF", "panel")                    # the operator's explicit escape hatch
+    card, _old, _s = _tunnel_world(w)
+    assert card in [a["id"] for a in w.poll(P1, dict(_PANEL_TOKEN), VIA_TUNNEL(_Req("203.0.113.7")))["actions"]]
+    w.run(_age_session(w, 3600))
+    assert w.poll(P1, GUEST, VIA_TUNNEL(KIOSK_CRED(P1)))["actions"] == []    # it never extends to a kiosk credential ...
+    assert w.poll(P1, GUEST, VIA_TUNNEL(KIOSK(P1)))["actions"] == []         # ... or an address
+    monkeypatch.setenv("ZOE_PANEL_TOKEN_VIA_CF", "panle")                    # anything but the exact word: the default
+    assert w.poll(P1, dict(_PANEL_TOKEN), VIA_TUNNEL(_Req("203.0.113.7")))["actions"] == []
+
+
+def test_scan_poll_scope_takes_its_proof_only_from_request_proof():
+    import ast
+    import inspect
+
+    src = inspect.getsource(ui_actions._poll_scope)
+    tree = ast.parse(src.lstrip())
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "request_proof"]
+    assert len(calls) == 1 and any(isinstance(a, ast.Name) and a.id == "user" for a in calls[0].args)
+    assert ".get(\"panel_id\")" not in src and "'panel_id'" not in src           # no proof from the principal's panel_id alone
+
+
+def test_negative_control_without_the_tunnel_check_the_remote_token_is_served(world, monkeypatch):
+    import panel_principal
+
+    w = world
+    monkeypatch.delenv("ZOE_PANEL_TOKEN_VIA_CF", raising=False)
+    card, _old, _s = _tunnel_world(w)
+    monkeypatch.setattr(panel_principal, "_via_public_tunnel", lambda request: False)   # the check skipped
+    assert card in [a["id"] for a in w.poll(P1, dict(_PANEL_TOKEN), VIA_TUNNEL(_Req("203.0.113.7")))["actions"]]

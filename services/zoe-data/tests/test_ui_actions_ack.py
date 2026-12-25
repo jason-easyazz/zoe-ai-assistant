@@ -66,6 +66,13 @@ def row_user(row):
 DEVICE = {"user_id": "browser-user", "role": "member", "panel_id": "zoe-touch-pi"}   # the panel's own poller
 
 
+class _LocalReq:
+    """A request on the home network (no public-tunnel header): a device token's proof counts only for such a request."""
+    client = type("C", (), {"host": "127.0.0.1"})()
+    headers: dict = {}
+    cookies: dict = {}
+
+
 def _patch(monkeypatch):
     async def allow(*_args, **_kwargs):
         return None
@@ -87,7 +94,7 @@ async def test_a_panel_acks_another_persons_voice_delivery_it_was_served(monkeyp
     DELIVERY ack lands (on the row's own owner, in the ledger too)."""
     _patch(monkeypatch)
     db = _AckDb({"id": "action-1", "user_id": "speaker", "panel_id": "zoe-touch-pi", "status": "queued", "marked_recent": True})
-    result = await ack_ui_action("action-1", {"status": "success", "panel_id": "zoe-touch-pi"}, user=DEVICE, db=db)
+    result = await ack_ui_action("action-1", {"status": "success", "panel_id": "zoe-touch-pi"}, user=DEVICE, db=db, request=_LocalReq())
     assert result == {"status": "ok", "action_id": "action-1", "state": "success"}
     assert len(db.selects) == 2 and len(db.updated) == 1 and len(db.ledger) == 1 and db.commits == 1
 
@@ -98,7 +105,7 @@ async def test_a_panel_cannot_ack_another_persons_row_it_is_not_served(monkeypat
     registered panel user is not served it, so may not ack it - no update, no ledger."""
     _patch(monkeypatch)
     db = _AckDb({"id": "action-1", "user_id": "panel-owner", "panel_id": "zoe-touch-pi", "status": "queued"})
-    result = await ack_ui_action("action-1", {"status": "failed", "panel_id": "zoe-touch-pi"}, user=DEVICE, db=db)
+    result = await ack_ui_action("action-1", {"status": "failed", "panel_id": "zoe-touch-pi"}, user=DEVICE, db=db, request=_LocalReq())
     assert result == {"status": "already_acked", "action_id": "action-1"}
     assert len(db.selects) == 2 and db.updated == [] and db.ledger == [] and db.commits == 0
 
