@@ -1,4 +1,4 @@
-"""An unbacked "I'll make a note" / "Noted." is caught by the write-claim guard (#3157, #3161). Invented words. ``ci_safe``.
+"""An unbacked "I'll make a note" is caught by the write-claim guard (#3157, #3161). Invented words. ``ci_safe``.
 
 The note promise is read by the whole SENTENCE (``write_claim_guard._note_promise``): its mood is decided once, wherever the promise
 sits, and nothing past the phrase itself defers it. ``TABLE``, ``MIRRORS`` and ``TIMES`` are literal data. Its verdicts were written from that rule for the note, and from main's guard for the list claim
@@ -218,14 +218,12 @@ PROMISES = [
     "Okay, I'll make a note to tell Corvin yes.", "I'll make a note to tell Corvin when he asks.",
     "I'll make a note that you don't like olives.", "I'll make a note for later.", "Don't worry I'll make a note.",
     "I'm not sure if it opens early, so I'll make a note.", "I'll definitely make a note.",
-    "Noted.", "noted!", "Noted", "NOTED.",
 ]
 NOT_PROMISES = [
     "I won't make a note.", "I will not make a note of that.", "Maybe I'll make a note.", "Want me to make a note?", "Shall I make a note?",
     "I can make a note if you like.", "Let me know if it opens and I'll make a note.", "I can't add it yet, but if you want, I'll make a note.",
     "When you are ready, I'll make a note.", "I'll make a note of that later.", "I'll probably make a note.",
     "Make a note of the gate code before you leave.", "Let's make a note of it for Saturday.", "I noted that you sound tired.",
-    "Duly noted.", "All noted.", "Noted down.", "Noted, thanks.", "Noted that.", "Okay, noted.", "Noted...", "Noted!!", "Noted?",
     "Noted that the store closes at 5.", "I'll make a list of ideas for you.", "I'll keep that in mind.",
 ]
 
@@ -267,30 +265,16 @@ TRIGGERS = ["what notes have I got?", *(f"{w} notes on the shed?" for w in _EN["
 
 
 @pytest.mark.parametrize("user_text", TRIGGERS)
-@pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll open it and I'll make a note.", "Noted."])
+@pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll open it and I'll make a note."])
 def test_no_user_turn_exempts_the_new_claims(reply, user_text):
     """On a forget request the forget truth wins, and on an emotional turn the claim is dropped for the quiet line, both as for main's
-    own note claims. A bare "Noted." names no kind, so it always gets the save line."""
-    line = HONEST_NOTE
-    if reply != "Noted.":
-        line = {FORGET_TURN: HONEST_FORGET, SAD_TURN: QUIET}.get(user_text, HONEST_NOTE)
-        assert g.guard_text("I've made a note of that.", "member-a", wr.begin(), user_text=user_text) == line     # main's own kind
+    own note claims."""
+    line = {FORGET_TURN: HONEST_FORGET, SAD_TURN: QUIET}.get(user_text, HONEST_NOTE)
+    assert g.guard_text("I've made a note of that.", "member-a", wr.begin(), user_text=user_text) == line     # main's own kind
     started = wr.begin()
     assert g.guard_text(reply, "member-a", started, user_text=user_text) == line
     wr.record("member-a", "note", "row-1", "test")
     assert g.guard_text(reply, "member-a", started, user_text=user_text) == reply
-
-
-def test_noted_on_a_recap_turn_is_backed_by_this_turns_capture_not_an_earlier_one():
-    asked = "did you save that about the shed?"
-    wr.begin()
-    wr.record("member-a", "memory", "", "pending_capture")          # an EARLIER turn's queued capture
-    started = wr.begin()
-    assert g.guard_text("Noted.", "member-a", started, user_text=asked) == HONEST_NOTE
-    wr.record("member-a", "memory", "", "pending_capture")          # this turn's own
-    assert g.guard_text("Noted.", "member-a", started, user_text=asked) == "Noted."
-    done = "I've made a note of that."                              # control: main's kinds never lean on a queued capture here
-    assert g.guard_text(done, "member-a", started, user_text=asked) == HONEST_NOTE
 
 
 @pytest.mark.parametrize("cue", _EN["recap_cues"])
@@ -304,10 +288,22 @@ def test_a_note_saved_earlier_never_backs_a_new_promise_on_a_recap_turn(cue):
     assert g.guard_text(done, "member-a", started, user_text=asked) == done
 
 
-@pytest.mark.parametrize("kind,source", [("memory", "pending_capture"), ("list", "test"), ("note", "test")])
-def test_bare_noted_is_backed_by_any_write_or_by_this_turns_queued_capture(kind, source):
-    """A fact queued for the post-turn capture IS kept, so "I didn't manage to save that" would be the false sentence."""
-    assert verdict("Noted.", kind, source=source) == "passes" and verdict("Noted.") == "caught"
+#: "Noted" is main's business: each sentence with main's verdict (written out), which this change must not alter
+NOTED_AS_ON_MAIN = [
+    ("Noted.", "passes"), ("noted!", "passes"), ("Duly noted.", "passes"), ("Okay, noted.", "passes"),
+    ("I understand, thanks for sharing that, noted.", "passes"),
+    ("Thank you for telling me all about the shed and the gate today, noted.", "passes"),       # past the guard's 12-word cut
+]
+
+
+@pytest.mark.parametrize("reply,mains", NOTED_AS_ON_MAIN)
+def test_noted_is_judged_exactly_as_on_main(reply, mains, tmp_path, monkeypatch):
+    ours = (g.find_claim(reply), verdict(reply))
+    _without_rows(monkeypatch, tmp_path)
+    try:
+        assert ours == (g.find_claim(reply), verdict(reply)) == (None, mains)
+    finally:
+        g._langs.cache_clear()
 
 
 #: what main does with its OWN kinds today (a known gap with its own follow-up): pinned so this change is seen not to touch it
@@ -343,7 +339,7 @@ def _stream(reply: str, cuts) -> str:
     return asyncio.new_event_loop().run_until_complete(run())
 
 
-@pytest.mark.parametrize("sentence", ["I'll make a note of that.", "I will make a note.", "Noted."])
+@pytest.mark.parametrize("sentence", ["I'll make a note of that.", "I will make a note."])
 @pytest.mark.parametrize("on", [False, True])
 def test_the_claims_are_caught_at_every_cut(sentence, on, monkeypatch):
     monkeypatch.setenv("ZOE_FIRST_CLAUSE_RELEASE", "1" if on else "0")
@@ -365,8 +361,7 @@ def test_stream_and_one_shot_agree_on_the_table(on, monkeypatch):
 def _without_rows(monkeypatch, tmp_path):
     """The guard as it is on main: the same code with exactly this change's lexicon rows taken out."""
     data = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))
-    for key in ("note_promise", "bare_claims"):
-        data["en"].pop(key)
+    data["en"].pop("note_promise")
     path = tmp_path / "write_claims.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setattr(g, "DATA_PATH", path)
@@ -398,7 +393,7 @@ ORDINARY = [
     "You could make a note of that on the fridge, or tell Odrick.", "You should keep that in mind, because the shop shuts early.",
     "Most people keep it in mind for a day or two, then they forget.", "She might make a note of it, but I would not count on it.",
     "Let's make a note of it when we plan the garden, shall we?", "I'll keep that in mind, and you can relax.", "Do keep this in mind, the oven runs hot at the back.",
-    "Noted, thanks.", "Noted, thanks for the update about the shed and the gate, I like the plan.", "Duly noted.",
+    "Noted.", "noted!", "Okay, noted.", "I understand, thanks for sharing that, noted.", "Noted, thanks.", "Noted, thanks for the update about the shed and the gate, I like the plan.", "Duly noted.",
     "Noted that the store closes at 5, so an early start helps.", "The recipe noted two eggs, and a pinch of salt.",
     "On a clear night you can see the ridge from the porch if you make a point of looking north.",
     "The best way to have soft bread all week long is to always keep a lid on it.",

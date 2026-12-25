@@ -147,8 +147,7 @@ class _Lang:
     # Whole-phrase claims ("got that noted", "consider it forgotten"): (token tuple, kind) - "any" = any receipt.
     claim_phrases: tuple = ()
     phrase_firsts: frozenset = frozenset()    # their first words: a unit holding one early may become a claim (streaming hold)
-    # The NOTE promise ("I'll make a note") and the bare "Noted.": their own words, read by ``_note_promise`` / ``find_claim`` only.
-    bare_claims: dict = None                  # the EXACT whole sentence (any case, one "." or "!" at most) -> (kind, honest-line kind)
+    # The NOTE promise ("I'll make a note"): its own words, read by ``_note_promise`` only.
     note_promise: dict = None                 # field -> token tuples (``_NOTE_FIELDS``); None = the language has no row
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
@@ -278,8 +277,6 @@ def _langs() -> tuple:
             standing_promises=bool(lex.get("standing_promises")), promise_deferrals=phrases("promise_deferrals"),
             standing_skip_openers=tuple(tuple(p.split()) for p in phrases("standing_skip_openers")),
             claim_phrases=claim_phrases, phrase_firsts=frozenset(p[0] for p, _ in claim_phrases),
-            bare_claims={_phrase(k): (str(v.get("kind") or "any"), str(v.get("honest") or ""))
-                         for k, v in (lex.get("bare_claims") or {}).items() if not str(k).startswith("_")},
             note_promise={f: tuple(tuple(_phrase(x).split()) for x in lex["note_promise"].get(f) or []) for f in _NOTE_FIELDS}
             if lex.get("note_promise") else None,
             removal_kinds={str(k): str(v) for k, v in (lex.get("removal_kinds") or {}).items()},
@@ -321,9 +318,6 @@ class Claim:
     # Every claim in the unit says the write is happening NOW ("Adding milk to your list now", "I'll put it on your calendar right
     # away"): the brain may say that just BEFORE its tool call, so it is judged at the end of the turn, not when it is spoken.
     in_progress: bool = False
-    # The whole unit is a bare acknowledgement ("Noted."): any real write backs it, and so does a memory capture queued for this turn
-    # (the capture keeps it seconds later, so "I didn't manage to save that" would be the false sentence).
-    bare: bool = False
     # The sentence makes a NOTE promise ("I'll make a note"): that note must be saved in THIS turn, whatever the user's words were.
     note_promise: bool = False
 
@@ -456,11 +450,6 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         unit_toks = tokenize(text)
         while unit_toks and unit_toks[0] in lang.discourse:
             unit_toks = unit_toks[1:]
-        bare = (lang.bare_claims or {}).get(_BARE_END_RE.sub("", _fold(sentence or "").strip()))
-        if bare is not None:
-            kind, honest_kind = bare        # exactly "Noted." says it is kept; "Duly noted." / "Noted, thanks." only acknowledge
-            return Claim(kinds=() if kind == "any" else (kind,), lang=lang.code, in_progress=False, bare=True,
-                         honest=(lang.honest_by_kind or {}).get(honest_kind) or _honest_line(() if kind == "any" else (kind,), lang))
         noted = _note_promise(text, lang)
         if noted:
             # "I'll make a note", read apart from the loop below, which it does not touch, and on EVERY turn (``standing`` or not:
@@ -682,7 +671,6 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
 # ── the note promise ("I'll make a note") ──────────────────────────────────────────────────────────────────────────────
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
 _NOTE_FIELDS = ("phrases", "subjects", "adverbs", "joiners", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
-_BARE_END_RE = re.compile(r"[.!]\Z")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
 
 
@@ -1102,11 +1090,9 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
             rs = write_receipts.since(user_id, since, [kind] if kind else None, turn=turn)
             return any(r.source != "pending_capture" and (kind or r.kind not in write_receipts.NOT_A_WRITE) for r in rs)
 
-        if claim.bare and write_receipts.has(user_id, started, "memory", turn=getattr(started, "turn", None)):
-            return True         # "Noted.": a capture queued for THIS turn backs it here too; an earlier turn's capture does not
         return _has() if not kinds else all(_has(kind) for kind in kinds)
     if not kinds:
-        return write_receipts.has(user_id, since, turn=turn) or (claim.bare and write_receipts.has(user_id, since, "memory", turn=turn))
+        return write_receipts.has(user_id, since, turn=turn)
     return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in kinds)
 
 
