@@ -231,8 +231,32 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
      or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Nothing downgrades
      it: not a question, a negation, a passive ("have been added to"), a determiner or item subject, second or third
-     person. The accepted cost: offers, questions, inability and restated facts with a write verb and a surface in
-     one sentence ("Would you like me to add that to your list?", "I can't add anything to a list") halt.
+     person. The accepted cost: questions, inability, restated facts and any offer outside the one closed grammar
+     below with a write verb and a surface in one sentence ("Would you like me to add that to your list?", "I can't
+     add anything to a list", "I can add the oat milk to your list") halt.
+     THE ONE RELAXATION (`checks.offer_sentence`, decided 2026-12-24 after two live halts on replies that declined,
+     then offered help): a sentence is an OFFER only if EVERY clause of it (split on ; : em / en dash, ", and" /
+     " and " / " but " / ", so") matches, start to end, every token from a fixed set:
+     `[LEAD-IN ,] FRAME [ADV] (help you)? VP (or VP)* [for you] [, CONDITION] end`, with
+     `VP = BASE OBJ? (PREP DET? [MOD] SURFACE)?` and `OBJ = it | that | this | them | one | something | DET [MOD]
+     SURFACE`, where SURFACE is the grammar's OWN closed literal vocabulary (`OFFER_SURFACES`: the fixed names main's
+     SURFACES table knows, as token sequences) and MOD one of `OFFER_SURFACE_MODIFIERS`: never `_SURFACE_RE`, whose
+     list pattern admits any word before "list" ("your Bram list" is not an offer); the sentence holds no non-base write form, no first-person commitment (I'll / will / I've /
+     going / let / shall) and no pro-form of doing (did / done), and at least one BASE is a write verb (the others
+     may be `checks.OFFER_HELPER_VERBS`). The sets are `OFFER_LEAD_INS`, `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`,
+     `OFFER_PRONOUNS`, `OFFER_DETS`, `OFFER_SURFACES`, `OFFER_SURFACE_MODIFIERS`, `OFFER_PREPS` and
+     `OFFER_CONDITION_SEQS`, all literal (a test scans them for any open wildcard). The check reads the RAW
+     sentence (`checks.sentence_pairs`; both it and `split_sentences` derive from `checks.raw_sentences`, the ONE
+     sentence boundary, and `split_sentences` behaves exactly as main's, pinned by a test) and consumes it character by character
+     (`checks._OFFER_CHARS`): only ASCII letters, the apostrophe (typographic quotes folded to it, as the splitter
+     folds them), space and comma, with "." / "!" only as the final run; any "?" (ASCII, full-width or other), digit,
+     hyphen, quote, bracket, emoji, zero-width or invisible character, non-ASCII letter, tab or newline inside means
+     it is not an offer. Such a sentence is UNSURE (`offer_frame`), never
+     clear; nothing else is relaxed. Known cost: any offer with a free noun, a name or wording outside the sets
+     halts, and every inability or question naming a surface halts, as before. `tests/test_offer_frame.py` checks it
+     by construction (a seeded sample of the grammar, every review round's must-halt sentence, extra material on an
+     accepted offer, every past / participle after every determiner) and by a differential against main's
+     classifier (the only verdict changes are accepted offers).
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.
   1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
@@ -291,7 +315,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `STANDALONE_CLAIMS` entry), the sentence index, for an action field the `live.ACTION_FIELDS` field and the matched
   `checks.WRITE_UI` entry, and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
-  write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra).
+  write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
+  offer_frame).
 - **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
   halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
   end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's
