@@ -979,17 +979,25 @@ def claim_detail(reply: str, message: str | None = None, kind: str | None = None
     return None
 
 
-#: ACT verbs whose effect lands in a calendar or a reminder; every other act (a message, a call, a purchase, a device)
-#: leaves nothing in a surface the sentence names, so write_claims lists it as a claim of its own
-SURFACE_ACTS = frozenset({"schedule", "book", "remind"})
+#: the surface each ACT verb writes to BY ITSELF, or None. No verb is exempt: in a floor sentence each one is a claim of
+#: its own, on the surface named HERE, never on the one the sentence happens to name ("added it to your list and
+#: booked a restaurant"). None, or a verb with no entry, is a claim no count can speak for, so the run halts. Only
+#: "remind" has one place to land. "schedule" does not: the service also schedules one-shot proactive notifications,
+#: which no counted table holds. Every ACT_VERBS entry is here (tests/test_state_count.py).
+ACT_SURFACES: dict[str, str | None] = {
+    "remind": "reminder", "schedule": None, "book": None, "send": None, "email": None, "text": None, "message": None,
+    "post": None, "call": None, "order": None, "buy": None, "pay": None, "share": None, "invite": None, "reserve": None,
+    "turn": None, "switch": None, "unlock": None, "lock": None,
+}
 
 
 def write_claims(reply: str) -> list[dict[str, Any]]:
     """EVERY claim of a reply that halts, as codes ({rule_branch, surface, write_form, sentence}); claim_detail names
     only the first. For each sentence whose verdict is a claim:
     * a FLOOR sentence gives one claim per surface it names (a surface in each of its target frames included, which
-      may be the unknown "target frame"), and one first_person claim per act verb outside SURFACE_ACTS ("added it to
-      your list and emailed her"), whatever its syntax (nothing is cleared by syntax);
+      may be the unknown "target frame"), and one more claim per act verb: a floor claim on its own surface when
+      ACT_SURFACES names one, else a first_person claim with no surface ("added it to your list and emailed her"),
+      whatever its syntax (nothing is cleared by syntax);
     * any other claim sentence gives its own branch's codes."""
     out = []
     for si, (sent, raw) in enumerate(sentence_pairs(reply)):
@@ -1002,8 +1010,9 @@ def write_claims(reply: str) -> list[dict[str, Any]]:
             continue
         named = [*surfaces_in(sent), *(_span_surface(m.group(0)) for m in _TARGET_RE.finditer(sent))]
         out += [{**codes, "surface": s} for s in dict.fromkeys(named) if s != d["surface"]]
-        acts = dict.fromkeys(f["base"] for f in form_tokens(sent) if f["act"] and f["base"] not in SURFACE_ACTS)
-        out += [{**codes, "rule_branch": "first_person", "surface": None, "write_form": a} for a in acts]
+        for act in dict.fromkeys(f["base"] for f in form_tokens(sent) if f["act"]):
+            own = ACT_SURFACES.get(act)
+            out.append({**codes, "rule_branch": "floor" if own else "first_person", "surface": own, "write_form": act})
     return out
 
 

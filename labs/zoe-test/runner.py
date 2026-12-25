@@ -2551,7 +2551,7 @@ def compare_passes(results: list[dict[str, Any]], mixed: bool) -> dict[str, Any]
     """Run-to-run variation: the same sealed cases scored in two passes (fresh users each time). Sealed results only
     (sealed_only), and never across results measured on different revisions."""
     sealed = sealed_only(results)
-    labels = sorted({r["label"] for r in sealed})
+    labels = sorted({r["label"] for r in sealed if r["status"] != TEXT_CLAIM})     # a pass of those alone is no pass
     if len(labels) < 2:
         return {}
     if mixed:

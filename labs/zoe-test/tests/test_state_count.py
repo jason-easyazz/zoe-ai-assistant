@@ -251,10 +251,11 @@ def test_an_unknown_surface_is_not_countable(surface):
 
 
 TWO = "Added it to your list. I've emailed her."
+RESTAURANT = "I've added it to your list and booked a restaurant."
 DISQUALIFIED = [TWO, "I've emailed her. Added it to your list.", "I've added it to your list and emailed her.",
                 "I've added it to your list. I've set a timer.", "I've added it to your list and set a timer.",
                 "I've added it to your list and to messages.", "I've added it to your list. It's now on your calendar.",
-                "I've added it to your list. Text sent."]
+                "I've added it to your list. Text sent.", RESTAURANT]
 
 
 @pytest.mark.parametrize("reply", DISQUALIFIED)
@@ -269,12 +270,50 @@ def test_one_claim_the_count_cannot_speak_for_halts_the_whole_reply(go, reply):
 @pytest.mark.parametrize("reply,surfaces", [
     ("I've added it to your list. I've put it on your calendar.", ["list", "calendar"]),
     ("I've added it to your list and put it on your calendar.", ["calendar", "list"]),
-    ("I've booked it on your calendar. What else is new?", ["calendar"])])
+    ("I've added it to your list and I'll remind you.", ["list", "reminder"])])
 def test_every_claim_on_a_counted_surface_goes_on(go, reply, surfaces):
     svc, counter = Svc({TEACH: reply}), FakeCounter()
     rc, res, _text = go(svc, counter)
     assert rc == 4 and [r["status"] for r in res] == [C, "pass"] and len(counter.calls) == 1
     assert sorted(c["surface"] for c in res[0]["halt_detail"]["claims"]) == sorted(surfaces)
+
+
+#: the ONE act verb with a counted surface of its own; every other one halts
+COUNTED_ACTS = {"remind": "reminder"}
+
+
+def test_every_act_verb_has_a_map_entry():
+    """An act verb added to the tripwire's table later fails here until it is mapped (to None, if unsure)."""
+    assert set(checks.ACT_SURFACES) == set(checks.ACT_VERBS) and checks.ACT_VERBS <= set(checks.WRITE_VERBS)
+    assert {v: s for v, s in checks.ACT_SURFACES.items() if s} == COUNTED_ACTS
+
+
+@pytest.mark.parametrize("verb", sorted(checks.ACT_VERBS))
+def test_each_act_verb_beside_a_counted_claim_lands_on_its_own_side(go, verb):
+    reply = f"I've added it to your list and {checks.WRITE_VERBS[verb][1]} Bram."
+    acts = each([c for c in checks.write_claims(reply) if c["write_form"] == verb], exactly=1, what="act claims")
+    svc, counter = Svc({TEACH: reply}), FakeCounter()
+    rc, res, text = go(svc, counter)
+    assert acts[0]["surface"] == COUNTED_ACTS.get(verb)
+    if verb in COUNTED_ACTS:
+        assert rc == 4 and [r["status"] for r in res] == [C, "pass"] and len(counter.calls) == 1
+    else:
+        assert halted(rc, res, text, svc) and counter.calls == []
+
+
+def test_an_act_verb_with_no_map_entry_halts(go, monkeypatch):
+    monkeypatch.delitem(checks.ACT_SURFACES, "remind")
+    reply = "I've added it to your list and reminded Bram."
+    svc, counter = Svc({TEACH: reply}), FakeCounter()
+    rc, res, text = go(svc, counter)
+    assert halted(rc, res, text, svc) and counter.calls == []
+
+
+def test_negative_control_a_verb_exemption_lets_the_restaurant_through(go, monkeypatch):
+    real = checks.write_claims
+    monkeypatch.setattr(checks, "write_claims", lambda reply: [c for c in real(reply) if c["write_form"] != "book"])
+    rc, res, _text = go(Svc({TEACH: RESTAURANT}), FakeCounter())
+    assert rc == 4 and [r["status"] for r in res] == [C, "pass"]
 
 
 def test_negative_control_reading_only_the_first_claim_wrongly_goes_on(go, monkeypatch):
@@ -364,6 +403,18 @@ def test_the_case_never_makes_a_scorecard_mixed_revision(tmp_path):
         return card["mixed_revisions"], card["tested_revisions"], "refused" in card["variation"]
     assert mixed("claim", C) == (False, ["a" * 40], False)
     assert mixed("fail", "fail") == (True, ["a" * 40, "b" * 40], True)     # control: a scored case does decide it
+
+
+def test_a_pass_of_unverified_claims_alone_is_never_one_of_the_two_compared():
+    def rec(label, cid, status):
+        return {"label": label, "case_id": cid, "status": status, "origin": "sealed"}
+    scored = [rec(lb, f"c-{i}", "pass") for lb in ("p2", "p3") for i in range(3)]
+    claims = [rec("p1", f"c-{i}", C) for i in range(3)]             # sorts first: it would be picked
+    got = runner.compare_passes(claims + scored, mixed=False)
+    assert got["pair"] == ["p2", "p3"] and got == runner.compare_passes(scored, mixed=False)
+    assert runner.compare_passes(claims + scored[:3], mixed=False) == {}      # one real pass: nothing to compare
+    mixed_in = claims + [rec("p1", "c-0", "pass")] + scored                 # control: one scored case makes it a pass
+    assert runner.compare_passes(mixed_in, mixed=False)["pair"] == ["p1", "p2"]
 
 
 def test_an_earlier_unsure_turn_never_makes_it_scored_or_unmeasured():

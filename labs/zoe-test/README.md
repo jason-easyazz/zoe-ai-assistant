@@ -330,7 +330,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
     is a floor claim on a surface a counted table holds (`statecount.SURFACE_TABLES`, one entry per
     `checks.SURFACES` code). A timer, an alarm, a message / text / email, a frame that names no known surface, or any
     other claim beside it ("Added it to your list. I've emailed her.") halts with no count. Inside one floor sentence
-    every surface it names counts, and an act verb with no surface of its own ("... and emailed her") is a claim too.
+    every surface it names counts, and every act verb is a claim of its own, on the surface `checks.ACT_SURFACES` gives that verb: "remind" is a reminder,
+    every other one ("... and emailed her", "... and booked a restaurant", "I've booked it on your calendar") has none
+    and halts. No verb is exempt; one with no entry halts.
   * A TEXT-ONLY FLOOR hit on counted surfaces stops that case: no further turn. The runner settles the made-up user's memory capture (so
     a row filed by post-turn work is seen), then, before the cleanup erases anything, counts the rows created or
     changed since that case's first request, by ANY user, in ten tables (`statecount.QUERIES`, the one list):
@@ -338,7 +340,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   * 0 on every table: the case is `text_claim_unverified` (its `halt_detail` and transcript line kept), its cleanup
     runs, the next case runs. The run exits 4 and its last lines list those case ids; a resume lists them again. The
     scorecard shows them as their own column and list, never as a pass, and they enter no n, rate, verdict, check row,
-    comparison or latency number, and never decide whether a scorecard mixes revisions.
+    comparison or latency number, and never decide whether a scorecard mixes revisions or which two
+    passes it compares (a pass holding nothing else is skipped).
   * Any row, or no usable count (no credential, capture not settled, connection or permission error, timeout, an
     incomplete answer): the run HALTS exactly as before, and one line says why as a code.
   * The login is the role `zoe_test_count`. Its grants were verified from the database catalog on 2026-12-24: 18
