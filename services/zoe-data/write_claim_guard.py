@@ -1108,6 +1108,8 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
             rs = write_receipts.since(user_id, since, [kind] if kind else None, turn=turn)
             return any(r.source != "pending_capture" and (kind or r.kind not in write_receipts.NOT_A_WRITE) for r in rs)
 
+        if claim.bare and write_receipts.has(user_id, started, "memory", turn=getattr(started, "turn", None)):
+            return True         # "Noted.": a capture queued for THIS turn backs it here too; an earlier turn's capture does not
         return _has() if not kinds else all(_has(kind) for kind in kinds)
     if not kinds:
         return write_receipts.has(user_id, since, turn=turn) or (claim.bare and write_receipts.has(user_id, since, "memory", turn=turn))

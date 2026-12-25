@@ -182,6 +182,18 @@ def test_no_user_turn_exempts_the_new_claims(reply, user_text):
     assert g.guard_text(reply, "member-a", started, user_text=user_text) == reply
 
 
+def test_noted_on_a_recap_turn_is_backed_by_this_turns_capture_not_an_earlier_one():
+    asked = "did you save that about the shed?"
+    wr.begin()
+    wr.record("member-a", "memory", "", "pending_capture")          # an EARLIER turn's queued capture
+    started = wr.begin()
+    assert g.guard_text("Noted.", "member-a", started, user_text=asked) == HONEST_NOTE
+    wr.record("member-a", "memory", "", "pending_capture")          # this turn's own
+    assert g.guard_text("Noted.", "member-a", started, user_text=asked) == "Noted."
+    done = "I've made a note of that."                              # control: main's kinds never lean on a queued capture here
+    assert g.guard_text(done, "member-a", started, user_text=asked) == HONEST_NOTE
+
+
 @pytest.mark.parametrize("cue", _EN["recap_cues"])
 def test_a_note_saved_earlier_never_backs_a_new_promise_on_a_recap_turn(cue):
     asked = f"{cue} the note about the shed?"
