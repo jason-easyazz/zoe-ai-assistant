@@ -286,29 +286,8 @@ async def test_guest_cannot_pull_pending_for_other_users_panel(monkeypatch):
     assert db.commits == 0
 
 
-@pytest.mark.asyncio
-async def test_guest_pending_never_serves_stale_owner_queue(monkeypatch):
-    """When a guest polls a panel whose non-guest owner is stale (allowed through
-    for reclaim, but the row is not yet rebound), the pending read must serve the
-    GUEST queue — never the real owner's queued actions."""
-    monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
-    db = _PanelSessionDb(session_owner={"user_id": "jason", "owner_stale": True})
-
-    result = await ui_actions.get_pending_ui_actions(
-        panel_id="zoe-touch-pi",
-        limit=10,
-        user=GUEST,
-        db=db,
-    )
-
-    assert result == {"actions": [], "count": 0}
-    # A bare guest that does not PROVE it is the panel reads nothing and changes nothing - not the owner's queue, and not the
-    # shared guest mailbox either (ui_actions._poll_scope; the proven panel's reads are pinned on PostgreSQL in
-    # test_voice_panel_delivery_postgres.py's truth table).
-    ui_action_writes = [(sql, params) for sql, params in db.writes if "ui_actions" in sql]
-    assert ui_action_writes == []
-    selects = [p for sql, p in db.selects if "FROM ui_actions" in sql] if hasattr(db, "selects") else []
-    assert all("jason" not in p for p in selects)
+# What a guest's poll of a panel with a STALE owner is served is a question for the database, so it is pinned on PostgreSQL:
+# test_voice_panel_delivery_postgres.py::test_a_guest_poll_never_serves_the_stale_owners_queue (with its negative control).
 
 
 # ── enqueue protections (POST /actions) ───────────────────────────────────────

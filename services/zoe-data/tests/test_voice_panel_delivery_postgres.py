@@ -1344,6 +1344,40 @@ def _row_status(w, rid):
     return w.fetch("SELECT status FROM ui_actions WHERE id = $1", rid)[0]["status"]
 
 
+# -- a guest polling a panel whose signed-in member has gone stale (allowed, so the kiosk can reclaim it) ---------------------
+
+_GUEST_REQS = {"unproven": lambda: ELSEWHERE, "address": lambda: KIOSK(P1), "credential": lambda: KIOSK_CRED(P1)}
+
+
+def _stale_owner_world(w):
+    """HOLDER's sign-in at P1 is stale and their ordinary row is still queued; one guest row is addressed to the panel."""
+    w.run(_age_session(w, 3600))
+    return w.run(_inv_row(w, HOLDER, P1, "plain", "owners-row", 5, False)), w.run(_inv_row(w, "guest", P1, "plain", "guest-row", 5, False))
+
+
+@pytest.mark.parametrize("proof", sorted(_GUEST_REQS))
+def test_a_guest_poll_never_serves_the_stale_owners_queue(world, proof):
+    w = world
+    owners, guests = _stale_owner_world(w)
+    got = [a["id"] for a in w.poll(P1, GUEST, _GUEST_REQS[proof]())["actions"]]
+    assert got == ([] if proof == "unproven" else [guests])               # the guest row with proof; never the owner's
+    assert _row_status(w, owners) == "queued"
+    assert owners in [a["id"] for a in w.poll(P1, _MEMBER(HOLDER), ELSEWHERE)["actions"]]   # the row WAS servable: to its owner
+
+
+@pytest.mark.parametrize("proof", sorted(_GUEST_REQS))
+def test_negative_control_without_the_ownership_predicate_the_stale_owners_row_is_served(world, monkeypatch, proof):
+    """The same guest poll through the real route with the ownership condition removed from its predicate (same parameters)."""
+    w = world
+    owners, _guests = _stale_owner_world(w)
+
+    def panel_only(credential):
+        unused = ["text", "boolean"] + (["text", "int"] if credential else [])
+        return "panel_id = ? AND " + " AND ".join(f"CAST(? AS {t}) IS NOT NULL" for t in unused)
+    monkeypatch.setattr(ui_actions, "served_to_poll_sql", panel_only)
+    assert owners in [a["id"] for a in w.poll(P1, GUEST, _GUEST_REQS[proof]())["actions"]]
+
+
 def test_named_a_different_bound_member_at_the_panel_address_reaches_none_of_the_holders_rows(world):
     """B, bound to the panel, polls from its fresh unique registered address while A is signed in there: none of A's rows -
     marked or not, inside or outside the window - is read, acknowledged, expired or superseded by B."""
