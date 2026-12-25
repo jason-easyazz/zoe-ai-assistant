@@ -24,7 +24,7 @@ class _Cursor:
 
 
 class _AckDb:
-    """The ack's two lookups: the row's OWNER, else what this panel's poll may be SERVED (ui_orchestrator.served_to_poll_sql)."""
+    """The ack's lookups: the row's OWNER (a member's own sign-in only), else what this panel's poll may be SERVED (ui_orchestrator.served_to_poll_sql)."""
 
     def __init__(self, row, panel_owner="browser-user"):
         self.row, self.panel_owner = row, panel_owner
@@ -38,9 +38,10 @@ class _AckDb:
         if "FROM ui_actions" in u:
             self.selects.append((u, params))
             row = self.row
-            if "_voice_panel" in u:   # (id, id, panel, mailbox, panel, window)
-                assert params[2] == params[4] == "zoe-touch-pi" and params[3] == self.panel_owner and params[5] == 120
-                ok = row["panel_id"] == params[2] and (row["user_id"] == params[3] or row.get("marked_recent"))
+            if "_voice_panel" in u:   # (id, id, panel, own identity, guest rows, panel, window)
+                # a device token is the device, not the member it may be bound to: it owns nothing
+                assert params[2:] == ("zoe-touch-pi", "", True, "zoe-touch-pi", 120)
+                ok = row["panel_id"] == params[2] and (row["user_id"] == "guest" or row.get("marked_recent"))
                 return _Cursor(row if ok else None)
             assert "EXISTS" not in u and params == ("action-1", "action-1", "browser-user")
             return _Cursor(row if row["user_id"] == params[2] else None)
@@ -96,7 +97,7 @@ async def test_a_panel_acks_another_persons_voice_delivery_it_was_served(monkeyp
     db = _AckDb({"id": "action-1", "user_id": "speaker", "panel_id": "zoe-touch-pi", "status": "queued", "marked_recent": True})
     result = await ack_ui_action("action-1", {"status": "success", "panel_id": "zoe-touch-pi"}, user=DEVICE, db=db, request=_LocalReq())
     assert result == {"status": "ok", "action_id": "action-1", "state": "success"}
-    assert len(db.selects) == 2 and len(db.updated) == 1 and len(db.ledger) == 1 and db.commits == 1
+    assert len(db.selects) == 1 and len(db.updated) == 1 and len(db.ledger) == 1 and db.commits == 1
 
 
 @pytest.mark.asyncio
@@ -107,7 +108,7 @@ async def test_a_panel_cannot_ack_another_persons_row_it_is_not_served(monkeypat
     db = _AckDb({"id": "action-1", "user_id": "panel-owner", "panel_id": "zoe-touch-pi", "status": "queued"})
     result = await ack_ui_action("action-1", {"status": "failed", "panel_id": "zoe-touch-pi"}, user=DEVICE, db=db, request=_LocalReq())
     assert result == {"status": "already_acked", "action_id": "action-1"}
-    assert len(db.selects) == 2 and db.updated == [] and db.ledger == [] and db.commits == 0
+    assert len(db.selects) == 1 and db.updated == [] and db.ledger == [] and db.commits == 0
 
 
 @pytest.mark.asyncio

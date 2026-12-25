@@ -1221,7 +1221,7 @@ async def lifespan(app: FastAPI):
     try:  # which active panels have a registered address at all (codes only; panel_principal's address proof needs one)
         import panel_principal as _pp_start
 
-        await _pp_start.log_registered_addresses()
+        _pp_start.start_registered_address_report()   # background, bounded; never awaited
     except Exception as _pp_exc:  # noqa: BLE001 - a report line never blocks startup
         logger.warning("panel address report (non-fatal): %s", type(_pp_exc).__name__)
     try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.

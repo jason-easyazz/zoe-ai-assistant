@@ -207,7 +207,8 @@ def world(monkeypatch):
 
 
 def _device(panel, user):
-    return {"user_id": user, "role": "member", "panel_id": panel}       # the panel's own device-token poller
+    """The panel's own device token in its ROLLBACK shape (bound to a member): still the DEVICE, so it owns no member's rows."""
+    return {"user_id": user, "role": "member", "panel_id": panel}
 
 
 def _card_rows(w, panel):
@@ -221,7 +222,7 @@ def test_a_recognised_speakers_delivery_is_theirs_marked_for_the_panel_and_serve
     rows = w.fetch("SELECT user_id, panel_id, payload::jsonb->>'_voice_panel' AS mark FROM ui_actions ORDER BY created_at")
     assert [(r["user_id"], r["panel_id"], r["mark"]) for r in rows] == [(CHILD, P1, P1), (CHILD, P1, P1)]   # nav + card
     assert all(HOLDER != r["user_id"] for r in rows)
-    got = w.poll(P1, _device(P1, HOLDER))                  # the holder-owned panel's poll serves it (the card is still queued)
+    got = w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))                  # the holder-owned panel's poll serves it (the card is still queued)
     assert [a["action_type"] for a in got["actions"]] == ["show_card"] and got["count"] == 1, got
     assert "_voice_panel" not in got["actions"][0]["payload"]          # the routing mark never reaches the page
 
@@ -230,7 +231,7 @@ def test_the_holders_own_mailbox_still_comes_back(world):
     w = world
     w.deliver(P1, HOLDER, "own")
     w.run(_enqueue_plain(w, HOLDER, P1, "plain-1"))                    # a non-voice action in the holder's mailbox
-    got = w.poll(P1, _device(P1, HOLDER))
+    got = w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))
     assert sorted(a["action_type"] for a in got["actions"]) == ["panel_announce", "show_card"], got
 
 
@@ -243,7 +244,13 @@ async def _enqueue_plain(w, user, panel, key):
 def test_a_row_marked_for_one_panel_is_never_served_to_another(world):
     w = world
     w.deliver(P1, CHILD, "t1")
-    assert w.poll(P2, _device(P2, CHILD))["actions"] == []             # not even to the speaker's poll of ANOTHER panel
+
+    async def bind_child_to_p2():
+        async with w.ctx() as db:
+            await db.execute("INSERT INTO panel_user_bindings (panel_id, user_id) VALUES (?, ?)", (P2, CHILD))
+            await db.commit()
+    w.run(bind_child_to_p2())
+    assert w.poll(P2, _MEMBER(CHILD), KIOSK_CRED(P2))["actions"] == []  # not even to the speaker's own poll of ANOTHER panel
     assert w.poll(P2, _device(P2, HOLDER))["actions"] == []
 
 
@@ -255,7 +262,7 @@ def test_two_peoples_cards_the_screen_shows_the_newest_and_neither_row_is_writte
     assert [(r["user_id"], r["status"]) for r in rows] == [(CHILD, "queued"), (HOLDER, "queued")]   # no cross-owner write
     w.deliver(P2, CHILD, "other-panel")                                # another panel's card is not touched by P1's
     assert [r["status"] for r in _card_rows(w, P2)] == ["queued"]
-    got = w.poll(P1, _device(P1, HOLDER))
+    got = w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))
     assert [a["payload"]["data"]["summary"] for a in got["actions"] if a["action_type"] == "show_card"] == ["Second."]
     assert [(r["user_id"], r["status"]) for r in _card_rows(w, P1)] == [(CHILD, "queued"), (HOLDER, "queued")]   # still
 
@@ -277,7 +284,7 @@ def test_the_poll_supersede_works_within_one_owner(world):
 
     w.run(raw(HOLDER, "a", "Older.", 30))
     w.run(raw(HOLDER, "b", "Newer.", 5))
-    got = w.poll(P1, _device(P1, HOLDER))
+    got = w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))
     assert [a["payload"]["data"]["summary"] for a in got["actions"]] == ["Newer."], got
     assert [r["status"] for r in _card_rows(w, P1)] == ["skipped", "queued"]           # same owner: superseded, as today
 
@@ -287,9 +294,9 @@ def test_another_persons_marked_row_is_served_only_inside_the_reload_window(worl
     w = world
     w.deliver(P1, CHILD, "t1")
     w.run(_age_rows(w, 600))                                             # ten minutes later, still queued
-    assert w.poll(P1, _device(P1, HOLDER))["actions"] == []              # the holder's screen no longer drains it
+    assert w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))["actions"] == []              # the holder's screen no longer drains it
     w.run(_sign_in(w, P1, CHILD))                                        # control: the row's own owner holds the panel now
-    assert [a["action_type"] for a in w.poll(P1, _device(P1, CHILD))["actions"]] == ["show_card"]   # their mailbox still does
+    assert [a["action_type"] for a in w.poll(P1, _MEMBER(CHILD), KIOSK_CRED(P1))["actions"]] == ["show_card"]   # their mailbox still does
 
 
 async def _sign_in(w, panel, user):
@@ -378,9 +385,9 @@ def test_a_guest_poll_acks_the_speakers_card_and_it_is_gone_for_every_poller(wor
     assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "already_acked", "action_id": card}   # nor its ack
     assert w.ack(card, GUEST, P1, KIOSK_CRED(P1)) == {"status": "ok", "action_id": card, "state": "success"}
     assert _status(w, card) == "success"
-    assert w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"] == [] and w.poll(P1, _device(P1, HOLDER))["actions"] == []
+    assert w.poll(P1, GUEST, KIOSK_CRED(P1))["actions"] == [] and w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))["actions"] == []
     w.run(_sign_in(w, P1, CHILD))
-    assert w.poll(P1, _device(P1, CHILD))["actions"] == []             # gone for its own owner too
+    assert w.poll(P1, _MEMBER(CHILD), KIOSK_CRED(P1))["actions"] == []             # gone for its own owner too
 
 
 def test_outside_the_window_a_guest_is_neither_served_nor_may_ack_but_the_owner_may(world):
@@ -478,13 +485,13 @@ def test_a_new_speakers_row_never_changes_an_older_row_of_the_panel_owner(world,
     a_old = w.run(_raw(w, HOLDER, kind, "a-old", 600, marked=True))     # A (the panel's mailbox): queued, older than the window
     b_new = w.run(_raw(w, CHILD, kind, "b-new", 5, marked=True))        # B: a recent voice delivery marked for this panel
     before = _row(w, a_old)
-    got = w.poll(P1, _device(P1, HOLDER))["actions"]
+    got = w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))["actions"]
     assert [a["id"] for a in got] == [b_new], got                        # the screen gets B's - only the newest of that kind
     assert a_old not in [a["id"] for a in got]
     assert _row(w, a_old) == before                                      # A's row: byte-identical (status, every timestamp)
     assert _row(w, b_new)["status"] == "queued"
-    assert w.ack(b_new, _device(P1, HOLDER), P1)["status"] == "ok"       # the screen showed B's
-    again = w.poll(P1, _device(P1, HOLDER))["actions"]
+    assert w.ack(b_new, _MEMBER(HOLDER), P1, KIOSK_CRED(P1))["status"] == "ok"       # the screen showed B's
+    again = w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))["actions"]
     assert [a["id"] for a in again] == [a_old], again                    # A's own card is still served to A's mailbox
     assert _row(w, a_old) == before
 
@@ -494,11 +501,11 @@ def test_expiry_by_age_still_applies_to_every_owner_through_their_own_mailbox(wo
     a_stale = w.run(_raw(w, HOLDER, "skybridge", "a-stale", 7200, marked=False))
     b_stale = w.run(_raw(w, CHILD, "skybridge", "b-stale", 7200, marked=True))
     b_before = _row(w, b_stale)
-    assert w.poll(P1, _device(P1, HOLDER))["actions"] == []
+    assert w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1))["actions"] == []
     assert _row(w, a_stale)["status"] == "failed" and _row(w, a_stale)["error_code"] == "stale"   # A's: expired by A's poll
     assert _row(w, b_stale) == b_before                                                          # B's: not A's poll's to change
     w.run(_sign_in(w, P1, CHILD))
-    assert w.poll(P1, _device(P1, CHILD))["actions"] == []
+    assert w.poll(P1, _MEMBER(CHILD), KIOSK_CRED(P1))["actions"] == []
     assert _row(w, b_stale)["status"] == "failed"                                                # B's: expired by B's own poll
 
 
@@ -506,8 +513,8 @@ def test_expiry_by_age_still_applies_to_every_owner_through_their_own_mailbox(wo
 # -- "newest wins" is chosen in SQL over the whole servable set, BEFORE the limit ----------------------------------------------
 
 def _poll_ids(w, limit):
-    """The panel's own device-token poll, through the fixture's one poll helper (a request on the home network)."""
-    return [a["id"] for a in w.poll(P1, _device(P1, HOLDER), limit=limit)["actions"]]
+    """The signed-in member's own session at the panel's kiosk (with its credential), through the fixture's one poll helper."""
+    return [a["id"] for a in w.poll(P1, _MEMBER(HOLDER), KIOSK_CRED(P1), limit=limit)["actions"]]
 
 
 def test_twelve_cards_and_a_limit_of_five_serve_the_newest_and_drain_without_starving(world):
@@ -518,7 +525,7 @@ def test_twelve_cards_and_a_limit_of_five_serve_the_newest_and_drain_without_sta
     while (ids := _poll_ids(w, 5)) and len(served) < 20:                 # each poll shows the newest; the screen acks it
         assert len(ids) == 1, ids
         served.append(ids[0])
-        assert w.ack(ids[0], _device(P1, HOLDER), P1)["status"] == "ok"
+        assert w.ack(ids[0], _MEMBER(HOLDER), P1, KIOSK_CRED(P1))["status"] == "ok"
     # B first (newest, beyond any oldest-first window of 5); then A's own newest. A's ten older cards were superseded by A's
     # OWN newest at the first poll (same owner, as today) - B never wrote to any of them.
     assert served == [b_card, a_cards[-1]], served
@@ -577,7 +584,7 @@ def test_twelve_peoples_cards_with_a_limit_of_five_drain_newest_first_and_none_s
     while (ids := _poll_ids(w, 5)) and len(served) < 20:
         assert len(ids) == 1, ids
         served.append(ids[0])
-        assert w.ack(ids[0], _device(P1, HOLDER), P1)["status"] == "ok"
+        assert w.ack(ids[0], _MEMBER(HOLDER), P1, KIOSK_CRED(P1))["status"] == "ok"
     assert served == [b_card] + others[::-1], served                     # B, then each other member's, newest to oldest
     assert {r["status"] for r in w.fetch("SELECT status FROM ui_actions")} == {"success"}   # all twelve shown, none skipped
 
@@ -683,8 +690,9 @@ _MEMBER = lambda uid: {"user_id": uid, "role": "member"}               # noqa: E
 
 #            caller            -> (user, request, owner_state, rows it may READ, rows it may ACK)
 _MATRIX = {
-    "panel_device_token":   (lambda: _device(P1, HOLDER), None, "fresh", {"own", "marked_in", "guest_p1"},
-                             {"own", "marked_in", "guest_p1"}),
+    # the panel's device token is the DEVICE: rows addressed to the panel, never a member's ordinary row (either token shape)
+    "panel_device_token":   (lambda: dict(_PANEL_TOKEN), None, "fresh", {"marked_in", "guest_p1"}, {"marked_in", "guest_p1"}),
+    "panel_device_token_bound": (lambda: _device(P1, HOLDER), None, "fresh", {"marked_in", "guest_p1"}, {"marked_in", "guest_p1"}),
     # the kiosk proven by its ADDRESS only: the rows addressed to the panel, never another person's marked row
     "panel_kiosk_member":   (lambda: _MEMBER(HOLDER), lambda: KIOSK(P1), "fresh", {"own", "guest_p1"}, {"own", "guest_p1"}),
     "panel_kiosk_guest":    (lambda: GUEST, lambda: KIOSK(P1), "stale", {"guest_p1"}, {"guest_p1"}),
@@ -693,6 +701,10 @@ _MATRIX = {
                                 {"own", "marked_in", "guest_p1"}),
     "panel_kiosk_cred_guest":  (lambda: GUEST, lambda: KIOSK_CRED(P1), "stale", {"marked_in", "guest_p1"},
                                 {"marked_in", "guest_p1"}),
+    # ANOTHER bound member with the kiosk credential while HOLDER is signed in: its own rows, never HOLDER's ("own")
+    "panel_kiosk_cred_other_member": (lambda: _MEMBER(CHILD), lambda: KIOSK_CRED(P1), "fresh",
+                                      {"other_plain", "marked_in", "marked_out", "guest_p1"},
+                                      {"other_plain", "marked_in", "marked_out", "guest_p1"}),
     "member_owner_phone":   (lambda: _MEMBER(HOLDER), lambda: ELSEWHERE, "fresh", {"own"}, {"own"}),
     "other_bound_member":   (lambda: _MEMBER(CHILD), lambda: ELSEWHERE, "fresh", {"other_plain", "marked_in", "marked_out"},
                              {"other_plain", "marked_in", "marked_out"}),
@@ -809,15 +821,20 @@ async def _old_selects(w, row_id, panel, owner):
         return (await cur.fetchone()) is not None
 
 
+async def _old_mailbox(w, user):
+    """The REMOVED choice, written out for the negative controls: the panel-session holder's mailbox, picked on the caller's
+    behalf (a guest forced to the shared guest one)."""
+    async with w.ctx() as db:
+        cur = await db.execute("SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1", (P1,))
+        row = await cur.fetchone()
+    holder = row["user_id"] if row else user["user_id"]
+    return "guest" if user["user_id"] == "guest" else holder
+
+
 def test_negative_control_blocker_1_the_old_mailbox_choice_lets_a_bound_member_ack_the_signed_in_members_row(world):
     w = world
     ids = _seed_matrix(w)
-
-    async def old_mailbox_for(user):
-        async with w.ctx() as db:
-            return await ui_actions._poll_mailbox(db, user, P1)          # the old choice: the panel session's user
-
-    mailbox = w.run(old_mailbox_for(_MEMBER(CHILD)))
+    mailbox = w.run(_old_mailbox(w, _MEMBER(CHILD)))
     assert mailbox == HOLDER                                             # chosen ON CHILD'S BEHALF
     assert w.run(_old_selects(w, ids["own"], P1, mailbox))               # old rule: CHILD reaches HOLDER's row ...
     assert w.ack(ids["own"], _MEMBER(CHILD), P1, ELSEWHERE)["status"] == "already_acked"   # ... the new rule refuses it
@@ -827,12 +844,7 @@ def test_negative_control_blocker_2_the_old_guest_mailbox_serves_an_unproven_gue
     w = world
     w.run(_age_session(w, 3600))
     ids = _seed_matrix(w)
-
-    async def old_mailbox_for(user):
-        async with w.ctx() as db:
-            return await ui_actions._poll_mailbox(db, user, P1)          # the old choice for a guest: the shared "guest"
-
-    mailbox = w.run(old_mailbox_for(GUEST))
+    mailbox = w.run(_old_mailbox(w, GUEST))                              # the old choice for a guest: the shared "guest"
     assert mailbox == "guest"
     assert w.run(_old_selects(w, ids["guest_p1"], P1, mailbox))          # old rule: any guest naming P1 drains it ...
     assert ids["guest_p1"] not in _read(w, GUEST, ELSEWHERE)             # ... the new rule serves it nothing
@@ -1225,9 +1237,8 @@ def test_negative_control_address_proof_serving_a_marked_row_is_what_the_matrix_
 
     async def with_branch(credential):
         async with w.ctx() as db:
-            mailbox = await ui_actions._poll_mailbox(db, GUEST, P1)
             cur = await db.execute("SELECT id FROM ui_actions WHERE " + ui_orchestrator.served_to_poll_sql(credential),
-                                   ui_orchestrator.served_to_poll_params(P1, mailbox if credential else "", credential, True))
+                                   ui_orchestrator.served_to_poll_params(P1, "", credential, True))
             return {r["id"] for r in await cur.fetchall()}
 
     assert ids["marked_in"] in w.run(with_branch(True))                        # old: address == credential -> served
@@ -1236,9 +1247,9 @@ def test_negative_control_address_proof_serving_a_marked_row_is_what_the_matrix_
 
 
 
-# -- THE invariant, five rounds on: for a caller WITHOUT credential proof, every row it may read / ack / expire / supersede is
-# its OWN identity's row for that panel, or (with address proof) a guest row addressed to that panel. With credential proof:
-# the rows addressed to the panel (its holder's, guest rows, marked rows inside the window). Computed independently here.
+# -- THE invariant, absolute: a member's ordinary rows are read / acked / expired / superseded only by a caller whose own
+# identity is that member; no proof of any kind grants another member's. Proof only ADDS rows addressed to the panel: an
+# address the guest rows, a credential the guest rows plus marked voice rows inside the window. Computed independently here.
 
 A, B, C = HOLDER, CHILD, OTHER                       # A signed in at P1; B bound to P1; C a member with no binding
 
@@ -1279,11 +1290,11 @@ def _expected(identity, proof, holder_stale, row):
     authorised = identity in (A, B) or (identity == "guest" and holder_stale)          # C is bound to nothing: 403
     if not authorised or panel != P1:
         return False
-    if proof == "credential":
-        mailbox = "guest" if identity == "guest" else A                                  # the panel's holder (guest-forced)
-        return owner in (mailbox, "guest") or (marked and in_window)
-    own = identity if identity != "guest" else None
-    return owner == own or (proof == "address" and owner == "guest")
+    if owner == identity and identity != "guest":
+        return True                                                                    # its own rows, whatever the proof
+    if owner == "guest" and proof in ("address", "credential"):
+        return True                                                                    # the panel's guest rows, with any proof
+    return proof == "credential" and marked and in_window                              # a marked voice row, by credential only
 
 
 _INV_CALLERS = [(i, p, st) for i in ("guest", A, B, C)
@@ -1363,16 +1374,60 @@ def test_negative_control_the_holders_mailbox_chosen_on_bs_behalf_serves_as_rows
     w = world
     a_row = w.run(_inv_row(w, A, P1, "plain", "a-plain", 5, False))
 
-    async def old_and_new():
-        async with w.ctx() as db:
-            mailbox = await ui_actions._poll_mailbox(db, _MEMBER(B), P1)           # chosen ON B'S BEHALF
-            old = await db.execute("SELECT id FROM ui_actions WHERE panel_id = ? AND (user_id = ? OR user_id = 'guest')",
-                                   (P1, mailbox))
-            return mailbox, {r["id"] for r in await old.fetchall()}
+    mailbox = w.run(_old_mailbox(w, _MEMBER(B)))                                       # chosen ON B'S BEHALF
 
-    mailbox, old_rows = w.run(old_and_new())
+    async def old():
+        async with w.ctx() as db:
+            cur = await db.execute("SELECT id FROM ui_actions WHERE panel_id = ? AND (user_id = ? OR user_id = 'guest')",
+                                   (P1, mailbox))
+            return {r["id"] for r in await cur.fetchall()}
+
+    old_rows = w.run(old())
     assert mailbox == A and a_row in old_rows                                         # old: B reaches A's row
-    assert a_row not in {a["id"] for a in w.poll(P1, _MEMBER(B), KIOSK(P1))["actions"]}  # the invariant: never
+    for req in (KIOSK(P1), KIOSK_CRED(P1)):                                           # the invariant: never, by any proof
+        assert a_row not in {a["id"] for a in w.poll(P1, _MEMBER(B), req)["actions"]}
+        assert w.ack(a_row, _MEMBER(B), P1, req)["status"] == "already_acked"
+    assert _row_status(w, a_row) == "queued"
+
+
+def _as_rows(w):
+    """A's rows at P1: ordinary, marked out of the window, too old, an older and a newer voice card; and one marked in it."""
+    return types.SimpleNamespace(
+        plain=w.run(_inv_row(w, A, P1, "plain", "a-plain", 5, False)),
+        marked_out=w.run(_inv_row(w, A, P1, "form", "a-marked-out", 600, True)),
+        old=w.run(_inv_row(w, A, P1, "plain", "a-old", 7200, False)),
+        card_old=w.run(_inv_row(w, A, P1, "card", "a-card-old", 30, False)),
+        card_new=w.run(_inv_row(w, A, P1, "card", "a-card-new", 5, False)),
+        marked_in=w.run(_inv_row(w, A, P1, "form", "a-marked-in", 5, True)))
+
+
+def test_named_another_bound_member_with_the_kiosk_credential_reaches_none_of_the_holders_ordinary_rows(world):
+    """B's own session plus the panel's kiosk credential while A is signed in: none of A's ordinary rows is read, acknowledged,
+    expired or superseded; A's voice row marked for this panel inside the window, and B's own row, are served."""
+    w = world
+    a = _as_rows(w)
+    b_row = w.run(_inv_row(w, B, P1, "plain", "b-own", 5, False))
+    b_old = w.run(_inv_row(w, B, P1, "plain", "b-old", 7200, False))
+    got = {x["id"] for x in w.poll(P1, _MEMBER(B), KIOSK_CRED(P1))["actions"]}
+    assert got == {a.marked_in, b_row}
+    ordinary = (a.plain, a.marked_out, a.old, a.card_old, a.card_new)
+    assert [_row_status(w, r) for r in ordinary] == ["queued"] * 5                     # none expired, none superseded
+    assert _row_status(w, b_old) == "failed"                                           # its own stale row is tidied
+    for rid in ordinary:
+        assert w.ack(rid, _MEMBER(B), P1, KIOSK_CRED(P1))["status"] == "already_acked"
+    assert [_row_status(w, r) for r in ordinary] == ["queued"] * 5
+    assert w.ack(a.marked_in, _MEMBER(B), P1, KIOSK_CRED(P1))["status"] == "ok"
+    assert w.ack(b_row, _MEMBER(B), P1, KIOSK_CRED(P1))["status"] == "ok"
+
+
+def test_named_the_signed_in_member_with_the_kiosk_credential_reaches_their_own_rows(world):
+    w = world
+    a = _as_rows(w)
+    got = {x["id"] for x in w.poll(P1, _MEMBER(A), KIOSK_CRED(P1))["actions"]}
+    assert got == {a.plain, a.marked_out, a.marked_in, a.card_new}
+    assert _row_status(w, a.old) == "failed" and _row_status(w, a.card_old) == "skipped"
+    for rid in (a.plain, a.marked_out, a.marked_in, a.card_new):
+        assert w.ack(rid, _MEMBER(A), P1, KIOSK_CRED(P1))["status"] == "ok"
 
 
 
@@ -1494,8 +1549,8 @@ _PANEL_TOKEN = {"user_id": "guest", "role": "guest", "panel_id": P1}   # what au
 def _tunnel_world(w):
     w.deliver(P1, CHILD, "t1")                                               # another member's marked card, inside the window
     card = _card_rows(w, P1)[0]["id"]
-    # the rows this poll may tidy: the token's principal is guest-class (auth), so its mailbox is the panel's GUEST one (the
-    # guest rule of _poll_mailbox, as on main) - never the signed-in member's
+    # the rows this poll may tidy: the token's principal is guest-class (auth), so it owns nothing and
+    # its proof adds the panel's GUEST rows - never the signed-in member's
     old = w.run(_inv_row(w, "guest", P1, "plain", "guest-old", 7200, False))
     s_old = w.run(_inv_row(w, "guest", P1, "card", "g-card-old", 30, False))
     w.run(_inv_row(w, "guest", P1, "card", "g-card-new", 5, False))

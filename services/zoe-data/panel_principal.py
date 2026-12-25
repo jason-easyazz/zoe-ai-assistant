@@ -402,6 +402,39 @@ def _log_address_proof(panel_id: str, *, matches: bool, unique: bool, fresh: boo
         pass
 
 
+_REPORT_TIMEOUT_S = 2.0        # the start-up address report never takes longer than this; start-up never waits for it at all
+_report_tasks: set = set()     # a strong reference while it runs
+
+
+def start_registered_address_report() -> bool:
+    """Start ``log_registered_addresses`` in the BACKGROUND (start-up never awaits it), bounded by ``_REPORT_TIMEOUT_S``. True
+    when it was started. Never raises."""
+    import asyncio
+
+    try:
+        task = asyncio.get_running_loop().create_task(_report_with_timeout())
+        _report_tasks.add(task)
+        task.add_done_callback(_report_tasks.discard)
+        return True
+    except Exception as exc:  # noqa: BLE001 - a report line never costs start-up
+        logger.warning("panel_principal: startup address report not started reason=%s", type(exc).__name__)
+        return False
+
+
+async def _report_with_timeout() -> int:
+    import asyncio
+
+    try:
+        return await asyncio.wait_for(log_registered_addresses(), _REPORT_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("panel_principal: startup address report gave up reason=timeout")
+    except asyncio.CancelledError:
+        raise                                              # shutdown: let it go
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("panel_principal: startup address report failed reason=%s", type(exc).__name__)
+    return 0
+
+
 async def log_registered_addresses(db: Any = None) -> int:
     """At service start: ``PANEL_ADDRESS_PROOF panel=<id> registered_address_set=yes|no`` for every active panel (codes only, no
     address). Returns how many lines it wrote. Never raises."""
@@ -422,7 +455,7 @@ async def log_registered_addresses(db: Any = None) -> int:
         async with get_db_ctx() as pooled:
             return await _go(pooled)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("panel_principal: startup address report failed (%s)", type(exc).__name__)
+        logger.warning("panel_principal: startup address report failed reason=%s", type(exc).__name__)
         return 0
 
 

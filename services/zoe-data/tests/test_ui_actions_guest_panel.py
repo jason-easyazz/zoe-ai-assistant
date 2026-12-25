@@ -354,19 +354,17 @@ class _GuestAckDb:
 
     async def execute(self, sql, params=()):
         u = " ".join(sql.split())
-        if "FROM ui_panel_sessions" in u:          # _authorize_panel / _poll_mailbox
+        if "FROM ui_panel_sessions" in u:          # _authorize_panel
             row = self._panel_owner
             return _Cursor(row=None if row is None else {"owner_stale": False, **row})
         if "FROM ui_actions" in u:
             row = self._select_row
             if row is None:
                 return _Cursor(row=None)
-            if "_voice_panel" in u:                # served to a PROVEN panel: (id, id, panel, mailbox, panel, window)
-                ok = row["panel_id"] == params[2] and (row["user_id"] == params[3] or row.get("marked_recent"))
-                return _Cursor(row=row if ok else None)
-            if "CAST(? AS boolean)" in u:          # no credential: (id, id, panel, own identity, address proof)
+            if "CAST(? AS boolean)" in u:          # (id, id, panel, own identity, guest rows[, panel, window: a credential])
                 ok = row["panel_id"] == params[2] and ((row["user_id"] == params[3] and params[3])
-                                                      or (params[4] and row["user_id"] == "guest"))
+                                                      or (params[4] and row["user_id"] == "guest")
+                                                      or ("_voice_panel" in u and row.get("marked_recent")))
                 return _Cursor(row=row if ok else None)
             return _Cursor(row=row if row["user_id"] == params[2] else None)   # the row's owner
         if "UPDATE ui_actions" in sql:

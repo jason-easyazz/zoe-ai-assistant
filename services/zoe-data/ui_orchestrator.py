@@ -42,27 +42,23 @@ GUEST_MAILBOX = "guest"
 
 def served_to_poll_sql(credential: bool) -> str:
     """THE invariant for which of one panel's ``ui_actions`` rows a caller may read - and so acknowledge as DELIVERED, expire or
-    supersede. Two branches, decided once per request by ``routers/ui_actions._poll_scope``:
-      * WITHOUT credential proof: rows owned by the caller's OWN authenticated identity for that panel (``owner`` = that
-        identity, "" for a caller with none), plus guest rows addressed to that panel only if the caller has ADDRESS proof
-        (``guest_rows``). Never the panel session's holder chosen on the caller's behalf, never another member's row.
-      * WITH credential proof (the panel's device token or its kiosk credential): rows addressed to that panel - the
-        panel-session holder's mailbox (``owner``), guest rows, and another owner's voice delivery marked for this panel within
-        ``VOICE_PANEL_SERVE_S``.
-    Params: ``served_to_poll_params``. Nothing about a card's CONTENT rides on this. Postgres."""
-    if not credential:
-        return ("panel_id = ? AND ((user_id = ? AND user_id <> '') OR (CAST(? AS boolean) AND user_id = '" + GUEST_MAILBOX
-                + "'))")
-    types = ", ".join("'" + t + "'" for t in VOICE_PANEL_ACTION_TYPES)
-    return ("panel_id = ? AND (user_id = ? OR user_id = '" + GUEST_MAILBOX + "' OR (requested_by = 'voice' AND action_type IN ("
-            + types + ") AND payload::jsonb->>'" + VOICE_PANEL_KEY
-            + "' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))")
+    supersede (scope decided once per request by ``routers/ui_actions._poll_scope``). A member's ORDINARY rows are reached only
+    by a caller whose own authenticated identity is that member (``own``; "" for a caller with none): no proof of any kind ever
+    grants another member's ordinary rows. Proof of being the panel only ADDS rows addressed to the panel: ``guest_rows`` (any
+    proof) the guest rows, ``credential`` (credential proof) also voice deliveries marked for this panel within
+    ``VOICE_PANEL_SERVE_S``. Params: ``served_to_poll_params``. Nothing about a card's CONTENT rides on this. Postgres."""
+    marked = ""
+    if credential:
+        types = ", ".join("'" + t + "'" for t in VOICE_PANEL_ACTION_TYPES)
+        marked = (" OR (requested_by = 'voice' AND action_type IN (" + types + ") AND payload::jsonb->>'" + VOICE_PANEL_KEY
+                  + "' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second'))")
+    return ("panel_id = ? AND ((user_id = ? AND user_id <> '') OR (CAST(? AS boolean) AND user_id = '" + GUEST_MAILBOX + "')"
+            + marked + ")")
 
 
-def served_to_poll_params(panel_id: str, owner: str, credential: bool, guest_rows: bool = False) -> tuple:
-    if not credential:
-        return (panel_id, owner or "", bool(guest_rows))
-    return (panel_id, owner, panel_id, VOICE_PANEL_SERVE_S)
+def served_to_poll_params(panel_id: str, own: str, credential: bool, guest_rows: bool = False) -> tuple:
+    base = (panel_id, own or "", bool(guest_rows))
+    return (*base, panel_id, VOICE_PANEL_SERVE_S) if credential else base
 
 
 async def update_ui_actions(db, set_sql: str, set_params: tuple = (), *, owner: str, row_id: Optional[str] = None,

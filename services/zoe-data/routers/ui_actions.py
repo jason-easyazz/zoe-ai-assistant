@@ -249,42 +249,22 @@ async def create_ui_action(
     return {"status": "ok", "action": result}
 
 
-async def _poll_mailbox(db, user: dict, panel_id: str) -> str:
-    """Whose mailbox a poll of ``panel_id`` by ``user`` drains (the panel's registered user, the guest rule applied). With
-    ``ui_orchestrator.served_to_poll_sql`` it is THE rule for which rows that poll may be served and acknowledge."""
-    # Resolve the panel's registered user_id from ui_panel_sessions. A VOICE turn's delivery to this panel's screen is filed under
-    # the turn's own speaker (or ``guest``), never under whoever is signed in here, and is served by its ``_voice_panel`` mark
-    # below (ui_orchestrator.VOICE_PANEL_KEY) for ``ui_orchestrator.VOICE_PANEL_SERVE_S`` only: what someone just said at this panel shows on
-    # this panel, tagged as theirs; their older backlog never reaches another poller (the guest rule below still holds).
-    # Actions are stored under the panel's user (who polls for them), which may differ
-    # from the caller's user_id when actions are queued by OpenClaw/API on behalf of the panel.
-    panel_cursor = await db.execute(
-        "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-        (panel_id,),
-    )
-    panel_row = await panel_cursor.fetchone()
-    # Fall back to the caller's user_id if the panel has no registered session yet.
-    panel_user_id = panel_row["user_id"] if panel_row else user["user_id"]
-
-    # A guest may reach here for a panel whose non-guest owner is stale but not yet
-    # reclaimed (bind normally reclaims first, but a direct poll can precede it). A
-    # guest must never READ a real user's queued actions, so serve only the guest
-    # queue for that panel — the owner's queue is off-limits until a bind reclaim
-    # rewrites the row to guest-owned. Post-reclaim this is a no-op (owner=guest).
-    if is_guest_user(user) and panel_user_id != "guest":
-        panel_user_id = "guest"
-    return panel_user_id
+def _own_identity(user: Optional[dict]) -> str:
+    """The member this caller IS by its own sign-in, else "": a guest, a degraded sign-in, a header-less promotion and a panel's
+    device token (a principal carrying ``panel_id`` is the DEVICE, whoever it is bound to) are nobody, so own no rows."""
+    u = user or {}
+    if is_guest_user(u) or u.get("auth_degraded") or u.get("unauthenticated_override") or u.get("panel_id"):
+        return ""
+    return str(u.get("user_id") or "")
 
 
 async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
     """THE decision for every read, acknowledgement, expiry and supersede of ``panel_id``'s queued actions:
-    ``(owner, credential, guest_rows)`` for ``ui_orchestrator.served_to_poll_sql``. Two branches only:
-      * CREDENTIAL proof - its device token scoped to this panel (a caller carrying ``panel_id``) or its kiosk credential
-        (``panel_principal.request_proof`` == "credential"): ``owner`` is the panel's mailbox (the panel-session holder,
-        ``_poll_mailbox`` - the ONLY place a mailbox is chosen on a caller's behalf), and the rows addressed to the panel.
-      * otherwise: ``owner`` is the caller's OWN authenticated identity ("" for a guest), and ``guest_rows`` is True only with
-        ADDRESS proof (a unique, fresh registered address). A recent token sighting at an address proves the panel used it, not
-        that this caller is the panel, so an address never reaches any member's row but the caller's own."""
+    ``(own, credential, guest_rows)`` for ``ui_orchestrator.served_to_poll_sql``.
+      * ``own`` - the caller's OWN authenticated identity ("" for none). Never anyone chosen on the caller's behalf: who is
+        signed in at the panel is not consulted, so no proof ever grants another member's ordinary rows.
+      * proof of being the panel only ADDS rows addressed to it: any proof the guest rows (``guest_rows``), credential proof
+        (its device token or kiosk credential) also the voice rows marked for it (``credential``)."""
     try:
         import panel_principal
 
@@ -293,10 +273,7 @@ async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
         how = await panel_principal.request_proof(request, panel_id, db, user)
     except Exception:  # noqa: BLE001 - fail closed: the caller's own rows only
         how = ""
-    if how == "credential":
-        return await _poll_mailbox(db, user, panel_id), True, True
-    own = "" if (is_guest_user(user) or (user or {}).get("auth_degraded")) else str((user or {}).get("user_id") or "")
-    return own, False, how == "address"
+    return _own_identity(user), how == "credential", how in ("credential", "address")
 
 
 @router.get("/actions/pending")
@@ -309,18 +286,17 @@ async def get_pending_ui_actions(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="read")
     await _authorize_panel(db, user, panel_id)
-    panel_user_id, credential, guest_rows = await _poll_scope(db, user, panel_id, request)
+    own, credential, guest_rows = await _poll_scope(db, user, panel_id, request)
     # the owners whose OWN rows this poll may tidy (expire / supersede): exactly the owners it may read
-    _tidy = ([panel_user_id] if panel_user_id else []) + (["guest"] if (credential or guest_rows) and panel_user_id != "guest"
-                                                         else [])
+    _tidy = ([own] if own else []) + (["guest"] if guest_rows else [])
 
     # Auto-expire queued actions older than 1 hour — these are stale (e.g. ack
     # was lost during page navigation) and should not be re-delivered on boot.
     # Use CURRENT_TIMESTAMP (not NOW()) because _adapt_params rewrites NOW() →
     # NOW()::text, which makes "NOW()::text - INTERVAL '1 hour'" invalid SQL.
     # Cast created_at to timestamptz for comparison (column may be TEXT).
-    # Every write here is partitioned by OWNER (ui_orchestrator.update_ui_actions): it changes only the polled mailbox's OWN
-    # rows, never another person's row - even one this poll is served (a voice card marked for this panel).
+    # Every write here is partitioned by OWNER (ui_orchestrator.update_ui_actions): it changes only the caller's OWN
+    # rows (and the panel's guest rows, with proof), never another person's - even a marked voice card this poll is served.
     for _owner in _tidy:
         await update_ui_actions(
             db, "status = 'failed', error_code = 'stale', error_message = 'Auto-expired: queued >1 hour without ack', "
@@ -383,7 +359,7 @@ async def get_pending_ui_actions(
            WHERE nw_rank = 1
            ORDER BY created_at ASC, id ASC
            LIMIT ?""",
-        (*served_to_poll_params(panel_id, panel_user_id, credential, guest_rows), limit),
+        (*served_to_poll_params(panel_id, own, credential, guest_rows), limit),
     )
     rows = await cursor.fetchall()
     actions = []
@@ -450,7 +426,6 @@ async def ack_ui_action(
     request: Request = None,
 ):
     await require_feature_access(db, user, feature="ui_actions", action="ack")
-    user_id = user["user_id"]
     status = payload.get("status")
     if not status or status not in ACTION_STATES:
         # Unknown or missing status — treat as a no-op ack to be idempotent.
@@ -464,24 +439,25 @@ async def ack_ui_action(
     # Nothing about a card's content (confirm, edit, undo, act) is decided here: those routes keep the card owner's rule.
     # the row's OWNER: a real authenticated identity only - "guest" is the shared mailbox, nobody's own (a bare guest owns nothing)
     existing = None
-    if not is_guest_user(user) and not user.get("auth_degraded") and user_id:
+    own = _own_identity(user)
+    if own:
         cursor = await db.execute(
             """SELECT id, user_id, panel_id, status FROM ui_actions
                WHERE (id = ? OR idempotency_key = ?) AND user_id = ?""",
-            (action_id, action_id, user_id),
+            (action_id, action_id, own),
         )
         existing = await cursor.fetchone()
     if not existing and panel_id:
         try:
             await _authorize_panel(db, user, panel_id)
-            owner, credential, guest_rows = await _poll_scope(db, user, panel_id, request)
+            own, credential, guest_rows = await _poll_scope(db, user, panel_id, request)
         except HTTPException:
-            owner, credential, guest_rows = None, False, False   # not this panel's poller: nothing to acknowledge here
-        if owner is not None:
+            own, credential, guest_rows = None, False, False   # not this panel's poller: nothing to acknowledge here
+        if own is not None:
             cursor = await db.execute(
                 """SELECT id, user_id, panel_id, status FROM ui_actions
                    WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(credential),
-                (action_id, action_id, *served_to_poll_params(panel_id, owner, credential, guest_rows)),
+                (action_id, action_id, *served_to_poll_params(panel_id, own, credential, guest_rows)),
             )
             existing = await cursor.fetchone()
     if not existing:
