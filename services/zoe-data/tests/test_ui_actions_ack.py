@@ -178,6 +178,7 @@ async def test_pending_actions_skips_superseded_skybridge_voice_cards(monkeypatc
         limit=10,
         user={"user_id": "guest", "role": "guest", "panel_id": "zoe-touch-pi"},
         db=db,
+        request=_LocalReq(),          # the panel's token, on the home network (a token proves nothing through the tunnel)
     )
 
     cleanup_sql, cleanup_params = next(
