@@ -89,6 +89,10 @@
       "playing": {"kind": "music", "form": "progressive"}, "queued": {"kind": "music"}
     },
     "phrase_subjects": ["i'll", "i will", "i'm going to", "im going to", "i am going to", "i'm gonna", "im gonna", "let me"],
+    "phrase_joiners": ["but", "so"],
+    "phrase_denials": ["don't think", "dont think", "don't believe", "dont believe", "doubt"],
+    "phrase_objects": ["of", "that", "this", "it", "for", "you", "about"],
+    "phrase_deferrals": ["later", "later on", "when", "once", "after", "as soon as", "whenever", "another time", "some time", "sometime"],
     "promise_phrases": {"_note": "STANDING promises matched only as the WHOLE phrase, and only behind a first-person phrase_subjects word (I'll make a note of that, I'll keep that in mind). An imperative or any other make / keep (Keep that in mind when you shop) is no claim and never holds the stream.", "make a note": "note", "keep that in mind": "memory", "keep it in mind": "memory", "keep this in mind": "memory"},
     "bare_claims": {"_note": "A claim only when it is the WHOLE unit (after discourse openers): 'Noted.', 'All noted!'. Inside a sentence the word is ordinary ('I noted you're tired'). kind any = any real write, or this turn's queued memory capture, backs it; honest = the honest_by_kind line to say.", "noted": {"kind": "any", "honest": "note"}, "all noted": {"kind": "any", "honest": "note"}, "noted down": {"kind": "any", "honest": "note"}, "duly noted": {"kind": "any", "honest": "note"}, "consider it noted": {"kind": "any", "honest": "note"}},
     "claim_phrases": {

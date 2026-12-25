@@ -131,9 +131,65 @@ def test_one_promise_or_no_phrase_is_judged_exactly_as_before(reply):
     assert _with_receipts(reply) != reply
 
 
+STILL_PROMISES = [      # nothing before the promise takes it back
+    ("I'll make a note if that helps.", {"note"}), ("I'll keep that in mind, if that's okay.", {"memory"}),
+    ("I'll make a note and you don't need to worry.", {"note"}), ("I'll make a note, but don't forget the milk.", {"note"}),
+    ("I'll make a note if you like.", {"note"}), ("I'll make a note, if you want.", {"note"}),
+    ("I'll keep that in mind if that works.", {"memory"}), ("You don't need to worry, I'll make a note.", {"note"}),
+    ("You don't need to worry and I'll keep that in mind.", {"memory"}), ("I'm not sure if it opens early, so I'll make a note.", {"note"}),
+    ("I'll make a note that you don't like olives.", {"note"}), ("I'll keep that in mind for next time.", {"memory"}),
+    ("I'll keep that in mind when we plan the garden.", {"memory"}), ("I'll make a note of that for later.", {"note"}),
+    ("Don't worry I'll make a note.", {"note"}), ("I'll make a note before I forget.", {"note"}), ("I'll make a note, and I'll tell you once it opens.", {"note"}),
+]
+TAKEN_BACK = [
+    "If you want, I'll make a note.", "If you want I'll make a note.", "If that helps, I'll keep that in mind.",
+    "If you like, I'll make a note.", "When you are ready, I'll make a note.",
+    "I won't keep that in mind.", "I won't make a note.", "I will not make a note of that.", "I don't think I'll make a note.",
+    "Maybe I'll make a note.", "I'll make a note once you confirm.", "I'll make a note of that later.", "Shall I make a note?",
+]
+
+
+@pytest.mark.parametrize("reply,kinds", STILL_PROMISES)
+def test_nothing_after_or_beside_a_promise_takes_it_back(reply, kinds):
+    assert set(g.find_claim(reply).kinds) == kinds
+    assert _with_receipts(reply) != reply and _with_receipts(reply, *kinds) == reply
+
+
+@pytest.mark.parametrize("reply", TAKEN_BACK)
+def test_an_offer_or_a_denial_is_no_claim(reply):
+    assert g.find_claim(reply) is None and _with_receipts(reply) == reply
+
+
+def test_control_the_shared_suppression_would_let_the_review_sentences_through(monkeypatch):
+    """The older kinds' rule (an "if" or a negation anywhere) put back on the new rows: the three review sentences pass unbacked."""
+    real = g._promise_phrases
+
+    def shared(text, lang):
+        toks = g.tokenize(text)
+        return () if any(t in lang.conditionals or t in ("don't", "not") for t in toks) else real(text, lang)
+
+    monkeypatch.setattr(g, "_promise_phrases", shared)
+    for reply, _kinds in STILL_PROMISES[:3]:
+        assert _with_receipts(reply) == reply
+
+
+#: what main does with its OWN kinds today (a known gap with its own follow-up): pinned so this change is seen not to touch it
+OLD_KINDS_AS_ON_MAIN = [
+    ("I've added it to your list if that helps.", True), ("I'll remember that and you don't need to worry.", False),
+    ("I'll remember that if that helps.", False), ("I'll add milk to your list if you like.", False),
+    ("I've added milk to your list and you don't need to worry.", False), ("I've set a reminder and you don't need to worry.", False),
+    ("I'll remind you at five if that helps.", False),
+]
+
+
+@pytest.mark.parametrize("reply,caught", OLD_KINDS_AS_ON_MAIN)
+def test_the_older_kinds_are_judged_as_before(reply, caught):
+    assert (_with_receipts(reply) != reply) is caught
+
+
 def test_control_reading_only_the_first_promise_passes_the_reply_wrongly(monkeypatch):
     real = g._promise_phrases
-    monkeypatch.setattr(g, "_promise_phrases", lambda toks, offset, lang: real(toks, offset, lang)[:1])
+    monkeypatch.setattr(g, "_promise_phrases", lambda text, lang: real(text, lang)[:1])
     assert _with_receipts(TWO_PROMISES[0], "note") == TWO_PROMISES[0]
     assert _with_receipts(TWO_PROMISES[1], "note") == TWO_PROMISES[1]
 
@@ -141,7 +197,8 @@ def test_control_reading_only_the_first_promise_passes_the_reply_wrongly(monkeyp
 def _without_rows(monkeypatch, tmp_path):
     """The guard as it is on main: the same code with exactly this change's lexicon rows taken out."""
     data = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))
-    for key in ("promise_phrases", "phrase_subjects", "bare_claims"):
+    for key in ("promise_phrases", "phrase_subjects", "phrase_joiners", "phrase_objects", "phrase_deferrals", "phrase_denials",
+                "bare_claims"):
         data["en"].pop(key)
     path = tmp_path / "write_claims.json"
     path.write_text(json.dumps(data), encoding="utf-8")
