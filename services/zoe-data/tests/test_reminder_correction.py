@@ -568,11 +568,10 @@ def _run_settled_gate(chat, message, monkeypatch, gate=_SETTLED_GATE, flag_on=Fa
     reads, imports = [], []
     real_import = builtins.__import__
     monkeypatch.setattr(chat, "_typed_flag", lambda name, *a, **k: reads.append(name) or flag_on)
-    builtins.__import__ = lambda name, *a, **k: imports.append(name) or real_import(name, *a, **k)
-    try:
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "__import__", lambda name, *a, **k: imports.append(name) or real_import(name, *a, **k))
+        imports.clear()                                   # only the gate's own imports count
         got = eval(gate, vars(chat), {"message_for_processing": message})  # noqa: S307 - the call sites' own expression
-    finally:
-        builtins.__import__ = real_import                # plain restore: monkeypatch.setattr itself imports
     return bool(got), reads, imports
 
 

@@ -311,7 +311,7 @@ async def _age_rows(w, seconds):
         await db.commit()
 
 
-def test_the_panel_sign_in_reads(world):
+def test_the_panel_sign_in_reads(world, monkeypatch):
     w = world
 
     async def reads():
@@ -334,14 +334,10 @@ def test_the_panel_sign_in_reads(world):
     async def window():
         return 600
 
-    voice_tts_window = voice_tts._panel_idle_logout_s
-    voice_tts._panel_idle_logout_s = window
-    try:
-        assert w.run(resolve()) == HOLDER and w.run(resolve(HOLDER)) == HOLDER and w.run(resolve(CHILD)) is None
-        w.run(_age_session(w, 3600))
-        assert w.run(resolve()) is None and w.run(resolve(HOLDER)) is None   # lapsed: nobody, keyed or not
-    finally:
-        voice_tts._panel_idle_logout_s = voice_tts_window
+    monkeypatch.setattr(voice_tts, "_panel_idle_logout_s", window)
+    assert w.run(resolve()) == HOLDER and w.run(resolve(HOLDER)) == HOLDER and w.run(resolve(CHILD)) is None
+    w.run(_age_session(w, 3600))
+    assert w.run(resolve()) is None and w.run(resolve(HOLDER)) is None       # lapsed: nobody, keyed or not
 
 
 async def _age_session(w, seconds):
@@ -599,20 +595,19 @@ _FORGED = [
 ]
 
 
-def _create(w, payload, requested_by="voice"):
-    async def go():
-        async def allow(*_a, **_k):
-            return True
+def _create(w, monkeypatch, payload, requested_by="voice"):
+    async def allow(*_a, **_k):
+        return True
 
-        ui_actions.can_use_ui_action, real = allow, ui_actions.can_use_ui_action
-        try:
-            async with w.ctx() as db:
-                return await ui_actions.create_ui_action(
-                    {"action_type": "show_card", "panel_id": P2, "payload": payload, "requested_by": requested_by},
-                    user=_device(P2, CHILD), db=db)
-        finally:
-            ui_actions.can_use_ui_action = real
-    return w.run(go())
+    async def go():
+        async with w.ctx() as db:
+            return await ui_actions.create_ui_action(
+                {"action_type": "show_card", "panel_id": P2, "payload": payload, "requested_by": requested_by},
+                user=_device(P2, CHILD), db=db)
+
+    with monkeypatch.context() as m:                  # for this one call only
+        m.setattr(ui_actions, "can_use_ui_action", allow)
+        return w.run(go())
 
 
 def _has_mark(value) -> bool:
@@ -624,11 +619,11 @@ def _has_mark(value) -> bool:
 
 
 @pytest.mark.parametrize("payload", _FORGED)
-def test_a_public_action_carrying_the_mark_is_stored_without_it_and_never_served_cross_owner(world, payload):
+def test_a_public_action_carrying_the_mark_is_stored_without_it_and_never_served_cross_owner(world, monkeypatch, payload):
     import json
 
     w = world
-    rid = _create(w, payload)["action"]["action_id"]
+    rid = _create(w, monkeypatch, payload)["action"]["action_id"]
     row = _row(w, rid)
     assert row["user_id"] == CHILD and row["requested_by"] == "api"          # P2 has no sign-in: filed under the caller
     assert not _has_mark(json.loads(row["payload"])), row["payload"]          # every spelling, at every depth, stripped

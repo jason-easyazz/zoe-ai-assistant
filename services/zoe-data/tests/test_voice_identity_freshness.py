@@ -422,7 +422,7 @@ def _voice_session_on(monkeypatch):
     monkeypatch.setattr(vs, "other_member_names", no_names)
     monkeypatch.setattr(vs, "publish", no_publish)
     # The step-up check classifies the turn; an unclassifiable turn is no step-up.
-    sys.modules["skybridge_service"].classify_skybridge_intent = lambda *_a, **_k: None
+    monkeypatch.setattr(sys.modules["skybridge_service"], "classify_skybridge_intent", lambda *_a, **_k: None, raising=False)
     return vs
 
 
