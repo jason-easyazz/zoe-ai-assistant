@@ -1494,9 +1494,11 @@ _PANEL_TOKEN = {"user_id": "guest", "role": "guest", "panel_id": P1}   # what au
 def _tunnel_world(w):
     w.deliver(P1, CHILD, "t1")                                               # another member's marked card, inside the window
     card = _card_rows(w, P1)[0]["id"]
-    old = w.run(_inv_row(w, HOLDER, P1, "plain", "holder-old", 7200, False))   # the holder's row the poll would expire
-    s_old = w.run(_inv_row(w, HOLDER, P1, "card", "h-card-old", 30, False))
-    w.run(_inv_row(w, HOLDER, P1, "card", "h-card-new", 5, False))
+    # the rows this poll may tidy: the token's principal is guest-class (auth), so its mailbox is the panel's GUEST one (the
+    # guest rule of _poll_mailbox, as on main) - never the signed-in member's
+    old = w.run(_inv_row(w, "guest", P1, "plain", "guest-old", 7200, False))
+    s_old = w.run(_inv_row(w, "guest", P1, "card", "g-card-old", 30, False))
+    w.run(_inv_row(w, "guest", P1, "card", "g-card-new", 5, False))
     return card, old, s_old
 
 
@@ -1504,6 +1506,7 @@ def test_a_valid_token_through_the_tunnel_gets_nothing_under_the_default(world, 
     w = world
     monkeypatch.delenv("ZOE_PANEL_TOKEN_VIA_CF", raising=False)
     card, old, s_old = _tunnel_world(w)
+    holders = w.run(_inv_row(w, HOLDER, P1, "plain", "holder-old", 7200, False))   # the signed-in member's: never this poll's
     remote = VIA_TUNNEL(_Req("203.0.113.7"))
     assert w.poll(P1, dict(_PANEL_TOKEN), remote)["actions"] == []          # no marked row, no holder row
     assert w.ack(card, dict(_PANEL_TOKEN), P1, remote)["status"] == "already_acked"
@@ -1511,6 +1514,7 @@ def test_a_valid_token_through_the_tunnel_gets_nothing_under_the_default(world, 
     local = w.poll(P1, dict(_PANEL_TOKEN), _LOCAL)["actions"]               # the same token at home: the panel
     assert card in [a["id"] for a in local]
     assert _row_status(w, old) == "failed" and _row_status(w, s_old) == "skipped"
+    assert _row_status(w, holders) == "queued"
 
 
 def test_the_escape_hatch_lets_a_token_count_through_the_tunnel_as_documented(world, monkeypatch):
