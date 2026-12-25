@@ -367,7 +367,11 @@ def _stream(reply: str, cuts) -> str:
     async def run():
         return "".join([d async for d in g.guard_stream(inner(), "member-a", wr.begin())])
 
-    return asyncio.new_event_loop().run_until_complete(run())
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(run())
+    finally:
+        loop.close()
 
 
 @pytest.mark.parametrize("sentence", ["I'll make a note of that.", "I will make a note."])
