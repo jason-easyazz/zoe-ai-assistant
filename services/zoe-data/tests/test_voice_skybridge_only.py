@@ -55,4 +55,4 @@ async def test_legacy_helpers_noop_when_flag_on(monkeypatch, helper, args):
     # genuinely covered by its early return.
     monkeypatch.setattr("push.broadcaster.broadcast", _boom, raising=False)
     # Returns cleanly (no enqueue, no broadcast, no navigation) — stays on Skybridge.
-    await getattr(vt, helper)(*args)
+    await getattr(vt, helper)(*args, deliver_to=None)

@@ -23,9 +23,9 @@ payments, security / admin / settings, biometrics, forgetting a person, anything
 PIN, reusing the existing panel PIN challenge.
 
 Model gate. A session opens only when the panel's claim names the ACTING speaker model (``speaker_models.acting_model``:
-WeSpeaker ResNet34, ~0.3 % owner miss at FAR 1 %; Resemblyzer, ~11 %, was retired and its override flag removed). With the
-flag ON and the gate unmet, a verified claim still attributes the turn (memory provenance) but no longer unlocks private
-data by itself.
+WeSpeaker ResNet34, ~0.3 % owner miss at FAR 1 %; Resemblyzer, ~11 %, was retired and its override flag removed). The model gate
+is what makes a voice a password: with the flag ON and the gate unmet, the claimed member is not recognised for the turn
+(scope and attribution alike, ``routers/voice_tts._settle_voice_principal``): only their own fresh PIN sign-in, else a guest.
 
 Audit: every open / renew / close / refusal is one ``zoe.voice_session`` log line with the member id, the panel and the
 reason - never audio, never a score.
@@ -527,11 +527,9 @@ def observe_turn(
     if cur is not None and cur.member_id != member:
         d.events.append(_close(panel_id, "different_voice"))
         cur = None
-    if pin_user and pin_user != member:
-        # A fresh PIN sign-in of ANOTHER member: the voice neither overrides it nor reads it.
-        _audit("refused", member, panel_id, "pin_session_other_member")
-        d.scope_user = None
-        return d
+    # A fresh PIN sign-in of ANOTHER member does not stop a voice the gate positively recognised: the turn is the speaker's
+    # (owner decision 2026-12-22, "pick the voice and log that person in"), under the same rules as with no PIN in play - the
+    # model gate below, then the speaker's own voice session opens. The PIN sign-in itself is not read, consumed or closed.
     if not model_ok:
         _audit("refused", member, panel_id, f"model_gate:{model_reason}")
         d.scope_user = member if pin_user == member else None

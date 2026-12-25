@@ -40,7 +40,9 @@ def card_world(scene, monkeypatch):  # noqa: F811
     rows: dict = {}
     erased: list = []
 
-    async def _broadcast_form(panel_id, panel_type, data, title="", turn_key=None, owner_user_id=None):
+    async def _broadcast_form(panel_id, panel_type, data, title="", turn_key=None, owner_user_id=None, *, deliver_to):
+        # deliver_to: the turn's own identity, required of every voice delivery (it is the form's owner here)
+        assert deliver_to == owner_user_id or deliver_to is None
         panel_form_state.set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)
         forms.append({"panel_type": panel_type, "data": data, "title": title})
 

@@ -58,10 +58,10 @@ def pin(monkeypatch):
 
     state = {"who": None}
 
-    async def fresh(panel):
+    async def fresh(panel, only_user=None):
         if isinstance(state["who"], type):
             raise state["who"]("session store down")
-        return state["who"]
+        return state["who"] if only_user in (None, state["who"]) else None   # a keyed read: only that member's row
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", fresh)
     return state
 

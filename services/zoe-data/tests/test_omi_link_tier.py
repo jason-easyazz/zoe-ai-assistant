@@ -92,8 +92,9 @@ def test_an_unverified_voice_is_refused_and_opens_nothing(tier_env):
     # control: a fresh PIN sign-in at THIS panel is proof too
     import biometric_scope
 
-    async def fresh(pid):
-        return "ann" if pid == "p1" else None
+    async def fresh(pid, only_user=None):
+        who = "ann" if pid == "p1" else None
+        return who if only_user in (None, who) else None      # a keyed read matches only that member's row
     tier_env.mp.setattr(biometric_scope, "_fresh_panel_member", fresh)
     assert say("link my pendant", verified=None) != omi_linking.say("unverified") and tier_env.started == [("p1", "ann")]
 

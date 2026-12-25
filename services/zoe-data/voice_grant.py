@@ -13,7 +13,7 @@ request time, and the unchanged principal otherwise (fail closed: a refused gran
 * the request's own principal is a plain guest (a member's session is never replaced; a degraded or override principal is no one);
 * the method is ``GET`` and the matched route template is on ``ALLOWED_READS`` (the member's own read routes the panel screens use);
 * the grant matches the OPEN, unexpired voice session of some panel (``voice_session.member_for_grant``; reading never renews it);
-* the request proves it IS that panel (``panel_principal.request_is_this_panel``: kiosk credential or registered address, never the tunnel);
+* the request proves it IS that panel (``panel_principal.request_is_this_panel_strict``: kiosk credential or registered address, never the tunnel);
 * the member is still positively an adult (``manner_block.is_adult``, the test home control's two levels use).
 
 The member id comes from the session record, never from the request. The principal has the member scope (``role: user``), never admin.
@@ -137,7 +137,7 @@ async def upgrade(request: Any, user: dict) -> dict:
         if token_panel and token_panel != panel_id:
             _refused("other_panel_token", panel_id, member)      # a device token names ANOTHER panel
             return user
-        if not await panel_principal.request_is_this_panel(request, panel_id):
+        if not await panel_principal.request_is_this_panel_strict(request, panel_id):
             _refused("not_this_panel", panel_id, member)
             return user
         if not await adult(member):

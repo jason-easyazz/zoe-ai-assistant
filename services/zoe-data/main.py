@@ -1218,6 +1218,12 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing zoe-data database...")
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
+    try:  # which active panels have a registered address at all (codes only; panel_principal's address proof needs one)
+        import panel_principal as _pp_start
+
+        _pp_start.start_registered_address_report()   # background, bounded; never awaited
+    except Exception as _pp_exc:  # noqa: BLE001 - a report line never blocks startup
+        logger.warning("panel address report (non-fatal): %s", type(_pp_exc).__name__)
     try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
         import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
 

@@ -110,10 +110,13 @@ def test_voice_command_judges_the_guest_once_per_turn_after_the_member_verdict()
     """Static pin (the wiring lives inside ``voice_command``): every turn rebinds the guest - None resets the last turn's - and a
     turn a member was identified on is never a guest's; learning hears only a voice the gate REJECTED on such a turn."""
     src = SRC.read_text()
-    assert "_named_guests.bind_turn(await _named_guests.accept(payload, caller, member_identified=bool(identified_user_id)))" in src
+    # (a member claim the voice session's model gate refused binds no guest and learns nothing: an unplaced voice, nothing more -
+    # behaviour pinned on the real turn in test_recognised_voice_is_that_person.py)
+    assert ("_named_guests.bind_turn(None if _unproven_member else\n"
+            "                            await _named_guests.accept(payload, caller, member_identified=bool(identified_user_id)))") in src
     cond = src[src.index('if (_ng_learn.mode() != "off"'):]
     cond = cond[:cond.index("_ng_learn.observe(")]
-    for part in ("_named_guests.current() is None", "not identified_user_id", "_speaker_verified is False"):
+    for part in ("_named_guests.current() is None", "not identified_user_id", "not _unproven_member", "_speaker_verified is False"):
         assert part in cond, part
     assert "await _ngm.remember(_ng_mem.current(), session_id, user_text, reply)" in src      # kept for the MATCHED guest only
     feed = src[src.index("guests = await _ng_sync.sync_entries(served)"):][:400]
