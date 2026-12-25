@@ -223,14 +223,17 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
 
 
 def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = None) -> list:
-    """The owner's noted turns (within ``TURN_TTL_S``, not forget commands themselves) whose words satisfy ``predicate`` - the
-    turns a TOPIC forget retracts. Copies; never raises."""
+    """The owner's noted turns (within ``TURN_TTL_S``) whose words satisfy ``predicate`` - the turns a TOPIC forget retracts. Never a
+    forget command of ANY kind (``is_forget_instruction``, not only a short retraction): chat notes the request itself before the
+    forget runs, and "forget what I told you about X's plan" holds every word of its own topic, so it was retracted as if it were
+    the fact and the reply said "Done" with the fact untouched (#3156). Copies; never raises."""
     try:
         t = _now(now)
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
         return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
-                if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)]
+                if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)
+                and not is_forget_instruction(x.text)]
     except Exception:  # noqa: BLE001
         return []
 

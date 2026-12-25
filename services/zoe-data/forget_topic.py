@@ -392,6 +392,23 @@ async def _index_hits(user_id: str, groups: list) -> dict:
     return hits
 
 
+async def _rows_left_from_words(svc: Any, user_id: str, groups: list) -> int:
+    """How many of the member's own, not-forgotten rows were written FROM a turn that holds the topic (a recent noted turn or an
+    exact-words entry; ``turn_forget.row_is_from_turn``) - asked when no row matched the topic itself. Such a row says the fact in
+    words the topic lacks: retracting only the turn would leave it stored behind a "won't be kept" (#3156). A row carrying no link
+    to its turn (no turn id, no excerpt) cannot be told. RAISES when the index, the store or the ledger cannot be read."""
+    import provenance_answers as pa
+    import turn_forget
+
+    said = [(t.text, t.ts) for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
+    said += [(text, None) for text in (await _index_hits(user_id, groups)).values()]
+    if not said:
+        return 0
+    left = [r for r in await _floor_rows(svc, user_id)
+            if any(turn_forget.row_is_from_turn(getattr(r, "metadata", {}) or {}, text, ts) for text, ts in said)]
+    return len(await pa._drop_forgotten(user_id, left, pa._row_words)) if left else 0
+
+
 async def _erase_words(user_id: str, groups: list) -> tuple:
     """The owner's words about the topic: the in-process recent turns (retracted, so a capture in flight never lands) and the
     exact-words index entries (deleted), plus the saved transcript turn of each (flagged off the record). RAISES when the index
@@ -659,6 +676,17 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if reach_incomplete or resumed:
         res.walk_incomplete = True     # with ``store_down`` (any failure from here on): the unfinished reply, never main's wording
 
+    if not rows and not resumed:       # only the member's WORDS match: "it won't be kept" must be true before any of them goes
+        try:
+            left = await _rows_left_from_words(svc, user_id, groups)
+        except Exception as exc:  # noqa: BLE001 - it could not be shown: nothing is changed, and nothing is confirmed
+            logger.info("forget_topic: rows behind the matching turns unreadable (%s) - nothing changed", type(exc).__name__)
+            res.store_down = True
+            return res
+        if left:
+            logger.info("forget_topic: user=%s turns match but %d row(s) from them do not - nothing changed", user_id, left)
+            res.rows_left = left       # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
+            return res
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the
     # pending offers, the value registry, the words, the rows): fail closed whenever shadow state exists (a no-op with none),
     # retried by the marker. Nothing was erased, so the member's repeat finds the same turns and rows.
@@ -1046,7 +1074,7 @@ def _turns_naming(user_id: str, lead: str) -> list:
     import turn_forget
 
     pat = memory_forgotten.name_pattern(lead)
-    return turn_forget.turns_matching(user_id, lambda t: bool(pat.search(t)) and not turn_forget.is_forget_instruction(t))
+    return turn_forget.turns_matching(user_id, lambda t: bool(pat.search(t)))
 
 
 async def _floor_rows(svc: Any, user_id: str) -> list:
@@ -1058,7 +1086,7 @@ async def _floor_rows(svc: Any, user_id: str) -> list:
     return out
 
 
-async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: int = 0) -> str:
+async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: int = 0, known: bool = False) -> str:
     """May a forget of ``words`` that matched nothing (and whose recall read-back found nothing near) say "nothing saved"? ``""``: it
     may. ``CANT_TELL_REPLY``: one of the member's recent turns, or one of their own not-forgotten rows in ANY status a forget
     reaches (``_FLOOR_STATUSES``: approved, pending, disputed, superseded - read here, every status, never a caller's partial
@@ -1066,13 +1094,16 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: in
     false. ``RECALL_UNREADABLE`` when that could not be checked: EVERY status is read before any of these answers is chosen, so a
     failed read (or ledger) is never covered up by a turn that names the lead. ``removed``: rows this request already erased (the
     entity forget's sweep of pending / older rows holding the words): something WAS removed whatever the store holds now, so the
-    answer is the entity forget's own removed sentence. Removes nothing, quotes nothing; counts only are logged. Never raises."""
+    answer is the entity forget's own removed sentence. ``known``: the forget already found something stored that its words do not
+    reach (``Result.rows_left``): ``CANT_TELL_REPLY`` once the reads are done. Removes nothing, quotes nothing; counts only are logged. Never raises."""
     if removed > 0:
         return f"Okay — I've forgotten {removed} {'thing' if removed == 1 else 'things'} about {words}."
     try:
         import provenance_answers as pa
 
         rows = await _floor_rows(svc, user_id)      # all of them, first: a failed read decides the reply whatever else is known
+        if known:
+            return CANT_TELL_REPLY
         lead = lead_words(words)
         if not lead:
             return ""
@@ -1096,13 +1127,14 @@ NOTHING_FOUND_REPLY = "I couldn't find anything saved about that, so nothing was
 ENTITY_NOTHING_REPLY = "I don't have anything saved about {name}."
 
 
-async def nothing_saved_reply(svc: Any, user_id: str, words: str, *, entity: bool = False, removed: int = 0) -> tuple:
+async def nothing_saved_reply(svc: Any, user_id: str, words: str, *, entity: bool = False, removed: int = 0,
+                              known: bool = False) -> tuple:
     """THE one producer of a chat forget's "nothing saved": the floor's answer (``nothing_saved_floor``) when it has one, else the
     sentence (``ENTITY_NOTHING_REPLY`` naming ``words`` with ``entity``, else ``NOTHING_FOUND_REPLY``). Call it only once the forget
     found and changed nothing and the recall read-back found nothing near. ``(reply, nothing)``: ``nothing`` is True only when the
-    reply IS the "nothing saved" sentence. ``removed``: see the floor. The shape is pinned: the floor call is the FIRST statement,
+    reply IS the "nothing saved" sentence. ``removed`` / ``known``: see the floor. The shape is pinned: the floor call is the FIRST statement,
     its answer is returned at once, and no other code may touch the two sentences. Never raises."""
-    floor = await nothing_saved_floor(svc, user_id, words, removed=removed)
+    floor = await nothing_saved_floor(svc, user_id, words, removed=removed, known=known)
     if floor:
         return floor, False
     return (ENTITY_NOTHING_REPLY.format(name=words) if entity else NOTHING_FOUND_REPLY), True
@@ -1170,6 +1202,8 @@ async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.
     res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
     tail = await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
     if _nothing_found(res):
+        if getattr(res, "rows_left", 0) and not removed:       # said, and stored in words this topic lacks: nothing was changed
+            return (await nothing_saved_reply(svc, user_id, topic, known=True))[0] + tail, False
         if removed:          # the caller already erased rows for this request: the removed reply, never a "nothing" one (#3156)
             said, _ = await nothing_saved_reply(svc, user_id, topic, removed=removed)
             return said + tail, False

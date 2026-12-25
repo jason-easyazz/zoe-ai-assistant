@@ -415,7 +415,7 @@ def test_an_early_unguarded_return_inside_execute_intent_fails_the_scan():
     assert "execute_intent" in _sentence_refs(via_constant)
 
 
-_CALL = "    floor = await nothing_saved_floor(svc, user_id, words, removed=removed)\n"
+_CALL = "    floor = await nothing_saved_floor(svc, user_id, words, removed=removed, known=known)\n"
 _GUARD = "    if floor:\n        return floor, False\n"
 
 
