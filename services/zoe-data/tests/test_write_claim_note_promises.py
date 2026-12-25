@@ -98,9 +98,44 @@ def _stream(reply: str, cuts) -> str:
 @pytest.mark.parametrize("on", [False, True])
 def test_phrases_are_caught_wherever_the_stream_cuts_them(sentence, on, monkeypatch):
     monkeypatch.setenv("ZOE_FIRST_CLAUSE_RELEASE", "1" if on else "0")
-    for cuts in ([], list(range(1, len(sentence))), [4], [9], [11, 14]):
+    for cuts in ([], list(range(1, len(sentence))), *([c] for c in range(1, len(sentence)))):     # whole, each letter, EVERY cut
         wr.reset()
         assert _stream(sentence, cuts) == HONEST_NOTE, (sentence, cuts)
+
+
+TWO_PROMISES = ["I'll make a note and I'll keep that in mind.", "I'll keep that in mind and I'll make a note.",
+                "I'll make a note, and I'll keep that in mind."]
+
+
+def _with_receipts(reply: str, *kinds) -> str:
+    wr.reset()
+    started = wr.begin()
+    for k in kinds:
+        wr.record("member-a", k, "row-1", "test")
+    return g.guard_text(reply, "member-a", started)
+
+
+@pytest.mark.parametrize("reply", TWO_PROMISES)
+def test_every_promise_in_the_sentence_needs_its_own_receipt(reply):
+    assert set(g.find_claim(reply).kinds) == {"note", "memory"}
+    assert _with_receipts(reply) != reply
+    assert _with_receipts(reply, "note") != reply and _with_receipts(reply, "memory") != reply
+    assert _with_receipts(reply, "note", "memory") == reply
+
+
+@pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll keep that in mind.", "I've made a note of that.",
+                                   "I'll remember that.", "I've made a note and I'll remember that."])
+def test_one_promise_or_no_phrase_is_judged_exactly_as_before(reply):
+    """A note and a memory still vouch for each other when the sentence makes one promise, or holds none of the new phrases."""
+    assert _with_receipts(reply, "note") == reply and _with_receipts(reply, "memory") == reply
+    assert _with_receipts(reply) != reply
+
+
+def test_control_reading_only_the_first_promise_passes_the_reply_wrongly(monkeypatch):
+    real = g._promise_phrases
+    monkeypatch.setattr(g, "_promise_phrases", lambda toks, offset, lang: real(toks, offset, lang)[:1])
+    assert _with_receipts(TWO_PROMISES[0], "note") == TWO_PROMISES[0]
+    assert _with_receipts(TWO_PROMISES[1], "note") == TWO_PROMISES[1]
 
 
 def _without_rows(monkeypatch, tmp_path):

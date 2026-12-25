@@ -331,6 +331,9 @@ class Claim:
     # The whole unit is a bare acknowledgement ("Noted."): any real write backs it, and so does a memory capture queued for this turn
     # (the capture keeps it seconds later, so "I didn't manage to save that" would be the false sentence).
     bare: bool = False
+    # A promise phrase in a unit that claims BOTH a note and a memory ("I'll make a note and I'll keep that in mind"): each needs a
+    # receipt of exactly its own kind. (For one claim alone a note and a memory still vouch for each other, ``write_receipts``.)
+    own_receipts: bool = False
 
 
 # What may stand between a statement and its tag: , ; : and the dashes (em, en, and a SPACED hyphen or double hyphen -
@@ -470,6 +473,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         standing_unit = bool(standing and lang.standing_promises
                              and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
                              and not (unit_toks and unit_toks[0] in lang.temporal_firsts))
+        phrased = False             # does any clause hold a promise phrase?
         prev_claimed = False        # did the clause just before this one claim a write?
         for offset, toks, temporal_tail, head in _clauses(text, lang):
             if head and prev_claimed:
@@ -497,12 +501,12 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     continue
                 # a GENERIC phrase ("got that noted") adds no kind of its own: the clause's specific claim ("I've added milk to your
                 # list, got that noted") still needs ITS receipt, so the verb scan below runs too instead of being skipped
-            pp_kind = None if conditional else _promise_phrase(toks, offset, lang)
-            if pp_kind is not None and standing_unit and not temporal_tail:
+            pp_kinds = () if conditional or not standing_unit or temporal_tail else _promise_phrases(toks, offset, lang)
+            if pp_kinds:
                 # "I'll make a note of that" / "I'll keep that in mind": a standing promise matched as a WHOLE phrase only. The verb
                 # scan below still runs: "I'll make a note and I've added milk to your list" needs BOTH receipts.
-                found.append(((pp_kind,), True))
-                prev_claimed = True
+                found.append((pp_kinds, True))
+                phrased = prev_claimed = True
             for i, tok in enumerate(toks):
                 if offset + i >= LEAD_TOKENS:
                     break               # streaming cannot see past here before it must release the unit (module docstring)
@@ -608,7 +612,8 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             honest = _honest_line(ordered, lang)
             # ANY in-progress clause defers the whole unit to the end of the turn (a reminder "I'm setting now" may land after the
             # sentence); judged then, every kind still needs its own receipt.
-            return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found))
+            return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found),
+                         own_receipts=phrased and {"note", "memory"} <= specific)
     return None
 
 
@@ -693,16 +698,15 @@ def _phrase_led(toks: list, k: int, lang: "_Lang") -> bool:
     return _promise_led(toks, k, lang, lang.phrase_subjects)
 
 
-def _promise_phrase(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
-    """The kind of a whole-phrase STANDING promise ("I'll make a note", "I'll keep that in mind", ``_phrase_led``) starting within the
-    unit's first ``LEAD_TOKENS`` words, else None."""
-    for k in range(len(toks)):
-        if offset + k >= LEAD_TOKENS:
-            break
+def _promise_phrases(toks: list, offset: int, lang: "_Lang") -> tuple:
+    """The kinds of EVERY whole-phrase STANDING promise ("I'll make a note", "I'll keep that in mind", ``_phrase_led``) starting within
+    the unit's first ``LEAD_TOKENS`` words, in order: "I'll make a note and I'll keep that in mind" is two promises."""
+    kinds: list = []
+    for k in range(min(len(toks), max(0, LEAD_TOKENS - offset))):
         for ptoks, kind in lang.promise_phrases or ():
-            if tuple(toks[k:k + len(ptoks)]) == ptoks and _phrase_led(toks, k, lang):
-                return kind
-    return None
+            if kind not in kinds and tuple(toks[k:k + len(ptoks)]) == ptoks and _phrase_led(toks, k, lang):
+                kinds.append(kind)
+    return tuple(kinds)
 
 
 def _phrase_hold(toks: list, *, partial_tail: bool) -> bool:
@@ -1029,6 +1033,10 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
     tool has finished, and a tool that failed leaves no receipt (review, #2004). A receipt made inside ANOTHER concurrent turn
     of the same user does not count (``write_receipts``)."""
     kinds = _judged_kinds(claim)
+
+    def _own(receipt, kind: str) -> bool:        # ``own_receipts``: a note never vouches for the memory promised beside it
+        return not (claim.own_receipts and kind in ("note", "memory")) or receipt.kind == kind
+
     if is_recap_question(user_text):
         # "did you add milk?" asks about EARLIER turns: any of the user's recent writes, whichever turn made them.
         since = float(min(started, write_receipts.now() - RECAP_WINDOW_S))      # a plain float: no turn filter
@@ -1040,11 +1048,14 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
         # promise about the future, never evidence of an earlier save
         def _has(kind=None):
             rs = write_receipts.since(user_id, since, [kind] if kind else None, turn=turn)
-            return any(r.source != "pending_capture" and (kind or r.kind not in write_receipts.NOT_A_WRITE) for r in rs)
+            return any(r.source != "pending_capture" and (_own(r, kind) if kind else r.kind not in write_receipts.NOT_A_WRITE)
+                       for r in rs)
 
         return _has() if not kinds else all(_has(kind) for kind in kinds)
     if not kinds:
         return write_receipts.has(user_id, since, turn=turn) or (claim.bare and write_receipts.has(user_id, since, "memory", turn=turn))
+    if claim.own_receipts:
+        return all(any(_own(r, kind) for r in write_receipts.since(user_id, since, [kind], turn=turn)) for kind in kinds)
     return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in kinds)
 
 
