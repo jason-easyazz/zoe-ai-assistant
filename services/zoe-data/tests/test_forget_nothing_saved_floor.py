@@ -147,6 +147,22 @@ def test_a_failed_read_of_any_status_is_never_nothing_saved(svc, monkeypatch, st
         assert reply.startswith(forget_topic.RECALL_UNREADABLE), reply
 
 
+@pytest.mark.parametrize("status", ["approved", "pending", "disputed", "superseded"])
+def test_a_failed_read_wins_over_a_turn_that_names_the_lead(svc, monkeypatch, status):
+    """Every status is read before a reply is chosen: a turn naming Orlith never covers up a read that failed (review of 93d399a3d).
+    Control: ``test_a_recent_turn_with_nothing_stored_yet_cannot_tell`` (the same turn, healthy reads: the can't-tell sentence)."""
+    turn_forget.note_user_turn(A, SAID)
+    real = svc.list_own_by_status_strict                                      # the floor's own read; the entity lookup stays healthy
+
+    async def flaky(**k):
+        if k.get("status") == status:
+            raise memory_service.MemoryServiceError(f"{status} unreadable")
+        return await real(**k)
+
+    monkeypatch.setattr(svc, "list_own_by_status_strict", flaky)
+    assert _say(ASK).startswith(forget_topic.RECALL_UNREADABLE)
+
+
 def test_a_healthy_read_of_every_status_is_the_control(svc):
     _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
     assert _say(ASK).startswith(ENTITY_NOTHING)
@@ -330,39 +346,41 @@ def _stray_literals(source: str) -> set:
 
 
 def _sentence_refs(source: str) -> set:
-    """The functions (or ``<module>``) that READ one of the two sentence constants (a name or an attribute). Pure."""
+    """Every function (or ``<module>``) that touches one of the two sentence constants in ANY way: a name read or rebound, an
+    attribute, an import, the constant's name as a string (``getattr``). Only their own module-level definitions are left out. Pure."""
+    tree = ast.parse(source)
+    definitions = {id(n.targets[0]) for n in tree.body if isinstance(n, ast.Assign) and len(n.targets) == 1}
     out = set()
-    for node, fn, _t in _walk_scoped(ast.parse(source)):
-        if (isinstance(node, ast.Name) and node.id in _SENTENCES and isinstance(node.ctx, ast.Load)) or \
-                (isinstance(node, ast.Attribute) and node.attr in _SENTENCES):
+    for node, fn, _t in _walk_scoped(tree):
+        if (isinstance(node, ast.Name) and node.id in _SENTENCES and id(node) not in definitions) \
+                or (isinstance(node, ast.Attribute) and node.attr in _SENTENCES) \
+                or (isinstance(node, ast.alias) and node.name in _SENTENCES) \
+                or (isinstance(node, ast.Constant) and node.value in _SENTENCES):
             out.add(fn or "<module>")
     return out
 
 
-def _floor_dominates(source: str) -> bool:
-    """In ``nothing_saved_reply``: ``x = await nothing_saved_floor(...)``, then ``if x: return ...``, and only AFTER that statement any
-    return that reads a sentence. Pure."""
-    fn = next((n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.AsyncFunctionDef) and n.name == _PRODUCER), None)
-    if fn is None:
+def _floor_comes_first(source: str) -> bool:
+    """The producer's SHAPE, not its returns: its first statement (after the docstring) is ``x = await nothing_saved_floor(...)`` and
+    its second is ``if x: return x, ...`` and nothing else. Everything else it can do or return is then after the floor. Pure."""
+    fns = [n for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == _PRODUCER]
+    if len(fns) != 1:
         return False
-    floor_name, guard_at = None, None
-    for i, stmt in enumerate(fn.body):
-        if floor_name is None and isinstance(stmt, ast.Assign) and any(
-                isinstance(c, ast.Call) and getattr(c.func, "id", getattr(c.func, "attr", "")) == "nothing_saved_floor"
-                for c in ast.walk(stmt.value)):
-            floor_name = stmt.targets[0].id if isinstance(stmt.targets[0], ast.Name) else None
-        elif floor_name and guard_at is None and isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) \
-                and stmt.test.id == floor_name and any(
-                    isinstance(b, ast.Return) and b.value is not None
-                    and any(isinstance(x, ast.Name) and x.id == floor_name for x in ast.walk(b.value)) for b in stmt.body):
-            guard_at = i            # the guard RETURNS the floor's own answer, not merely "returns something"
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Return) and node.value is not None and any(
-                    (isinstance(x, ast.Name) and x.id in _SENTENCES) or (isinstance(x, ast.Attribute) and x.attr in _SENTENCES)
-                    for x in ast.walk(node.value)):
-                if guard_at is None or i <= guard_at:
-                    return False
-    return guard_at is not None
+    body = fns[0].body[1:] if ast.get_docstring(fns[0]) is not None else fns[0].body
+    if len(body) < 2:
+        return False
+    call, guard = body[0], body[1]
+    if not (isinstance(call, ast.Assign) and len(call.targets) == 1 and isinstance(call.targets[0], ast.Name)
+            and isinstance(call.value, ast.Await) and isinstance(call.value.value, ast.Call)
+            and isinstance(call.value.value.func, ast.Name) and call.value.value.func.id == "nothing_saved_floor"):
+        return False
+    name = call.targets[0].id
+    if not (isinstance(guard, ast.If) and isinstance(guard.test, ast.Name) and guard.test.id == name and not guard.orelse
+            and len(guard.body) == 1 and isinstance(guard.body[0], ast.Return)):
+        return False
+    said = guard.body[0].value
+    said = said.elts[0] if isinstance(said, ast.Tuple) and said.elts else said
+    return isinstance(said, ast.Name) and said.id == name
 
 
 def _service_modules():
@@ -376,9 +394,8 @@ def test_the_sentences_have_one_producer_and_it_asks_the_floor_first():
                                                "through forget_topic.nothing_saved_reply")
     for path in _service_modules():
         refs = _sentence_refs(path.read_text())
-        allowed = {_PRODUCER} if path.name == "forget_topic.py" else set()
-        assert refs <= allowed, (str(path.relative_to(_HERE)), refs)
-    assert _floor_dominates((_HERE / "forget_topic.py").read_text())
+        assert refs == ({_PRODUCER} if path == _HERE / "forget_topic.py" else set()), (str(path.relative_to(_HERE)), refs)
+    assert _floor_comes_first((_HERE / "forget_topic.py").read_text())
 
 
 def _plant_in_execute_intent(source: str, statement: str) -> str:
@@ -398,14 +415,37 @@ def test_an_early_unguarded_return_inside_execute_intent_fails_the_scan():
     assert "execute_intent" in _sentence_refs(via_constant)
 
 
-def test_a_sentence_returned_before_the_floor_fails_the_dominance_check():
+_CALL = "    floor = await nothing_saved_floor(svc, user_id, words, removed=removed)\n"
+_GUARD = "    if floor:\n        return floor, False\n"
+
+
+@pytest.mark.parametrize("old,new", [
+    (_CALL, "    x = NOTHING_FOUND_REPLY\n    if entity:\n        return x, True\n" + _CALL),                # the local-variable bypass
+    (_CALL, "    if entity:\n        return ENTITY_NOTHING_REPLY.format(name=words), True\n" + _CALL),   # the floor below a return
+    (_CALL + _GUARD, _GUARD.replace("floor", "entity") + _CALL + _GUARD),                               # ... below any return at all
+    (_GUARD, ""),                                                                                       # no guard
+    (_GUARD, _GUARD.replace("return floor", "return None")),                                            # the floor's answer dropped
+    (_GUARD, "    if floor:\n        floor = NOTHING_FOUND_REPLY\n        return floor, False\n"),        # ... or replaced
+], ids=["local-variable", "return-before-floor", "any-return-before-floor", "no-guard", "answer-dropped", "answer-replaced"])
+def test_a_producer_that_does_not_start_with_the_floor_fails_the_pin(old, new):
     real = (_HERE / "forget_topic.py").read_text()
-    assert _floor_dominates(real)
-    early = real.replace("    floor = await nothing_saved_floor(svc, user_id, words)\n",
-                         "    if entity:\n        return ENTITY_NOTHING_REPLY.format(name=words)\n"
-                         "    floor = await nothing_saved_floor(svc, user_id, words)\n", 1)
-    assert early != real and not _floor_dominates(early)
-    no_guard = real.replace("    if floor:\n        return floor, False\n", "", 1)
-    assert no_guard != real and not _floor_dominates(no_guard)
-    wrong_answer = real.replace("    if floor:\n        return floor, False\n", "    if floor:\n        return None, False\n", 1)
-    assert wrong_answer != real and not _floor_dominates(wrong_answer)      # a guard that drops the floor's answer fails
+    assert _floor_comes_first(real) and real.count(old) == 1
+    assert not _floor_comes_first(real.replace(old, new))
+
+
+@pytest.mark.parametrize("planted", [
+    "def other():\n    return NOTHING_FOUND_REPLY\n", "def other():\n    x = ENTITY_NOTHING_REPLY\n    return x\n",
+    "def other():\n    return getattr(forget_topic, 'NOTHING_FOUND_REPLY')\n",
+    "def other():\n    from forget_topic import NOTHING_FOUND_REPLY as x\n    return x\n", "ALIAS = NOTHING_FOUND_REPLY\n",
+], ids=["read", "local-variable", "getattr", "import-alias", "module-alias"])
+def test_a_sentence_constant_touched_outside_the_producer_fails_the_pin(planted):
+    real = (_HERE / "forget_topic.py").read_text()
+    assert _sentence_refs(real) == {_PRODUCER}
+    assert _sentence_refs(real + "\n\n" + planted) == {_PRODUCER, "<module>" if planted.startswith("ALIAS") else "other"}
+
+
+def test_both_nothing_found_paths_call_the_producer():
+    callers = {(mod, fn) for mod in ("intent_router", "forget_topic") for node, fn, _t in
+               _walk_scoped(ast.parse((_HERE / f"{mod}.py").read_text()))
+               if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == _PRODUCER}
+    assert callers == {("intent_router", "execute_intent"), ("forget_topic", "_general")}, callers

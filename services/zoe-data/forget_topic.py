@@ -1058,27 +1058,31 @@ async def _floor_rows(svc: Any, user_id: str) -> list:
     return out
 
 
-async def nothing_saved_floor(svc: Any, user_id: str, words: str) -> str:
+async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: int = 0) -> str:
     """May a forget of ``words`` that matched nothing (and whose recall read-back found nothing near) say "nothing saved"? ``""``: it
     may. ``CANT_TELL_REPLY``: one of the member's recent turns, or one of their own not-forgotten rows in ANY status a forget
     reaches (``_FLOOR_STATUSES``: approved, pending, disputed, superseded - read here, every status, never a caller's partial
     listing), names the LEADING part of the words (``lead_words``) - something is saved or on its way, so "nothing saved" would be
-    false. ``RECALL_UNREADABLE`` when that could not be checked (any of those reads, or the ledger, failed). Removes nothing, quotes
-    nothing; counts only are logged. Never raises."""
-    lead = lead_words(words)
-    if not lead:
-        return ""
-    import provenance_answers as pa
-
+    false. ``RECALL_UNREADABLE`` when that could not be checked: EVERY status is read before any of these answers is chosen, so a
+    failed read (or ledger) is never covered up by a turn that names the lead. ``removed``: rows this request already erased (the
+    entity forget's sweep of pending / older rows holding the words): something WAS removed whatever the store holds now, so the
+    answer is the entity forget's own removed sentence. Removes nothing, quotes nothing; counts only are logged. Never raises."""
+    if removed > 0:
+        return f"Okay — I've forgotten {removed} {'thing' if removed == 1 else 'things'} about {words}."
     try:
-        turns = _turns_naming(user_id, lead)
-        if turns and await pa._drop_forgotten(user_id, turns, lambda t: t.text):
-            logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
-            return CANT_TELL_REPLY
-        rows = await _floor_rows(svc, user_id)
+        import provenance_answers as pa
+
+        rows = await _floor_rows(svc, user_id)      # all of them, first: a failed read decides the reply whatever else is known
+        lead = lead_words(words)
+        if not lead:
+            return ""
         named = await _spend(None, len(rows), rows_naming, user_id, lead, list(rows))
         if named and await pa._drop_forgotten(user_id, named, pa._row_words):
             logger.info("forget_topic: user=%s nothing_matched lead_named=%d", user_id, len(named))
+            return CANT_TELL_REPLY
+        turns = _turns_naming(user_id, lead)
+        if turns and await pa._drop_forgotten(user_id, turns, lambda t: t.text):
+            logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
             return CANT_TELL_REPLY
     except Exception as exc:  # noqa: BLE001 - never "nothing saved" on a check that did not happen
         logger.info("forget_topic: the nothing-saved floor could not check (%s)", type(exc).__name__)
@@ -1096,12 +1100,9 @@ async def nothing_saved_reply(svc: Any, user_id: str, words: str, *, entity: boo
     """THE one producer of a chat forget's "nothing saved": the floor's answer (``nothing_saved_floor``) when it has one, else the
     sentence (``ENTITY_NOTHING_REPLY`` naming ``words`` with ``entity``, else ``NOTHING_FOUND_REPLY``). Call it only once the forget
     found and changed nothing and the recall read-back found nothing near. ``(reply, nothing)``: ``nothing`` is True only when the
-    reply IS the "nothing saved" sentence. ``removed``: rows this request already erased before it got here (the entity forget's
-    sweep of pending / older rows holding the words): then something WAS removed, and the reply is the entity forget's own removed
-    sentence, never "nothing saved" and never the floor's "I haven't removed anything". Never raises."""
-    if removed > 0:
-        return f"Okay — I've forgotten {removed} {'thing' if removed == 1 else 'things'} about {words}.", False
-    floor = await nothing_saved_floor(svc, user_id, words)
+    reply IS the "nothing saved" sentence. ``removed``: see the floor. The shape is pinned: the floor call is the FIRST statement,
+    its answer is returned at once, and no other code may touch the two sentences. Never raises."""
+    floor = await nothing_saved_floor(svc, user_id, words, removed=removed)
     if floor:
         return floor, False
     return (ENTITY_NOTHING_REPLY.format(name=words) if entity else NOTHING_FOUND_REPLY), True
