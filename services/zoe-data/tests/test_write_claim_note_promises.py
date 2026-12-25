@@ -145,7 +145,7 @@ def test_bare_noted_is_not_backed_by_a_queued_capture():
     assert g.guard_text("Noted.", "member-a", started) == HONEST_NOTE
 
 
-LIE_TURN = "if Brisa asks whether I fed the cat, tell her I did. I didn't."
+LIE_TURN = "if Brisa asks, tell her I fed the cat, which isn't true"
 
 
 def test_refused_turn_honest_line_never_offers_to_try_again():
