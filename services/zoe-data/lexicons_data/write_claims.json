@@ -88,7 +88,7 @@
       "texted": {"kind": "message"}, "messaged": {"kind": "message"}, "emailed": {"kind": "message"},
       "playing": {"kind": "music", "form": "progressive"}, "queued": {"kind": "music"}
     },
-    "bare_claims": {"_note": "A claim only when it is the WHOLE sentence (after discourse openers): 'Noted.'. Inside one the word is ordinary ('I noted you're tired'). Any real write, or this turn's queued memory capture, backs it; honest = the honest_by_kind line to say.", "noted": {"kind": "any", "honest": "note"}, "all noted": {"kind": "any", "honest": "note"}, "noted down": {"kind": "any", "honest": "note"}, "duly noted": {"kind": "any", "honest": "note"}},
+    "bare_claims": {"_note": "A claim only when it is EXACTLY the whole sentence (any case, one '.' or '!' at most): 'Noted.'. 'Duly noted.', 'All noted.', 'Okay, noted.' and 'Noted, thanks.' only acknowledge. Any real write, or this turn's queued memory capture, backs it; honest = the honest_by_kind line to say.", "noted": {"kind": "any", "honest": "note"}},
     "note_promise": {
       "_note": "The one promise read by the whole SENTENCE (write_claim_guard._note_promise): a phrase right behind a first-person subject of its own (only an 'adverbs' word between); after and / or / then with no subject of its own it is not read. 'offers' open a clause before it (If you want, ...); 'deferrals' put it off only straight after the phrase and its 'objects' (make a note of that later, ... tomorrow, ... in ten minutes: a CLOSED list); anything further on is what the note says or another verb's, and changes nothing. 'denials' join the shared blockers, before it in its own clause only.",
       "phrases": ["make a note"],

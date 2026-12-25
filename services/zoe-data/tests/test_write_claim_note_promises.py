@@ -212,13 +212,14 @@ PROMISES = [
     "Okay, I'll make a note to tell Corvin yes.", "I'll make a note to tell Corvin when he asks.",
     "I'll make a note that you don't like olives.", "I'll make a note for later.", "Don't worry I'll make a note.",
     "I'm not sure if it opens early, so I'll make a note.", "I'll definitely make a note.",
-    "Noted!", "Okay, noted.", "All noted.",
+    "Noted.", "noted!", "Noted", "NOTED.",
 ]
 NOT_PROMISES = [
     "I won't make a note.", "I will not make a note of that.", "Maybe I'll make a note.", "Want me to make a note?", "Shall I make a note?",
     "I can make a note if you like.", "Let me know if it opens and I'll make a note.", "I can't add it yet, but if you want, I'll make a note.",
     "When you are ready, I'll make a note.", "I'll make a note of that later.", "I'll probably make a note.",
     "Make a note of the gate code before you leave.", "Let's make a note of it for Saturday.", "I noted that you sound tired.",
+    "Duly noted.", "All noted.", "Noted down.", "Noted, thanks.", "Noted that.", "Okay, noted.", "Noted...", "Noted!!", "Noted?",
     "Noted that the store closes at 5.", "I'll make a list of ideas for you.", "I'll keep that in mind.",
 ]
 
@@ -391,6 +392,7 @@ ORDINARY = [
     "You could make a note of that on the fridge, or tell Odrick.", "You should keep that in mind, because the shop shuts early.",
     "Most people keep it in mind for a day or two, then they forget.", "She might make a note of it, but I would not count on it.",
     "Let's make a note of it when we plan the garden, shall we?", "I'll keep that in mind, and you can relax.", "Do keep this in mind, the oven runs hot at the back.",
+    "Noted, thanks.", "Noted, thanks for the update about the shed and the gate, I like the plan.", "Duly noted.",
     "Noted that the store closes at 5, so an early start helps.", "The recipe noted two eggs, and a pinch of salt.",
     "On a clear night you can see the ridge from the porch if you make a point of looking north.",
     "The best way to have soft bread all week long is to always keep a lid on it.",

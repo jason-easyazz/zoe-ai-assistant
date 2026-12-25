@@ -148,7 +148,7 @@ class _Lang:
     claim_phrases: tuple = ()
     phrase_firsts: frozenset = frozenset()    # their first words: a unit holding one early may become a claim (streaming hold)
     # The NOTE promise ("I'll make a note") and the bare "Noted.": their own words, read by ``_note_promise`` / ``find_claim`` only.
-    bare_claims: dict = None                  # whole-unit token tuple -> (kind, honest-line kind)
+    bare_claims: dict = None                  # the EXACT whole sentence (any case, one "." or "!" at most) -> (kind, honest-line kind)
     note_promise: dict = None                 # field -> token tuples (``_NOTE_FIELDS``); None = the language has no row
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
@@ -278,7 +278,7 @@ def _langs() -> tuple:
             standing_promises=bool(lex.get("standing_promises")), promise_deferrals=phrases("promise_deferrals"),
             standing_skip_openers=tuple(tuple(p.split()) for p in phrases("standing_skip_openers")),
             claim_phrases=claim_phrases, phrase_firsts=frozenset(p[0] for p, _ in claim_phrases),
-            bare_claims={tuple(_phrase(k).split()): (str(v.get("kind") or "any"), str(v.get("honest") or ""))
+            bare_claims={_phrase(k): (str(v.get("kind") or "any"), str(v.get("honest") or ""))
                          for k, v in (lex.get("bare_claims") or {}).items() if not str(k).startswith("_")},
             note_promise={f: tuple(tuple(_phrase(x).split()) for x in lex["note_promise"].get(f) or []) for f in _NOTE_FIELDS}
             if lex.get("note_promise") else None,
@@ -456,9 +456,9 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         unit_toks = tokenize(text)
         while unit_toks and unit_toks[0] in lang.discourse:
             unit_toks = unit_toks[1:]
-        bare = (lang.bare_claims or {}).get(tuple(unit_toks))
+        bare = (lang.bare_claims or {}).get(_BARE_END_RE.sub("", _fold(sentence or "").strip()))
         if bare is not None:
-            kind, honest_kind = bare        # "Noted." as the whole unit says it is kept
+            kind, honest_kind = bare        # exactly "Noted." says it is kept; "Duly noted." / "Noted, thanks." only acknowledge
             return Claim(kinds=() if kind == "any" else (kind,), lang=lang.code, in_progress=False, bare=True,
                          honest=(lang.honest_by_kind or {}).get(honest_kind) or _honest_line(() if kind == "any" else (kind,), lang))
         noted = _note_promise(text, lang)
@@ -682,6 +682,7 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
 # ── the note promise ("I'll make a note") ──────────────────────────────────────────────────────────────────────────────
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
 _NOTE_FIELDS = ("phrases", "subjects", "adverbs", "joiners", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
+_BARE_END_RE = re.compile(r"[.!]\Z")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
 
 
