@@ -112,6 +112,11 @@ LANES += (
                      "services/zoe-data/tests/test_reminder_schedule_postgres.py",
                      "services/zoe-data/tests/test_home_devices_postgres.py"),
          extra_args=("--override-ini=asyncio_mode=auto",)),
+    # validate.yml's "Panel action queue rules on CI PostgreSQL" step (its own database, zoe_test_ci; skips locally without
+    # ZOE_TEST_PG_URL): who may read / acknowledge a panel's queued actions, on real PostgreSQL
+    Lane("panel-queue-pg", "services/zoe-data/tests", None, ("services/zoe-data",), None,
+         only_files=("services/zoe-data/tests/test_voice_panel_delivery_postgres.py",),
+         extra_args=("--override-ini=asyncio_mode=auto",)),
 )
 LANE_ENV = {"ZOE_DATA_DB": ":memory:", "ZOE_MEMORY_STARTUP_STRICT": "false"}
 

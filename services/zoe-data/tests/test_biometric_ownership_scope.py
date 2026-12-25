@@ -280,10 +280,11 @@ async def test_admin_may_enroll_on_behalf_of_another_member(monkeypatch, face_en
 
 def _pin_at(monkeypatch, member, seen=None):
     """Who holds a fresh PIN sign-in at the panel (None = nobody). ``seen`` records which panel the server asked about."""
-    async def _pin(panel_id):
+    async def _pin(panel_id, only_user=None):
         if seen is not None:
             seen.append(panel_id)
-        return member(panel_id) if callable(member) else member
+        who = member(panel_id) if callable(member) else member
+        return who if only_user in (None, who) else None      # a keyed read matches only that member's row
 
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", _pin)
 
@@ -356,7 +357,7 @@ async def test_the_pin_member_is_looked_up_for_the_TOKENS_panel_never_the_payloa
 
 
 async def test_a_failed_sign_in_lookup_is_nobody(monkeypatch, face_enabled):
-    async def _boom(_panel):
+    async def _boom(_panel, only_user=None):
         raise RuntimeError("db down")
 
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", _boom)

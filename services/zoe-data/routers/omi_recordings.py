@@ -331,7 +331,7 @@ async def link_my_pendant(body: _Link, user: dict = Depends(_require_member)):
     import omi_linking
     panel_id = body.panel_id.strip()
     try:
-        here = await biometric_scope._fresh_panel_member(panel_id)
+        here = await biometric_scope._fresh_panel_member(panel_id, only_user=str(user.get("user_id") or "") or None)   # keyed
     except Exception:  # noqa: BLE001 - unknown = not proven
         here = None
     if not panel_id or here != user["user_id"]:

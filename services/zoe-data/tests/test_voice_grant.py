@@ -53,6 +53,7 @@ def _env(monkeypatch):
     import manner_block
 
     monkeypatch.setattr(panel_principal, "request_is_this_panel", _this_panel)
+    monkeypatch.setattr(panel_principal, "request_is_this_panel_strict", _this_panel)   # what voice_grant asks (the strict proof)
     monkeypatch.setattr(manner_block, "is_adult", _adult)
     monkeypatch.setattr(relay_ingress, "is_relay", lambda request: False)
     yield {"now": now, "at": at}
@@ -335,11 +336,11 @@ async def test_show_my_contacts_switches_the_screen_and_a_lookup_does_not(monkey
         return 1
 
     monkeypatch.setattr(vs, "send_to_panel", _send)
-    assert await v._open_contacts_screen(PANEL_A, text) is opens
+    assert await v._open_contacts_screen(PANEL_A, text, deliver_to=None) is opens
     assert sent == ([(PANEL_A, "voice_screen", {"panel_id": PANEL_A, "screen": "person"})] if opens else [])
     monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "0")                        # control
     sent.clear()
-    assert await v._open_contacts_screen(PANEL_A, text) is False and sent == []
+    assert await v._open_contacts_screen(PANEL_A, text, deliver_to=None) is False and sent == []
 
 
 def test_the_contacts_branch_opens_the_screen_after_speaking():

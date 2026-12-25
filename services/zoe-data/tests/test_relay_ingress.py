@@ -187,8 +187,9 @@ def _env(monkeypatch):
     # The voice lane's freshness authority (a fresh PIN panel session), faked at its seam: FRESH[panel_id] = member id.
     stub = types.ModuleType("routers.voice_tts")
 
-    async def _resolve_fresh_panel_member(panel_id, fallback_db=None):
-        return FRESH.get(panel_id)
+    async def _resolve_fresh_panel_member(panel_id, fallback_db=None, *, only_user=None):
+        who = FRESH.get(panel_id)
+        return who if only_user in (None, who) else None      # a read keyed by one member matches only their row
 
     stub._resolve_fresh_panel_member = _resolve_fresh_panel_member
     monkeypatch.setitem(sys.modules, "routers.voice_tts", stub)

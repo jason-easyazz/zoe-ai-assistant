@@ -488,7 +488,8 @@ def test_lanes_mirror_validate_workflow():
     wf = (REPO / ".github/workflows/validate.yml").read_text()
     job = wf.split("\n  zoe-data-py312:")[0]
     lanes = {ln.name: ln for ln in at.LANES}
-    assert set(lanes) == {"zoe-data", "tests-unit", "zoe-auth", "ha-bridge", "people-mempalace", "people-graph-pg"}
+    assert set(lanes) == {"zoe-data", "tests-unit", "zoe-auth", "ha-bridge", "people-mempalace", "people-graph-pg",
+                          "panel-queue-pg"}
     # every by-path pytest step in validate.yml is some lane's only_files (no step left unmirrored)
     by_path = set(re.findall(r"^\s+((?:services|tests)/\S+/test_\w+\.py)\s*\\?$", job, re.M))
     assert by_path == {f for ln in at.LANES for f in ln.only_files}, by_path
@@ -503,7 +504,8 @@ def test_lanes_mirror_validate_workflow():
     assert lanes["zoe-auth"].python_from == "scripts/maintenance/zoe_auth_tests.sh"
     assert (REPO / lanes["zoe-auth"].python_from).is_file()
     assert not any(ln.python_from for ln in at.LANES if ln.name != "zoe-auth")
-    for f in lanes["ha-bridge"].only_files + lanes["people-mempalace"].only_files + lanes["people-graph-pg"].only_files:
+    for f in (lanes["ha-bridge"].only_files + lanes["people-mempalace"].only_files + lanes["people-graph-pg"].only_files
+              + lanes["panel-queue-pg"].only_files):
         assert f in job
     # the device settings' one-statement saves run on CI's real PostgreSQL (#2789 review, 1 December), not only on sqlite
     assert "services/zoe-data/tests/test_home_devices_postgres.py" in lanes["people-graph-pg"].only_files

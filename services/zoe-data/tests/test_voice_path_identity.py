@@ -522,11 +522,12 @@ async def test_enrolment_and_adaptation_are_refused_over_the_relay(monkeypatch):
 # ── 5. who the home door asks as, while an adult's PIN sign-in on the panel is fresh; every other door sees main's actor ──────
 #: (speaker, the SHARED actor main's code sets after its rebind - every door but home reads it, lookups included -, the HOME
 #: door's asker, the speaker the home note carries). The shared actor is derived from main's own lines, kept byte for byte:
-#: ``_scope_identity_user`` (VS ``observe_turn``: a verified voice of another member than the fresh PIN's gets no scope; an
-#: unidentified voice gets the PIN member; a named guest is reset to none) and ``if _scope_identity_user: rebind_actor(...)``.
+#: ``_scope_identity_user`` (``VoicePrincipal`` heads it: a voice the gate recognised is that member even over another member's
+#: fresh PIN - owner decision 2026-12-22; an unidentified voice gets the PIN member; a named guest is reset to none) and
+#: ``if _scope_identity_user: rebind_actor(...)``. (Before 2026-12-22 a recognised other member got no scope: the panel.)
 _PIN_CASES = [
-    ("child", "guest", "kip", "kip"),          # (b) a recognised child: main leaves the panel; the HOME door asks as the child
-    ("member", "guest", "remy", "remy"),       # (c) another member below adult
+    ("child", "kip", "kip", "kip"),            # (b) a recognised child: every door acts as the child (the child's level)
+    ("member", "remy", "remy", "remy"),        # (c) another member below adult: that member
     ("guest", "guest", None, None),            # (a) a named guest: the panel everywhere
     ("nobody", "alice", "alice", None),        # a voice identified as nobody: follows the PIN sign-in (owner decision 2026-11-30)
 ]
@@ -538,8 +539,9 @@ async def test_the_shared_actor_is_mains_and_only_the_home_door_asks_as_this_tur
     """``ZOE_VOICE_SESSION`` on, Alice's fresh PIN on the panel. The SHARED actor (``kernel_door.acting``), which the lookups,
     messages, music and every other door read, is EXACTLY what main sets; a lookup in this turn is therefore checked and
     recorded as main records it. Only the HOME door reads this turn's speaker, from its own note (``home_opening.decide``).
-    Control run: ``shared_rebind_to_speaker`` (``rebind_actor(<verified speaker> or _scope_identity_user)``, the previous
-    line) changes the shared actor for the child: ``assert 'kip' == 'guest'``."""
+    Since the owner's decision of 2026-12-22 a voice the gate recognised IS that member's turn, so the shared actor for a
+    recognised child or member is that person. Control run: the old voice-session refusal (``pin_session_other_member``) made
+    the child and member cases fail (``assert 'guest' == 'kip'``)."""
     import home_opening
     import kernel_door
     import named_guests
@@ -562,7 +564,9 @@ async def test_the_shared_actor_is_mains_and_only_the_home_door_asks_as_this_tur
         return {"handled": True, "spoken_summary": "Done.", "intent": {"domain": "smart_home", "action": "turn_on"},
                 "skybridge_context": {"domain": "smart_home"}, "cards": []}
 
-    monkeypatch.setitem(sys.modules, "skybridge_service", types.SimpleNamespace(resolve_skybridge_request=record))
+    # the voice-session step-up check classifies the turn (a recognised voice now has its own session): not a step-up turn
+    monkeypatch.setitem(sys.modules, "skybridge_service", types.SimpleNamespace(
+        resolve_skybridge_request=record, classify_skybridge_intent=lambda *_a, **_k: None))
     member = {"child": "kip", "member": "remy"}.get(speaker)
 
     async def accepted(payload, caller):
