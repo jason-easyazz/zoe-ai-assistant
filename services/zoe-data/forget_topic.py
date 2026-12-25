@@ -1063,16 +1063,19 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: in
     may. ``CANT_TELL_REPLY``: one of the member's recent turns, or one of their own not-forgotten rows in ANY status a forget
     reaches (``_FLOOR_STATUSES``: approved, pending, disputed, superseded - read here, every status, never a caller's partial
     listing), names the LEADING part of the words (``lead_words``) - something is saved or on its way, so "nothing saved" would be
-    false. ``RECALL_UNREADABLE`` when that could not be checked: EVERY status is read before any of these answers is chosen, so a
-    failed read (or ledger) is never covered up by a turn that names the lead. ``removed``: rows this request already erased (the
+    false. ``RECALL_UNREADABLE`` when that could not be checked: EVERY status AND the forget ledger are read before any of these answers
+    is chosen, so a failed read is never covered up by a turn that names the lead, nor by a lead that is empty or matches nothing. ``removed``: rows this request already erased (the
     entity forget's sweep of pending / older rows holding the words): something WAS removed whatever the store holds now, so the
     answer is the entity forget's own removed sentence. Removes nothing, quotes nothing; counts only are logged. Never raises."""
     if removed > 0:
         return f"Okay — I've forgotten {removed} {'thing' if removed == 1 else 'things'} about {words}."
     try:
+        import memory_forgotten
         import provenance_answers as pa
 
         rows = await _floor_rows(svc, user_id)      # all of them, first: a failed read decides the reply whatever else is known
+        if memory_forgotten.configured():           # ... and the forget ledger, whether or not anything below matches (with no
+            await memory_forgotten.active_hashes(user_id, strict=True)      # salt there is no ledger to read, as every reader has it)
         lead = lead_words(words)
         if not lead:
             return ""
