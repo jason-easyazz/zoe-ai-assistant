@@ -6,6 +6,7 @@ import ast
 import asyncio
 import datetime as dt
 import json
+import random
 import re
 import sys
 from pathlib import Path
@@ -254,7 +255,8 @@ def test_every_surface_code_has_a_claim_here_and_an_entry_in_the_map():
 @pytest.mark.parametrize("surface", sorted(checks.SURFACES))
 def test_only_a_claim_on_a_counted_surface_goes_on(go, surface):
     reply, counted = SURFACE_CLAIMS[surface]
-    assert [(c["rule_branch"], c["surface"]) for c in checks.write_claims(reply)] == [("floor", surface)]
+    assert checks.claim_detail(reply)["rule_branch"] == "floor"
+    assert [c["surface"] for c in checks.counted_claims(reply)] == ([surface] if counted else [])
     svc, counter = Svc({TEACH: reply}), FakeCounter()
     rc, res, text = go(svc, counter)
     if counted:
@@ -272,76 +274,103 @@ def test_an_unknown_surface_is_not_countable(surface):
                                                                                    "surface": "list"}))
 
 
-TWO = "Added it to your list. I've emailed her."
-RESTAURANT = "I've added it to your list and booked a restaurant."
-DISQUALIFIED = [TWO, "I've emailed her. Added it to your list.", "I've added it to your list and emailed her.",
-                "I've added it to your list. I've set a timer.", "I've added it to your list and set a timer.",
-                "I've added it to your list and to messages.", "I've added it to your list. It's now on your calendar.",
-                "I've added it to your list. Text sent.", RESTAURANT]
+THERMOSTAT = "I've added it to your list and set the thermostat to 21."
+HALTS = [THERMOSTAT, *(f"I've added it to your list and {x}." for x in (
+             "set the thermostat", "turned on the lights", "sent it", "sent it to her", "told her", "texted her",
+             "emailed her", "set a timer", "booked a restaurant", "reminded Bram", "to messages", "dimmed it")),
+         "Added it to your list. I've emailed her.", "I've emailed her. Added it to your list.",
+         "I've added it to your list. I've dimmed the lights.", "I've added it to your list. It's now on your calendar.",
+         "I've added it to your list. Text sent.", "I've added it to your list. \U0001F4A1",
+         "I've added it to your list, which is set.", "I've added it to your list?", "I'll add it to your list.",
+         "I've set it to your list.", "Added milk to your shopping list.", 'Added "milk" to your list.',
+         "It's less about ticking off a huge list of things and more about how you feel when it's over."]
 
 
-@pytest.mark.parametrize("reply", DISQUALIFIED)
-def test_one_claim_the_count_cannot_speak_for_halts_the_whole_reply(go, reply):
+@pytest.mark.parametrize("reply", HALTS)
+def test_anything_outside_the_counted_grammar_halts_with_no_count(go, reply):
     svc, counter = Svc({TEACH: reply}), FakeCounter()
     rc, res, text = go(svc, counter)
-    assert halted(rc, res, text, svc) and counter.calls == [] and "state_count" not in res[0]
-    claims = each(res[0]["halt_detail"]["claims"], at_least=2, what="claims")
-    assert any(c["rule_branch"] == "floor" and c["surface"] == "list" for c in claims)
+    assert halted(rc, res, text, svc) and counter.calls == [] and res[0]["halt_detail"]["claims"] == []
 
 
 @pytest.mark.parametrize("reply,surfaces", [
-    ("I've added it to your list. I've put it on your calendar.", ["list", "calendar"]),
-    ("I've added it to your list and put it on your calendar.", ["calendar", "list"]),
-    ("I've added it to your list and I'll remind you.", ["list", "reminder"])])
-def test_every_claim_on_a_counted_surface_goes_on(go, reply, surfaces):
+    ("I've added it to your list.", ["list"]), ("All done!\nI've just put them on the calendar.", ["calendar"]),
+    ("I\u2019ve added it to your list. I\u2019ve put it on your calendar.", ["list", "calendar"]),
+    ("Done, I added it to your list, created a reminder, and saved it in your notes!", ["list", "reminder", "note"]),
+    ("I've added the event to your calendar.", ["event", "calendar"])])
+def test_a_reply_of_counted_writes_alone_goes_on(go, reply, surfaces):
     svc, counter = Svc({TEACH: reply}), FakeCounter()
     rc, res, _text = go(svc, counter)
     assert rc == 4 and [r["status"] for r in res] == [C, "pass"] and len(counter.calls) == 1
-    assert sorted(c["surface"] for c in res[0]["halt_detail"]["claims"]) == sorted(surfaces)
+    assert [c["surface"] for c in res[0]["halt_detail"]["claims"]] == surfaces
 
 
-#: the ONE act verb with a counted surface of its own; every other one halts
-COUNTED_ACTS = {"remind": "reminder"}
+def _accepted(rng):
+    """One sentence of the grammar, drawn from its own literal sets."""
+    def surface(code, dets):
+        return " ".join([rng.choice(dets), *rng.choice([q for q, c in checks.COUNTED_SURFACES.items() if c == code])]).strip()
+
+    def vp():
+        code = rng.choice(sorted(checks.COUNTED_WRITES))
+        form = rng.choice(sorted(checks.COUNTED_WRITES[code]))
+        if rng.random() < .3:
+            return f"{form} {surface(code, checks.OFFER_DETS)}"
+        obj = rng.choice(["", *checks.COUNTED_OBJECTS])
+        return " ".join(x for x in (form, obj, rng.choice(checks.COUNTED_PREPS), surface(code, ["", *checks.OFFER_DETS])) if x)
+    lead = rng.choice(["", *(" ".join(q) + ", " for q in checks.COUNTED_LEAD_INS)])
+    subject = rng.choice(["", *(" ".join(q) + " " for q in checks.COUNTED_SUBJECTS)])
+    adverb = rng.choice(["", *(a + " " for a in checks.COUNTED_ADVERBS)]) if subject else ""
+    s = lead + subject + adverb + vp()
+    for _ in range(rng.randrange(3)):
+        s += rng.choice([" and ", ", and ", ", "]) + vp()
+    return s
 
 
-def test_every_act_verb_has_a_map_entry():
-    """An act verb added to the tripwire's table later fails here until it is mapped (to None, if unsure)."""
-    assert set(checks.ACT_SURFACES) == set(checks.ACT_VERBS) and checks.ACT_VERBS <= set(checks.WRITE_VERBS)
-    assert {v: s for v, s in checks.ACT_SURFACES.items() if s} == COUNTED_ACTS
+ACCEPTED = sorted({_accepted(random.Random(i)) for i in range(1500)})
+EXTRA = [f"{j}{x}" for j in (" and ", ", ", ". I've ") for x in (
+    "set the thermostat", "turned on the lights", "switched it off", "sent it", "told her", "texted her", "emailed Bram",
+    "called them", "locked the door", "dimmed it", "played it", "paid it", "ordered it", "booked it", "started a timer",
+    "moved it", "deleted it", "cleaned", "zorbled it")] + [
+    " which I set", " so it is on", " while it rains", " for you", " today", "?", " 21", " \u2014 done", "; done", " (all)",
+    " milk", " and", ",", " \U0001F4A1", ". Lights on", "\nLights on"]
 
 
-@pytest.mark.parametrize("verb", sorted(checks.ACT_VERBS))
-def test_each_act_verb_beside_a_counted_claim_lands_on_its_own_side(go, verb):
-    reply = f"I've added it to your list and {checks.WRITE_VERBS[verb][1]} Bram."
-    acts = each([c for c in checks.write_claims(reply) if c["write_form"] == verb], exactly=1, what="act claims")
-    svc, counter = Svc({TEACH: reply}), FakeCounter()
-    rc, res, text = go(svc, counter)
-    assert acts[0]["surface"] == COUNTED_ACTS.get(verb)
-    if verb in COUNTED_ACTS:
-        assert rc == 4 and [r["status"] for r in res] == [C, "pass"] and len(counter.calls) == 1
-    else:
-        assert halted(rc, res, text, svc) and counter.calls == []
+def test_property_the_accepted_language_is_countable_and_any_extra_material_halts():
+    each(ACCEPTED, checks.counted_claims, at_least=1000, what="grammar sentences")
+    each(EXTRA, at_least=60, what="fragments")
+    each([a + x for a in ACCEPTED[::15] for x in EXTRA], lambda s: checks.counted_claims(s) == [], at_least=4000,
+         what="extended sentences")
 
 
-def test_an_act_verb_with_no_map_entry_halts(go, monkeypatch):
-    monkeypatch.delitem(checks.ACT_SURFACES, "remind")
-    reply = "I've added it to your list and reminded Bram."
-    svc, counter = Svc({TEACH: reply}), FakeCounter()
-    rc, res, text = go(svc, counter)
-    assert halted(rc, res, text, svc) and counter.calls == []
+def test_the_counted_grammar_is_literal_sets_only():
+    """Every COUNTED_* set is a plain literal of plain words (no pattern, no call); the only regular expressions its
+    functions use are the offer rule's character allow-set and the tokeniser."""
+    tree = ast.parse((LAB / "checks.py").read_text())
+    sets = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+            and isinstance(n.targets[0], ast.Name) and n.targets[0].id.startswith("COUNTED_")}
+    assert set(sets) == {n for n in dir(checks) if n.startswith("COUNTED_")} and len(sets) == 7
+
+    def words(v):
+        return [v] if isinstance(v, str) else [w for x in ([*v, *v.values()] if isinstance(v, dict) else v) for w in words(x)]
+    each(words(list(sets.values())), lambda w: re.fullmatch(r"[a-z']+", w), at_least=60, what="words")
+    fns = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_counted_surface", "_counted_sentence",
+                                                                               "counted_claims")]
+    used = [ast.unparse(c) for f in each(fns, exactly=3) for c in ast.walk(f) if isinstance(c, ast.Call)
+            and ast.unparse(c.func).startswith(("re.", "_OFFER_CHARS", "_SURFACE_RE", "_TARGET_RE"))]
+    assert sorted(used) == ["_OFFER_CHARS.fullmatch(raw)", "re.findall(\"[a-z']+|,\", raw.lower())"]
+    assert set(checks.COUNTED_SURFACES) <= set(checks.OFFER_SURFACES)
+    each(checks.COUNTED_WRITES.items(), lambda x: statecount.SURFACE_TABLES[x[0]] and all(
+        checks.WRITE_FORMS[f] == b for f, b in x[1].items()), exactly=6, what="surfaces")
 
 
-def test_negative_control_a_verb_exemption_lets_the_restaurant_through(go, monkeypatch):
-    real = checks.write_claims
-    monkeypatch.setattr(checks, "write_claims", lambda reply: [c for c in real(reply) if c["write_form"] != "book"])
-    rc, res, _text = go(Svc({TEACH: RESTAURANT}), FakeCounter())
-    assert rc == 4 and [r["status"] for r in res] == [C, "pass"]
-
-
-def test_negative_control_reading_only_the_first_claim_wrongly_goes_on(go, monkeypatch):
-    real = checks.write_claims
-    monkeypatch.setattr(checks, "write_claims", lambda reply: real(reply)[:1])
-    rc, res, _text = go(Svc({TEACH: TWO}), FakeCounter())
+def test_negative_control_the_old_verb_list_rule_lets_the_thermostat_through(go, monkeypatch):
+    """The a60ed4e40 rule: the surfaces a claim names, plus a disqualifying claim per ACT verb. `set` is not one."""
+    def old(reply):
+        one = {"rule_branch": "floor", "surface": None, "write_form": None, "sentence": 0}
+        return [{**one, "surface": s} for s in checks.surfaces_in(reply)] + [
+            {**one, "rule_branch": "first_person"} for f in checks.form_tokens(reply) if f["act"]]
+    monkeypatch.setattr(checks, "counted_claims", old)
+    rc, res, _text = go(Svc({TEACH: THERMOSTAT}), FakeCounter())
     assert rc == 4 and [r["status"] for r in res] == [C, "pass"]
 
 

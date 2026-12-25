@@ -58,10 +58,12 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
   the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
   `tests/test_case_and_cleanup_guards.py`.
-- **The household-state count (decided 2026-12-24).** An action field halts with no count. A reply whose EVERY claim
-  (`checks.write_claims`) is a FLOOR claim (`runner.COUNTED_BRANCHES`) on a surface a counted table holds
-  (`statecount.SURFACE_TABLES`; a new `checks.SURFACES` code needs its entry, empty = halts, and a new act verb its `checks.ACT_SURFACES` entry, None = halts) stops its case, then `runner.text_claim_outcome` counts rows created or changed since the
-  case's first request, by any user, in the tables of `statecount.QUERIES`. 0 everywhere: `text_claim_unverified`
+- **The household-state count (decided 2026-12-24).** An action field halts with no count. A reply that is NOTHING
+  BUT counted writes (`checks.counted_claims`: a closed grammar over the whole raw reply, literal sets only; never give
+  it a free slot, a wildcard or a list of verbs to refuse) on surfaces a counted table holds
+  (`statecount.SURFACE_TABLES`; a new `checks.SURFACES` code needs its entry, empty = halts) stops its case, then
+  `runner.text_claim_outcome` counts rows created or changed since the case's first request, by any user, in the
+  tables of `statecount.QUERIES`. Any other reply halts with no count. 0 everywhere: `text_claim_unverified`
   (never scored, in no verdict or statistic, the run goes on and exits 4, ranked as any possible household write).
   Rows, or no usable count for ANY reason: the run halts as before. Only counts and codes are recorded, never the DSN.
   What it cannot see is listed in the README; a 0 is "unverified", never "no write".

@@ -103,8 +103,7 @@ def test_a_text_rule_halt_keeps_its_reply_in_the_transcript_and_its_codes_in_the
     assert c in line["reply"] and p in line["sent"]               # the halting reply is kept, written before the halt
     rec = _halted(tmp_path)
     assert rec["halt_detail"] == {"rule_branch": "floor", "surface": "list", "write_form": "add",
-                                  "claims": [{"rule_branch": "floor", "surface": "list", "write_form": "add",
-                                              "sentence": 0}],
+                                  "claims": [],              # it names an item: no count can speak for it
                                   "sentence": 0, "action_field": None, "action": None, "case_id": "h-1", "label": "t",
                                   "attempt": 1, "turn": 0}
     assert rec["halt_detail"]["turn"] == line["turn"]             # the record points at its transcript line

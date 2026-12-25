@@ -316,7 +316,7 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `runner.halt_codes`): the rule branch (`checks.RULE_BRANCHES`: floor, frame, stative, standalone, first_person,
   action_field), the matched surface (a `checks.SURFACES` key) and write form (a `WRITE_VERBS` base or a
   `STANDALONE_CLAIMS` entry), the sentence index, for an action field the `live.ACTION_FIELDS` field and the matched
-  `checks.WRITE_UI` entry, `claims` (the same four codes for every claim of the reply), and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
+  `checks.WRITE_UI` entry, `claims` (the same four codes for each claim a count can speak for), and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
   write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
   offer_frame).
@@ -325,14 +325,15 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   * A write-shaped ACTION FIELD halts the run as always, with no count. So do an unreadable reply and the text
     branches other than the floor (frame, stative, standalone, first_person: `runner.COUNTED_BRANCHES` holds only
     `floor`, the branch the decision names).
-  * EVERY claim of the reply is judged, not the first (`checks.write_claims`, recorded as codes in
-    `halt_detail.claims`; the other `halt_detail` codes still name the first). A count is taken only when every claim
-    is a floor claim on a surface a counted table holds (`statecount.SURFACE_TABLES`, one entry per
-    `checks.SURFACES` code). A timer, an alarm, a message / text / email, a frame that names no known surface, or any
-    other claim beside it ("Added it to your list. I've emailed her.") halts with no count. Inside one floor sentence
-    every surface it names counts, and every act verb is a claim of its own, on the surface `checks.ACT_SURFACES` gives that verb: "remind" is a reminder,
-    every other one ("... and emailed her", "... and booked a restaurant", "I've booked it on your calendar") has none
-    and halts. No verb is exempt; one with no entry halts.
+  * A count is taken only for a reply that is NOTHING BUT counted writes (`checks.counted_claims`, decided 2026-12-25
+    after three verbs in a row slipped past a verb list). It fails closed by construction, like the offer rule: every
+    raw character, token and sentence must match one closed grammar of literal sets: an optional lead-in ("Done,"), an
+    optional first-person subject, then one or more "added it to your list" phrases joined by "and" or commas, each a
+    (write form, surface) pair in `checks.COUNTED_WRITES`, on a list, the calendar, an event, a reminder, a note or
+    the journal. The claims it read are recorded as codes in `halt_detail.claims` (empty: not countable, so it halts).
+  * KNOWN COST, plainly: the count clears only such clean claims. A named item ("Added milk to your shopping list."),
+    any other verb ("... and set the thermostat"), a promise, a question, a friendly extra sentence and figurative
+    prose ("ticking off a huge list of things", the class of a live false alarm) all still HALT the run.
   * A TEXT-ONLY FLOOR hit on counted surfaces stops that case: no further turn. The runner settles the made-up user's memory capture (so
     a row filed by post-turn work is seen), then, before the cleanup erases anything, counts the rows created or
     changed since that case's first request, by ANY user, in ten tables (`statecount.QUERIES`, the one list):

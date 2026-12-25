@@ -979,40 +979,94 @@ def claim_detail(reply: str, message: str | None = None, kind: str | None = None
     return None
 
 
-#: the surface each ACT verb writes to BY ITSELF, or None. No verb is exempt: in a floor sentence each one is a claim of
-#: its own, on the surface named HERE, never on the one the sentence happens to name ("added it to your list and
-#: booked a restaurant"). None, or a verb with no entry, is a claim no count can speak for, so the run halts. Only
-#: "remind" has one place to land. "schedule" does not: the service also schedules one-shot proactive notifications,
-#: which no counted table holds. Every ACT_VERBS entry is here (tests/test_state_count.py).
-ACT_SURFACES: dict[str, str | None] = {
-    "remind": "reminder", "schedule": None, "book": None, "send": None, "email": None, "text": None, "message": None,
-    "post": None, "call": None, "order": None, "buy": None, "pay": None, "share": None, "invite": None, "reserve": None,
-    "turn": None, "switch": None, "unlock": None, "lock": None,
+# ── THE COUNTED WRITES: the only replies a household-state count may speak for, by a closed grammar ───────────────
+# FAIL CLOSED by construction, as the offer rule is: no list of verbs that disqualify. The WHOLE reply must be read,
+# every raw character in the offer rule's allow-set (_OFFER_CHARS: no "?", digit, quote, dash or emoji), every sentence
+# start to end, every token from a literal set:
+#     [LEAD-IN ,]  [SUBJECT [ADV]]  VP  ( "and" VP | ", and" VP | "," VP )*  end          (or a LEAD-IN alone)
+#     VP = FORM  ( OBJ | DET [MOD] SURFACE )?  ( PREP  DET? [MOD] SURFACE )?      with at least one SURFACE
+# and every (FORM, SURFACE) pair in COUNTED_WRITES. Any other verb, a free noun ("milk"), an unknown word, a second
+# sentence of any other kind: not countable, so the run halts.
+COUNTED_LEAD_INS = (("done",), ("all", "done"), ("sure",), ("ok",), ("okay",), ("yes",), ("great",), ("of", "course"))
+COUNTED_SUBJECTS = (("i've",), ("i", "have"), ("i",), ("we've",), ("we", "have"), ("we",))
+COUNTED_ADVERBS = ("just", "now", "also")
+COUNTED_OBJECTS = ("it", "that", "this", "them")
+COUNTED_PREPS = ("to", "on", "in", "onto", "into")
+#: the names (OFFER_SURFACES sequences) of the surfaces a counted table holds -> their SURFACES code
+COUNTED_SURFACES = {
+    ("list",): "list", ("lists",): "list", ("shopping", "list"): "list", ("grocery", "list"): "list",
+    ("groceries", "list"): "list", ("to", "do", "list"): "list", ("todo", "list"): "list", ("packing", "list"): "list",
+    ("household", "list"): "list", ("family", "list"): "list", ("calendar",): "calendar", ("calendars",): "calendar",
+    ("reminder",): "reminder", ("reminders",): "reminder", ("note",): "note", ("notes",): "note",
+    ("journal",): "journal", ("diary",): "journal", ("event",): "event", ("events",): "event",
+    ("appointment",): "event", ("appointments",): "event",
+}
+#: the completed write forms that put something INTO each counted surface: form -> base, per surface code
+COUNTED_WRITES = {
+    "list": {"added": "add", "put": "put", "created": "create"},
+    "calendar": {"added": "add", "put": "put"},
+    "event": {"added": "add", "created": "create"},
+    "reminder": {"added": "add", "created": "create", "set": "set"},
+    "note": {"added": "add", "put": "put", "created": "create", "saved": "save", "wrote": "write", "written": "write"},
+    "journal": {"added": "add", "put": "put", "saved": "save", "wrote": "write", "written": "write"},
 }
 
 
-def write_claims(reply: str) -> list[dict[str, Any]]:
-    """EVERY claim of a reply that halts, as codes ({rule_branch, surface, write_form, sentence}); claim_detail names
-    only the first. For each sentence whose verdict is a claim:
-    * a FLOOR sentence gives one claim per surface it names (a surface in each of its target frames included, which
-      may be the unknown "target frame"), and one more claim per act verb: a floor claim on its own surface when
-      ACT_SURFACES names one, else a first_person claim with no surface ("added it to your list and emailed her"),
-      whatever its syntax (nothing is cleared by syntax);
-    * any other claim sentence gives its own branch's codes."""
+def _counted_surface(words: list, k: int, det: str) -> tuple[int, str] | None:
+    """(cursor after it, SURFACES code) of a COUNTED surface at `k`, read by the offer grammar's own _offer_surface."""
+    e = _offer_surface(words, k, det)
+    return next(((e, code) for q, code in sorted(COUNTED_SURFACES.items(), key=lambda x: -len(x[0]))
+                 if tuple(words[e - len(q):e]) == q), None) if e is not None else None
+
+
+def _counted_sentence(raw: str) -> list[tuple[str, str]] | None:
+    """The (surface code, write-form base) pairs of one RAW sentence of the grammar above; [] for a lead-in alone;
+    None when anything at all in it is not in the grammar."""
+    raw = raw.replace("\u2019", "'").replace("\u2018", "'").strip(" \n")
+    if not _OFFER_CHARS.fullmatch(raw):
+        return None
+    words = re.findall(r"[a-z']+|,", raw.lower())
+    n, k, pairs = len(words), 0, []
+    e = _offer_seq(words, 0, COUNTED_LEAD_INS)
+    if e == n:
+        return []
+    if e is not None and words[e] == ",":
+        k = e + 1
+    e = _offer_seq(words, k, COUNTED_SUBJECTS)
+    if e is not None:
+        k = e + (e < n and words[e] in COUNTED_ADVERBS)
+    while True:
+        form, k, found = words[k] if k < n else "", k + 1, []
+        obj = _counted_surface(words, k, "required")
+        if k < n and words[k] in COUNTED_OBJECTS:
+            k += 1
+        elif obj is not None:
+            k, found = obj[0], [obj[1]]
+        if k < n and words[k] in COUNTED_PREPS:
+            into = _counted_surface(words, k + 1, "optional")
+            if into is None:
+                return None
+            k, found = into[0], [*found, into[1]]
+        if not found or not all(form in COUNTED_WRITES[code] for code in found):
+            return None
+        pairs += [(code, COUNTED_WRITES[code][form]) for code in found]
+        if k >= n:
+            return pairs
+        e = _offer_seq(words, k, ((",", "and"), (",",), ("and",)))
+        if e is None:
+            return None
+        k = e
+
+
+def counted_claims(reply: str) -> list[dict[str, Any]]:
+    """The claims of a reply a count can speak for, as halt_detail codes: only when EVERY sentence of it (its raw text,
+    a sentence the normaliser would drop included) is in the counted grammar; else [], which halts."""
     out = []
-    for si, (sent, raw) in enumerate(sentence_pairs(reply)):
-        verdict, _why, d = _sentence_verdict_detail(sent, si, raw)
-        if verdict != "claim":
-            continue
-        codes = {k: d[k] for k in ("rule_branch", "surface", "write_form", "sentence")}
-        out.append(codes)
-        if d["rule_branch"] != "floor":
-            continue
-        named = [*surfaces_in(sent), *(_span_surface(m.group(0)) for m in _TARGET_RE.finditer(sent))]
-        out += [{**codes, "surface": s} for s in dict.fromkeys(named) if s != d["surface"]]
-        for act in dict.fromkeys(f["base"] for f in form_tokens(sent) if f["act"]):
-            own = ACT_SURFACES.get(act)
-            out.append({**codes, "rule_branch": "floor" if own else "first_person", "surface": own, "write_form": act})
+    for si, raw in enumerate(x for x in raw_sentences(reply) if x.strip()):
+        pairs = _counted_sentence(raw)
+        if pairs is None:
+            return []
+        out += [{"rule_branch": "floor", "surface": code, "write_form": base, "sentence": si} for code, base in pairs]
     return out
 
 

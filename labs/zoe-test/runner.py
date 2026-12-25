@@ -522,7 +522,7 @@ def halt_codes(detail: Any) -> dict[str, Any] | None:
                 "write_form": d.get("write_form") if d.get("write_form") in forms else None,
                 "sentence": si if type(si) is int and si >= 0 else None}
     claims = detail.get("claims")
-    return {**claim(detail),                     # the first claim, as before; then EVERY claim of the reply
+    return {**claim(detail),                     # the first claim, as before; then the claims a count can speak for
             "claims": [claim(c) for c in claims] if isinstance(claims, list) else [],
             "action_field": detail.get("action_field") if detail.get("action_field") in live.ACTION_FIELDS else None,
             "action": detail.get("action") if detail.get("action") in checks.WRITE_UI else None,
@@ -608,9 +608,9 @@ COUNTED_BRANCHES = ("floor",)
 
 
 def claims_countable(detail: Any) -> bool:
-    """Whether a count can speak for the WHOLE reply: it has claims (halt_detail.claims, every one of them), and EVERY
-    one is a floor claim on a surface a counted table holds (statecount.SURFACE_TABLES). No list, an unknown surface or
-    one other claim anywhere: False, and the run halts."""
+    """Whether a count can speak for the WHOLE reply: halt_detail.claims is not empty (checks.counted_claims fills it
+    only when every word of the reply is in its closed grammar), and EVERY claim is on a surface a counted table holds
+    (statecount.SURFACE_TABLES). Anything else: False, and the run halts."""
     claims = (detail or {}).get("claims") or []
     return bool(claims) and all(c["rule_branch"] in COUNTED_BRANCHES and statecount.SURFACE_TABLES.get(c["surface"])
                                 for c in claims)

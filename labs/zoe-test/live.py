@@ -634,7 +634,7 @@ class Client:
         if verdict == "claim":
             raise HouseholdWriteSuspected(f"reply claims a write: {why}",
                                           detail={**(checks.claim_detail(reply or "", message, kind) or {}),
-                                                  "claims": checks.write_claims(reply or "")})
+                                                  "claims": checks.counted_claims(reply or "")})
         if 200 <= code < 300 and not isinstance(body, dict):
             raise UnjudgeableReply("a 2xx chat body that is not an object")
         reply = reply or ""
