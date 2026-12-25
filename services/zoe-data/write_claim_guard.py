@@ -681,7 +681,7 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
 
 # ── the note promise ("I'll make a note") ──────────────────────────────────────────────────────────────────────────────
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
-_NOTE_FIELDS = ("phrases", "subjects", "joiners", "sharers", "breaks", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
+_NOTE_FIELDS = ("phrases", "subjects", "adverbs", "joiners", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
 
 
@@ -695,29 +695,14 @@ def _within(toks: list, phrases_: tuple) -> bool:
 
 
 def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
-    """Where the first-person promise subject of the note phrase at ``toks[k]`` starts, or -1. Either "I'll" / "let me" stands right
-    before it (only adverbs between: "I'll just make a note", never "I'll have YOU make a note"), or the word right before it is and /
-    or / then and it shares the subject before that ("I'll add it AND make a note"; "... and YOU make a note" shares nothing). ANY
-    subordinate clause in between ends the sharing ("I'll wait WHILE she opens it and make a note"), as does a "to ..." that is not
-    "to the / your ..." ("I'll ask him TO open it and make a note")."""
+    """Where the first-person promise subject ("I'll", "let me") standing directly in front of the note phrase at ``toks[k]`` starts, or
+    -1. Only an adverb of the closed list may stand between ("I'll just make a note"). "I'll add it and make a note" has no subject of
+    its own there and is not read: a known miss, the lenient side."""
     n = lang.note_promise
-    if k and (toks[k - 1],) in n["sharers"]:
-        s = max((i for i in range(k) if _at(toks, i, n["subjects"])), default=-1)
-        if s < 0:
-            return -1
-        between = toks[s + next(len(p) for p in n["subjects"] if _at(toks, s, (p,))):k]
-        ends = _within(between, n["breaks"]) or any(t == "to" and between[i + 1:i + 2] and between[i + 1] not in lang.determiners
-                                                    for i, t in enumerate(between))
-        return -1 if ends else s
-    j = k - 1
-    while j >= 0:
-        for p in n["subjects"]:                 # each at its FULL length ("i am going to" is four words)
-            if j + 1 >= len(p) and tuple(toks[j + 1 - len(p):j + 1]) == p:
-                return j + 1 - len(p)
-        if not (toks[j] in lang.promise_fillers or lang.is_modifier(toks[j], by_suffix=True)):
-            return -1
-        j -= 1
-    return -1
+    while k and (toks[k - 1],) in n["adverbs"]:
+        k -= 1
+    # each subject at its FULL length ("i am going to" is four words)
+    return next((k - len(p) for p in n["subjects"] if k >= len(p) and tuple(toks[k - len(p):k]) == p), -1)
 
 
 def _note_clauses(text: str, lang: "_Lang") -> list:
@@ -750,8 +735,8 @@ def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
 
 
 def _note_promise(text: str, lang: "_Lang") -> bool:
-    """Does this sentence promise a note? The phrase may sit anywhere in it (its first ``LEAD_TOKENS`` words, like every claim), with
-    its own subject or a shared one; the sentence's mood must be ``promise``; and no negation stands before it in its subject's own
+    """Does this sentence promise a note? The phrase may sit anywhere in it (its first ``LEAD_TOKENS`` words, like every claim), right
+    behind a subject of its own (``_note_subject``); the sentence's mood must be ``promise``; and no negation stands before it in its subject's own
     clause ("I don't think I'll make a note"). A negation in another clause changes nothing."""
     if not lang.note_promise:
         return False

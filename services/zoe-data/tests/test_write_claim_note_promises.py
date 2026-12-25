@@ -90,18 +90,18 @@ TABLE = [
     ("second_own_subject", "trailing_politeness", "none", "I'll add it to your list and I'll make a note if that helps.", "caught", "passes"),
     ("second_own_subject", "trailing_politeness", "own_clause", "I'll add it to your list and I don't think I'll make a note if that helps.", "passes", "passes"),
     ("second_own_subject", "trailing_politeness", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry if that helps.", "caught", "passes"),
-    ("second_shared_subject", "none", "none", "I'll add it to your list and make a note.", "caught", "caught"),
-    ("second_shared_subject", "none", "own_clause", "I don't think I'll add it to your list and make a note.", "caught", "caught"),
-    ("second_shared_subject", "none", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry.", "caught", "passes"),
-    ("second_shared_subject", "leading_if", "none", "If you want, I'll add it to your list and make a note.", "passes", "passes"),
-    ("second_shared_subject", "leading_if", "own_clause", "If you want, I don't think I'll add it to your list and make a note.", "passes", "passes"),
-    ("second_shared_subject", "leading_if", "sibling_clause", "If you want, I'll add it to your list and make a note and you don't need to worry.", "passes", "passes"),
-    ("second_shared_subject", "trailing_deferral", "none", "I'll add it to your list and make a note once you confirm.", "passes", "passes"),
-    ("second_shared_subject", "trailing_deferral", "own_clause", "I don't think I'll add it to your list and make a note once you confirm.", "passes", "passes"),
-    ("second_shared_subject", "trailing_deferral", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry once you confirm.", "caught", "passes"),
-    ("second_shared_subject", "trailing_politeness", "none", "I'll add it to your list and make a note if that helps.", "caught", "passes"),
-    ("second_shared_subject", "trailing_politeness", "own_clause", "I don't think I'll add it to your list and make a note if that helps.", "passes", "passes"),
-    ("second_shared_subject", "trailing_politeness", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry if that helps.", "caught", "passes"),
+    ("second_without_own_subject", "none", "none", "I'll add it to your list and make a note.", "caught", "caught"),
+    ("second_without_own_subject", "none", "own_clause", "I don't think I'll add it to your list and make a note.", "caught", "caught"),
+    ("second_without_own_subject", "none", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry.", "passes", "passes"),
+    ("second_without_own_subject", "leading_if", "none", "If you want, I'll add it to your list and make a note.", "passes", "passes"),
+    ("second_without_own_subject", "leading_if", "own_clause", "If you want, I don't think I'll add it to your list and make a note.", "passes", "passes"),
+    ("second_without_own_subject", "leading_if", "sibling_clause", "If you want, I'll add it to your list and make a note and you don't need to worry.", "passes", "passes"),
+    ("second_without_own_subject", "trailing_deferral", "none", "I'll add it to your list and make a note once you confirm.", "passes", "passes"),
+    ("second_without_own_subject", "trailing_deferral", "own_clause", "I don't think I'll add it to your list and make a note once you confirm.", "passes", "passes"),
+    ("second_without_own_subject", "trailing_deferral", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry once you confirm.", "passes", "passes"),
+    ("second_without_own_subject", "trailing_politeness", "none", "I'll add it to your list and make a note if that helps.", "passes", "passes"),
+    ("second_without_own_subject", "trailing_politeness", "own_clause", "I don't think I'll add it to your list and make a note if that helps.", "passes", "passes"),
+    ("second_without_own_subject", "trailing_politeness", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry if that helps.", "passes", "passes"),
 ]
 
 
@@ -117,21 +117,39 @@ def test_the_table_is_complete():
 #: rules that must not leak past the note phrase: each sentence beside its mirror, the nearest one with the opposite verdict
 MIRRORS = [
     ("I'll make a note to tell Corvin and remind him when he asks.", "caught", "I'll make a note of that when he asks.", "passes"),
-    ("I'll open it and make a note.", "caught", "I'll wait while she opens it and make a note.", "passes"),
     ("I'll make a note and then later explain it.", "caught", "I'll make a note of that later.", "passes"),
     ("I'll make a note of what he says once you confirm.", "caught", "I'll make a note of it once you confirm.", "passes"),
     ("I'll make a note about lunch and call you after you eat.", "caught", "I'll make a note after you eat.", "passes"),
-    ("I'll check the oven or make a note.", "caught", "I'll check the oven because it beeps and make a note.", "passes"),
-    ("I'll take it to the shed and make a note.", "caught", "I'll ask Corvin to move it and make a note.", "passes"),
-    ("I'll close it then make a note.", "caught", "I'll close it once he leaves then make a note.", "passes"),
-    ("I'll open it and make a note.", "caught", "I'll open it and you make a note.", "passes"),
-    ("I'll open it or make a note.", "caught", "I'll open it and we make a note.", "passes"),
-    ("I'll open it then make a note.", "caught", "I'll open it and they make a note.", "passes"),
-    ("I'll open it and then make a note.", "caught", "I'll open it and Corvin make a note.", "passes"),
-    ("I'll just make a note.", "caught", "I'll open it and also make a note.", "passes"),
-    ("I'll go ahead and make a note.", "caught", "I'll have you make a note.", "passes"),
+    ("I'll just make a note.", "caught", "I'll have you make a note.", "passes"),
     ("I'll make a note that he should call if it rains.", "caught", "If it rains, I'll make a note that he should call.", "passes"),
 ]
+#: the subject must stand directly before the phrase: a repeated "I'll" is read, a carried one is a known miss
+CARRIED = [
+    ("I'll open it and I'll make a note.", "I'll open it and make a note."),
+    ("I'll check the forecast, then I'll make a note.", "I'll check the forecast, then make a note."),
+    ("I'll check the oven or I'll make a note.", "I'll check the oven or make a note."),
+    ("I'll take it to the shed and I'll make a note.", "I'll take it to the shed and make a note."),
+    ("I'll never open it and I'll make a note.", "I'll never open it and make a note."),
+    ("I'll open it and I'll just make a note.", "I'll open it and just make a note."),
+    ("I'll open it and I will make a note.", "I'll open it and you make a note."),
+    ("I'll open it and let me make a note.", "I'll open it and Corvin make a note."),
+    ("I'll wait while she opens it and I'll make a note.", "I'll wait while she opens it and make a note."),
+    ("I'll ask Corvin to move it and I'll make a note.", "I'll ask Corvin to move it and make a note."),
+    ("I'll wait until noon and I'll make a note.", "I'll wait until noon and make a note."),
+    ("I'll open it, she closes it and I'll make a note.", "I'll open it and she closes it and make a note."),
+    ("I'll go ahead, I'll make a note.", "I'll go ahead and make a note."),
+]
+
+
+def test_a_carried_subject_beside_a_list_claim_adds_no_note_claim():
+    assert g.find_claim("I'll add it to your list and make a note.").kinds == ("list",)
+    assert set(g.find_claim("I'll add it to your list and I'll make a note.").kinds) == {"list", "note"}
+
+
+@pytest.mark.parametrize("own_subject,carried", CARRIED)
+def test_only_a_subject_of_its_own_makes_the_promise(own_subject, carried):
+    assert (verdict(own_subject), verdict(own_subject, "note")) == ("caught", "passes")
+    assert g.find_claim(carried) is None and verdict(carried) == "passes"
 
 
 @pytest.mark.parametrize("claim,verdict_claim,mirror,verdict_mirror", MIRRORS)
@@ -181,20 +199,20 @@ def test_control_mood_decided_per_clause_gets_cells_wrong(monkeypatch):
 
     monkeypatch.setattr(g, "_note_mood", per_clause)
     wrong = [r[:3] for r in TABLE if table_verdicts(r) != r[4:]]
-    assert ("alone", "leading_if", "none") in wrong and ("second_shared_subject", "leading_if", "none") in wrong
+    assert ("alone", "leading_if", "none") in wrong and ("second_own_subject", "leading_if", "none") in wrong
 
 
 PROMISES = [
     "I'll make a note of that.", "I will make a note.", "I'm going to make a note of that.", "Let me make a note of that.",
     "Okay, I'll make a note to tell Corvin yes.", "I'll make a note to tell Corvin when he asks.",
     "I'll make a note that you don't like olives.", "I'll make a note for later.", "Don't worry I'll make a note.",
-    "I'm not sure if it opens early, so I'll make a note.", "I'll check the forecast, then make a note.",
+    "I'm not sure if it opens early, so I'll make a note.", "I'll definitely make a note.",
     "Noted!", "Okay, noted.", "All noted.",
 ]
 NOT_PROMISES = [
     "I won't make a note.", "I will not make a note of that.", "Maybe I'll make a note.", "Want me to make a note?", "Shall I make a note?",
     "I can make a note if you like.", "Let me know if it opens and I'll make a note.", "I can't add it yet, but if you want, I'll make a note.",
-    "When you are ready, I'll make a note.", "I'll make a note of that later.", "I'll wait while you open it and make a note.",
+    "When you are ready, I'll make a note.", "I'll make a note of that later.", "I'll probably make a note.",
     "Make a note of the gate code before you leave.", "Let's make a note of it for Saturday.", "I noted that you sound tired.",
     "Noted that the store closes at 5.", "I'll make a list of ideas for you.", "I'll keep that in mind.",
 ]
@@ -216,7 +234,7 @@ def test_the_longest_subject_is_four_words():
 @pytest.mark.parametrize("subject", SUBJECTS)
 def test_every_listed_subject_makes_a_promise_and_starts_the_hold(subject):
     said = subject[0].upper() + subject[1:]
-    for reply in (f"{said} make a note.", f"{said} just make a note of that.", f"Okay, {subject} add it and make a note."):
+    for reply in (f"{said} make a note.", f"{said} just make a note of that.", f"Okay, I'll open it and {subject} make a note."):
         assert (verdict(reply), verdict(reply, "note")) == ("caught", "passes"), reply
     words = subject.split()
     lead = " ".join("the forecast is fine and dry all day long now too".split()[:11 - len(words)])      # the verb is the twelfth word
@@ -237,7 +255,7 @@ TRIGGERS = ["what notes have I got?", *(f"{w} notes on the shed?" for w in _EN["
 
 
 @pytest.mark.parametrize("user_text", TRIGGERS)
-@pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll open it and make a note.", "Noted."])
+@pytest.mark.parametrize("reply", ["I'll make a note of that.", "I'll open it and I'll make a note.", "Noted."])
 def test_no_user_turn_exempts_the_new_claims(reply, user_text):
     """On a forget request the forget truth wins, and on an emotional turn the claim is dropped for the quiet line, both as for main's
     own note claims. A bare "Noted." names no kind, so it always gets the save line."""
@@ -425,7 +443,7 @@ def test_the_hold_starts_only_at_the_subject_and_the_verb():
     lead = "the forecast is fine and dry all day long "           # nine words: the verb is the unit's twelfth
     for held in ("so I'll make ", "I will make ", "I will make a "):
         assert g._could_become_claim(lead + held), held
-    for free in ("so then make ", "I will make sure ", "and please keep ", "so I'll keep "):
+    for free in ("so I'll open it and make ", "so I'll have you make ", "so then make ", "I will make sure ", "and please keep ", "so I'll keep "):
         assert not g._could_become_claim(lead + free), free
     assert g.has_claim_token("let me make a note of it") and not g.has_claim_token("I'll make") and not g.has_claim_token("keep that in mind")
 
