@@ -11,6 +11,8 @@ A wrong edit is worse than a miss, so most of this file is what must NOT be chan
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
@@ -139,7 +141,7 @@ def test_control_without_the_reader_the_old_value_is_served(monkeypatch, store):
     ("User's nephew Abbot looks after eight alpacas", "correction: Abbot looks after 6 alpacas, not 8 alpacas", "User's nephew Abbot looks after six alpacas"),
     # a possessive: the row that says so, and the row that says the person has it
     ("Rolf's ute is turquoise", "actually I mixed that up, Rolf's ute is purple, not turquoise", "Rolf's ute is purple"),
-    ("User's neighbour Rolf drives a turquoise ute", "actually Rolf's ute is purple, not turquoise", "User's neighbour Rolf drives a purple ute"),
+    ("User's neighbour Rolf drives a turquoise ute", "sorry, my mistake: Rolf's ute is purple, not turquoise", "User's neighbour Rolf drives a purple ute"),
     ("User's neighbour Rolf has an orange ute", "sorry, my mistake: my neighbour Rolf's ute is purple, not orange", "User's neighbour Rolf has a purple ute"),
 ])
 def test_the_shapes_it_reads(store, row, said, want):
@@ -182,9 +184,9 @@ UNCHANGED = {
     "a_different_count_noun": (["Abbot looks after eight goats"], C2),
     "the_number_is_an_age": (["Abbot is eight years old"], C2),
     "the_number_is_a_time": (["Abbot starts at eight"], C2),
-    "possessive_of_something_he_wants": (["Rolf wants a turquoise ute"], "actually Rolf's ute is purple, not turquoise"),
-    "possessive_of_another_thing": (["Rolf drives a turquoise tractor"], "actually Rolf's ute is purple, not turquoise"),
-    "possessive_question": (["Rolf drives a turquoise ute"], "actually Rolf's ute is purple, not turquoise?"),
+    "possessive_of_something_he_wants": (["Rolf wants a turquoise ute"], "actually I mixed that up, Rolf's ute is purple, not turquoise"),
+    "possessive_of_another_thing": (["Rolf drives a turquoise tractor"], "actually I mixed that up, Rolf's ute is purple, not turquoise"),
+    "possessive_question": (["Rolf drives a turquoise ute"], "actually I mixed that up, Rolf's ute is purple, not turquoise?"),
 }
 
 
@@ -196,8 +198,7 @@ def test_nothing_changes(store, cid):
     before = {i: (d, dict(m)) for i, (d, m) in col.rows.items()}
     assert _apply(svc, said) == 0
     assert _approved(col) == sorted(rows) and set(col.rows) == set(before)
-    # nor is anything of the new shape kept that could change a later writer's fact ("X's Y is N, not O" always was)
-    assert not [c for _t, c in vc._REMEMBERED.get(UID, []) if c.lead is not None]
+    assert not vc._REMEMBERED                           # nor is anything kept that could change a later writer's fact
 
 
 @pytest.mark.parametrize("rows", [
@@ -215,7 +216,7 @@ def test_two_people_sharing_the_name_stop_the_possessive_edit(store):
     svc, col = store
     rows = ["User's neighbour Rolf drives a turquoise ute", "User's colleague Rolf likes tea"]
     _seed(svc, *rows)
-    assert _apply(svc, "actually Rolf's ute is purple, not turquoise") == 0 and _approved(col) == sorted(rows)
+    assert _apply(svc, CP) == 0 and _approved(col) == sorted(rows)
 
 
 def test_a_name_the_people_graph_finds_twice_stops_the_edit(monkeypatch, store):
@@ -282,19 +283,113 @@ def test_a_time_or_voice_that_cannot_be_matched_changes_nothing(store, row, said
     assert _apply(svc, said) == 0 and _approved(col) == [row]
 
 
-def test_an_order_that_fits_the_shape_still_goes_to_its_expert():
+# ── one gate for every new shape ──────────────────────────────────────────────────────────────────────────────────
+
+CP, CC, CV = "actually I mixed that up, Rolf's ute is purple, not turquoise", C2, T2
+
+
+def watch(monkeypatch, mod):
+    """Every side effect ``mod.apply`` can have besides the row edit, in order."""
+    import correction_apply
+    import memory_extractor
+
+    seen = []
+
+    async def recent(*_a, **_k):
+        return []                       # reads the chat tables; without it the note is lost to its own except and proves nothing
+
+    async def shadow(*_a, **_k):
+        seen.append("registry")
+    real = mod._remember
+    monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
+    monkeypatch.setattr(correction_apply, "note_correction", lambda *a, **_k: seen.append("note"))
+    monkeypatch.setattr(mod, "_remember", lambda *a, **k: (seen.append("remember"), real(*a, **k)))
+    monkeypatch.setattr(mod, "_shadow_record", shadow)
+    return seen
+
+
+@pytest.fixture
+def effects(monkeypatch):
+    return watch(monkeypatch, vc)
+
+
+@pytest.mark.parametrize("said,row,want", [
+    (CP, "Rolf's ute is turquoise", "Rolf's ute is purple"),
+    (CV, ACC, KIN + "oboe"),
+    (CC, "Abbot looks after eight alpacas", "Abbot looks after six alpacas"),
+])
+def test_gate_a_present_row_is_edited(store, effects, said, row, want):
+    svc, col = store
+    _seed(svc, row)
+    assert vc.statement(said) is None and vc.read(said).strict
+    assert _apply(svc, said) == 1 and _approved(col) == [want]
+    assert effects == ["remember"]                      # a late writer's old value is still caught
+
+
+@pytest.mark.parametrize("said,row", [
+    (CP, "Rolf's ute was turquoise"), (CP, "Rolf's ute is not turquoise"), (CP, "Rolf's ute isn't turquoise"), (CP, "Rolf's ute is no longer turquoise"),
+    (CP, "Rolf had a turquoise ute"), (CP, "Rolf's ute is green"), (CP, "Corvin's ute is turquoise"), (CP, None),
+    ("actually I mixed that up, Rolf's ute was purple, not turquoise", "Rolf's ute is turquoise"),
+    (CV, KIN.replace("is", "was", 1) + "accordion"), (CV, "User's aunt Lumessa is not learning the accordion"),
+    (CV, "User's aunt Lumessa isn't learning the accordion"), (CV, ACC + " no more"), (CV, None),
+    (CC, "Abbot looked after eight alpacas"), (CC, "Abbot is not looking after eight alpacas"), (CC, "Abbot never looks after eight alpacas"), (CC, None),
+])
+def test_gate_nothing_matches_so_nothing_happens(store, effects, said, row):
+    svc, col = store
+    _seed(svc, *([row] if row else []))
+    before = {i: (d, dict(m)) for i, (d, m) in col.rows.items()}
+    assert vc.read(said).strict and _apply(svc, said) == 0
+    assert {i: (d, dict(m)) for i, (d, m) in col.rows.items()} == before
+    assert effects == [] and not vc._REMEMBERED
+
+
+def test_control_an_older_shape_with_no_row_still_has_its_side_effects(store, effects):
+    svc, _col = store
+    assert _apply(svc, "actually Margaret is 76, not 78") == 0
+    assert effects == ["note", "remember", "registry"]
+
+
+def test_a_shape_with_the_mark_and_nothing_else_edits_nothing(store, effects):
+    """The next new shape cannot fall through to the older, wider rewrite by leaving a field out."""
+    c = vc.Correction("Rolf's ute", "purple", "turquoise", True)
+    assert vc.rewrite("Rolf's ute was turquoise", c) and vc.rewrite("Rolf's ute was turquoise", c._replace(strict=True)) is None
+    assert vc.rewrite("Rolf's ute is turquoise", c._replace(strict=True)) is None
+
+
+def test_no_other_caller_sees_a_new_shape():
     import expert_dispatch as ed
 
-    for order in ("actually set the timer for six minutes, not eight", "actually make it for six people, not eight",
-                  "actually add eggs and six onions, not eight"):
-        assert not ed._is_value_correction(order)
-    assert vc.statement("actually add eggs and six onions, not eight") is not None      # words alone cannot tell this one: the guard does
+    for order in ("actually set the timer for six minutes, not eight", "actually add eggs and six onions, not eight", T2, C2, CP):
+        assert vc.statement(order) is None and not ed._is_value_correction(order)
     assert ed._is_value_correction("actually Margaret is 76, not 78")           # the older shapes still hold the experts back
+
+
+# ── the older shapes are main's, faults included ──────────────────────────────────────────────────────────────────
+
+AS_ON_MAIN = json.loads((Path(__file__).parent / "fixtures" / "value_correction_as_on_main.json").read_text())
+
+
+def outcome(mod, svc, col, effects, row, said):
+    """What ``mod`` (this module, or main's when the record was made) reads and does for one turn over one stored row."""
+    if row:
+        _seed(svc, row)
+    corr = mod.statement(said)
+    n = asyncio.run(mod.apply(said, UID, "s2", svc=svc))
+    return {"row": row, "said": said, "read": list(corr[:5]) if corr else None, "edited": n, "rows": _approved(col), "effects": list(effects)}
+
+
+@pytest.mark.parametrize("k", range(len(AS_ON_MAIN["cases"])))
+def test_an_older_shape_does_what_it_does_on_main(store, effects, k):
+    """The record was made by running main's own ``value_correction.py`` (its commit is in the file) through ``outcome``."""
+    svc, col = store
+    want = AS_ON_MAIN["cases"][k]
+    assert outcome(vc, svc, col, effects, want["row"], want["said"]) == want
 
 
 # ── known limits: read by nothing, exactly as before ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("row,said", [
+    ("Rolf drives a turquoise ute", "actually Rolf's ute is purple, not turquoise"),      # with no preamble this is main's own shape, left as it is
     (ACC, "Lumessa is learning the oboe"),                                              # the old value is never said
     ("User's aunt Lumessa plays the accordion", T2),                                    # the row words the fact with another verb
     ("User's niece Quenda has a silver tractor", "actually Quenda has a red tractor, not a silver one"),    # an adjective
