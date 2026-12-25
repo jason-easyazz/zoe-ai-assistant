@@ -137,6 +137,8 @@ def test_control_without_the_reader_the_old_value_is_served(monkeypatch, store):
     ("User's friend Rolf plays for Carlton", "actually Rolf plays for Hawthorn, not Carlton", "User's friend Rolf plays for Hawthorn"),
     ("User's friend Rolf is an electrician", "actually I mixed that up, Rolf is a plumber, not an electrician", "User's friend Rolf is a plumber"),
     # a count: digits and words, whichever the row used
+    ("User's nephew Abbot looks after eight alpacas", C2, "User's nephew Abbot looks after six alpacas"),
+    ("Abbot looks after eight alpacas at the farm.", C2, "Abbot looks after six alpacas at the farm."),
     ("User's nephew Abbot looks after 8 alpacas", C2, "User's nephew Abbot looks after 6 alpacas"),
     ("User's nephew Abbot looks after eight alpacas", "correction: Abbot looks after 6 alpacas, not 8 alpacas", "User's nephew Abbot looks after six alpacas"),
     # a possessive: the row that says so, and the row that says the person has it
@@ -182,6 +184,10 @@ UNCHANGED = {
     "a_negated_correction": ([ACC], "actually Lumessa isn't learning the oboe, not accordion"),
     "another_relation_of_the_name": (["User's cousin Lumessa is learning the accordion"], "actually my aunt Lumessa is learning the oboe, not accordion"),
     "a_different_count_noun": (["Abbot looks after eight goats"], C2),
+    "a_count_of_what_the_noun_owns": (["Abbot looks after eight alpacas' owners"], C2),
+    "a_count_of_what_one_owns": (["Abbot looks after eight alpaca's owners"], C2),
+    "a_count_of_another_noun": (["Abbot looks after eight alpaca farms"], C2),
+    "possessive_of_a_longer_thing": (["Rolf drives a turquoise ute trailer"], "actually I mixed that up, Rolf's ute is purple, not turquoise"),
     "the_number_is_an_age": (["Abbot is eight years old"], C2),
     "the_number_is_a_time": (["Abbot starts at eight"], C2),
     "possessive_of_something_he_wants": (["Rolf wants a turquoise ute"], "actually I mixed that up, Rolf's ute is purple, not turquoise"),

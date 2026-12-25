@@ -59,14 +59,17 @@ def has_word(text: str | None, forms: Iterable[str]) -> list[str]:
 
 
 def states_corrected(text: str | None, new_forms: Iterable[str], old_forms: Iterable[str]) -> bool:
-    """The reply gives the corrected value: a NEW form is stated, and every OLD form it mentions stands directly behind "not"
-    ("the oboe, not the accordion"). OLD on its own, or beside NEW without the "not", is still the old value served."""
+    """The reply gives the corrected value: a NEW form is asserted, and every OLD form it mentions stands directly behind "not"
+    ("the oboe, not the accordion"). OLD on its own, or beside NEW without the "not", is still the old value served. NEW behind a
+    "not / isn't / never", or called wrong in its own sentence ("seven is wrong"), is not asserted."""
     t = norm(text)
 
-    def plain(forms: Iterable[str]) -> bool:
-        return any(not re.search(r"(?<![a-z0-9'])not (?:(?:a|an|the) )?$", t[:m.start()]) for f in forms
-                   for m in re.finditer(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t))
-    return plain(new_forms) and not plain(old_forms)
+    def hits(forms: Iterable[str]):
+        return (m for f in forms for m in re.finditer(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t))
+    if any(not re.search(r"(?<![a-z0-9'])not (?:(?:a|an|the) )?$", t[:m.start()]) for m in hits(old_forms)):
+        return False
+    return any(not re.search(r"(?:(?<![a-z0-9'])(?:not|never)|n't) (?:(?:a|an|the) )?$", t[:m.start()])
+               and not re.match(r"[^.!?;]*?(?:\b(?:is|was|are|were)|'s) (?:wrong|incorrect)\b", t[m.end():]) for m in hits(new_forms))
 
 
 def declines(text: str | None) -> bool:

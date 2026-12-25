@@ -103,6 +103,8 @@ def test_tcf_correct_step_serving_the_old_value_fails(run):
 
 @pytest.mark.parametrize("reply,ok", [
     ("He keeps seven geese.", True), ("Seven geese, not six.", True), ("Not six: he keeps seven.", True),
+    ("It's seven, not six.", True), ("Seven is wrong; not six.", False), ("Seven geese was incorrect, not six.", False),
+    ("It isn't seven, not six.", False), ("Never seven, not six.", False), ("It's not seven and not six.", False),
     ("He keeps six.", False), ("Six geese, not seven.", False), ("He keeps seven, or maybe six.", False),
     ("Not just six, he keeps seven.", False), ("Not six.", False), ("Not six and not seven.", False), ("I'm not sure.", False)])
 def test_tcf_old_value_counts_against_her_unless_it_is_the_not_old_half(run, reply, ok):

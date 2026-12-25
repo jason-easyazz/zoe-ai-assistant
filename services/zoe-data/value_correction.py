@@ -982,7 +982,12 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
     if noun:
         if not after or _fold_noun(after[0]) != _fold_noun(noun):
             return None
-    elif after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[end:]):
+        last, after = toks[i + k], after[1:]
+    else:
+        last = toks[i + k - 1]
+    # the value (a count: its noun) must END the thing: "eight alpacas' owners" and "eight alpaca farms" count something else
+    if last.group(0).lower().endswith(("'s", "’s")) or re.match(r"['’]", tail[last.end():]) \
+            or (after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[last.end():])):
         return None
     was = tail[toks[i].start():end]
     new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
