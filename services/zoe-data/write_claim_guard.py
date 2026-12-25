@@ -150,9 +150,10 @@ class _Lang:
     # A claim only when it is the WHOLE unit ("Noted." / "All noted!"): token tuple -> (kind, honest-line kind). Inside a sentence
     # the same word is ordinary ("I noted you're tired").
     bare_claims: dict = None
-    # STANDING promises matched only as WHOLE phrases ("make a note", "keep that in mind"): (token tuple, kind). Their words are
-    # never single-word hold tokens, so an ordinary first clause with "make" / "keep" in it still leaves early.
+    # STANDING promises matched only as WHOLE phrases ("make a note", "keep that in mind"): (token tuple, kind), and only behind one of
+    # ``phrase_subjects`` ("I'll", "let me"). Without that subject the words are no claim and never hold the stream (``_phrase_led``).
     promise_phrases: tuple = ()
+    phrase_subjects: frozenset = frozenset()
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
     honest_by_kind: dict = None               # receipt kind -> the honest line for a claim of that kind
@@ -284,6 +285,7 @@ def _langs() -> tuple:
             bare_claims={tuple(p.split()): (str((spec or {}).get("kind") or "any"), str((spec or {}).get("honest") or ""))
                          for p, spec in ((_phrase(k), v) for k, v in (lex.get("bare_claims") or {}).items()
                                          if not str(k).startswith("_")) if p},
+            phrase_subjects=words("phrase_subjects"),
             promise_phrases=tuple(sorted(((tuple(p.split()), str(kind)) for p, kind in
                                           ((_phrase(k), v) for k, v in (lex.get("promise_phrases") or {}).items()
                                            if not str(k).startswith("_")) if p), key=lambda x: len(x[0]), reverse=True)),
@@ -684,30 +686,35 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
     return None
 
 
+def _phrase_led(toks: list, k: int, lang: "_Lang") -> bool:
+    """The phrase at ``toks[k]`` is led by a FIRST-PERSON promise subject ("I'll", "I will", "let me") through nothing but openers and
+    modifiers. The one rule for the claim, the streaming hold and ``has_claim_token``: "Keep that in mind when you shop" (an
+    imperative) and "please stay warm and keep ..." are neither claims nor held."""
+    return _promise_led(toks, k, lang, lang.phrase_subjects)
+
+
 def _promise_phrase(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
-    """The kind of a whole-phrase STANDING promise ("make a note", "keep that in mind") led by a promise subject ("I'll") and starting
-    within the unit's first ``LEAD_TOKENS`` words, else None. Its words are never hold tokens on their own (``_phrase_hold``)."""
+    """The kind of a whole-phrase STANDING promise ("I'll make a note", "I'll keep that in mind", ``_phrase_led``) starting within the
+    unit's first ``LEAD_TOKENS`` words, else None."""
     for k in range(len(toks)):
         if offset + k >= LEAD_TOKENS:
             break
         for ptoks, kind in lang.promise_phrases or ():
-            if tuple(toks[k:k + len(ptoks)]) == ptoks and _promise_led(toks, k, lang):
+            if tuple(toks[k:k + len(ptoks)]) == ptoks and _phrase_led(toks, k, lang):
                 return kind
     return None
 
 
 def _phrase_hold(toks: list, *, partial_tail: bool) -> bool:
-    """Does ``toks`` hold a promise phrase starting within its first ``LEAD_TOKENS`` words - in full, or (``partial_tail``: more text
-    may still arrive) as a proper prefix that the arrived words END with? A single word ("make", "keep") is never enough by itself."""
+    """Does ``toks`` hold a promise phrase (``_phrase_led``) starting within its first ``LEAD_TOKENS`` words - in full, or
+    (``partial_tail``: more text may still arrive) as a prefix the arrived words END in? So a hold starts at "I'll keep" / "I will
+    make" and ends with the next word that does not fit; a "make" / "keep" with no promise subject before it never holds."""
     for lang in _langs():
         for ptoks, _kind in lang.promise_phrases or ():
-            n = len(ptoks)
             for k in range(min(len(toks), LEAD_TOKENS)):
-                if tuple(toks[k:k + n]) == ptoks:
+                got = tuple(toks[k:k + len(ptoks)])
+                if (got == ptoks or (partial_tail and got == ptoks[:len(got)])) and _phrase_led(toks, k, lang):
                     return True
-                rest = toks[k:]
-                if partial_tail and len(rest) < n and tuple(rest) == ptoks[:len(rest)]:
-                    return True     # the arrived words END in the phrase's start: wait for the next word, no longer
     return False
 
 
@@ -830,15 +837,16 @@ def _promised_now(toks: list, i: int, padded: str, lang: "_Lang") -> bool:
     return _promise_led(toks, i, lang)
 
 
-def _promise_led(toks: list, i: int, lang: "_Lang") -> bool:
+def _promise_led(toks: list, i: int, lang: "_Lang", subjects: Optional[frozenset] = None) -> bool:
     """The promise verb at ``toks[i]`` is led by a promise subject ("I'll", "we'll", "let me") through nothing but openers and
-    modifiers."""
-    if not lang.promise_subjects:
+    modifiers. ``subjects``: a narrower set than the language's ``promise_subjects`` (``phrase_subjects``)."""
+    subjects = lang.promise_subjects if subjects is None else subjects
+    if not subjects:
         return False
     for j in range(i - 1, max(-1, i - 1 - _SUBJECT_REACH), -1):
         tok = toks[j]
         # a subject of up to three words ending here: "I'll", "I will", "I'm going to"
-        if any(" ".join(toks[j - n:j + 1]) in lang.promise_subjects for n in range(0, min(3, j + 1))):
+        if any(" ".join(toks[j - n:j + 1]) in subjects for n in range(0, min(3, j + 1))):
             return True
         if not (tok in lang.openers or tok in lang.promise_fillers or lang.is_modifier(tok, by_suffix=True)):
             return False

@@ -1,9 +1,9 @@
 """Note / memory promises the write-claim guard used to miss (issue #3157): "I'll make a note of that", "I'll keep that in mind",
 and a bare "Noted.". Invented words. ``ci_safe``.
 
-The promises are WHOLE-PHRASE rows (``promise_phrases``): "make" / "keep" on their own are never hold tokens, so an ordinary first
-clause that holds them still leaves early with the first-clause release on (pinned below, on and off), while the phrases are still
-caught when the stream cuts them anywhere. Each new claim form is paired with ordinary words that stay ordinary, and each blocked
+The promises are WHOLE-PHRASE rows (``promise_phrases``) that count only behind a first-person subject ("I'll", "let me"): the claim,
+the streaming hold and ``has_claim_token`` share that rule, so any other make / keep / note is released exactly as on main (swept
+below at every cut, first-clause release on and off), while the phrases are still caught when the stream cuts them anywhere. Each new claim form is paired with ordinary words that stay ordinary, and each blocked
 case with the same reply backed by a receipt. Negative control (in-file): ``test_control_without_the_new_rows_they_are_missed``.
 """
 from __future__ import annotations
@@ -26,6 +26,9 @@ NEW_CLAIMS = [
     ("Okay, I'll make a note to tell Corvin yes.", ("note",)),
     ("I'll keep that in mind.", ("memory",)),
     ("Sure, I'll keep it in mind.", ("memory",)),
+    ("I will keep this in mind.", ("memory",)),
+    ("I'm going to make a note of that.", ("note",)),
+    ("Let me make a note of that.", ("note",)),
     ("Noted!", ()),
     ("Okay, noted.", ()),
     ("All noted.", ()),
@@ -39,6 +42,8 @@ NOT_CLAIMS = [
     "Want me to make a note?",
     "I can make a note if you like.",
     "Keep that in mind when you shop.",
+    "Let's keep that in mind for Saturday.",
+    "Noted that the store closes at 5.",
     "That's noted in the recipe already, it says two eggs.",
 ]
 
@@ -98,12 +103,106 @@ def test_phrases_are_caught_wherever_the_stream_cuts_them(sentence, on, monkeypa
         assert _stream(sentence, cuts) == HONEST_NOTE, (sentence, cuts)
 
 
-@pytest.mark.parametrize("text", ["I'll make sure you have a lovely evening, with the forecast looking clear.",
-                                  "Keep warm and dry today, with a high of twenty four.", "Make it a quiet one, okay?"])
-def test_make_and_keep_alone_are_not_hold_tokens(text):
-    assert not g.has_claim_token(text.split(",")[0])
-    long_unit = "I'll make sure you have a lovely evening and a quiet night and some rest after"
-    assert not g._could_become_claim(long_unit + " ")
+def _without_rows(monkeypatch, tmp_path):
+    """The guard as it is on main: the same code with exactly this change's lexicon rows taken out."""
+    data = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))
+    for key in ("promise_phrases", "phrase_subjects", "bare_claims"):
+        data["en"].pop(key)
+    path = tmp_path / "write_claims.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(g, "DATA_PATH", path)
+    g._langs.cache_clear()
+
+
+def _releases(loop, text: str, cuts) -> list:
+    """What left the guard and after how many input characters: ``[(piece, characters fed so far)]``."""
+    edges = [0, *cuts, len(text)]
+    fed = [0]
+
+    async def inner():
+        for a, b in zip(edges, edges[1:]):
+            fed[0] = b
+            yield text[a:b]
+
+    async def run():
+        return [(d, fed[0]) async for d in g.guard_stream(inner(), "member-a", wr.begin())]
+
+    return loop.run_until_complete(run())
+
+
+#: the two sentences from the review, then ordinary uses of make / keep / note / noted: none is a promise to save
+KEEP_LATE = "The forecast is for sunshine today so please stay warm and keep the windows shut while it lasts."
+IMPERATIVE = "Keep that in mind when you go shopping, and take a bag."
+ORDINARY = [
+    KEEP_LATE, IMPERATIVE,
+    "Make a note of the gate code before you leave, and lock the shed.", "Please keep it in mind for the next time you bake, love.",
+    "You could make a note of that on the fridge, or tell Odrick.", "You should keep that in mind, because the shop shuts early.",
+    "Most people keep it in mind for a day or two, then they forget.", "She might make a note of it, but I would not count on it.",
+    "Let's keep that in mind when we plan the garden, shall we?", "Do keep this in mind, the oven runs hot at the back.",
+    "Noted that the store closes at 5, so an early start helps.", "The recipe noted two eggs, and a pinch of salt.",
+    "On a clear night you can see the ridge from the porch if you make a point of looking north.",
+    "The best way to have soft bread all week long is to always keep a lid on it.",
+    "It is a lovely day for a walk by the river so make the most of it.",
+    "Your cousin Varnelle has eleven tortoises and they each seem to keep to their own corner.",
+    "Keep warm and dry today, with a high of twenty four.", "Make it a quiet one, and get some rest.",
+    "I'll make sure you stay warm, with the heater close by.", "I'll keep you posted, and you can relax.",
+    "I'll make dinner suggestions, then you can choose.", "I'll keep it short, since you are in a hurry.",
+    "Bakers keep the dough cold, and that slows it down.", "A good note is short, clear and easy to find.",
+    "The note on the fridge is from Tamsin, not from me.", "Cats keep odd hours, but they do settle.",
+    "To make a cake rise, use fresh baking powder.", "Those shoes should keep for years, if you oil them.",
+    "The piano holds the last note, and then it is quiet.", "It can make a real difference, even ten minutes a day.",
+    "Would you like to make a list, or shall we leave it?", "That should keep the birds off, at least for now.",
+]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_ordinary_sentences_release_exactly_as_on_main_at_every_cut(on, monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_FIRST_CLAUSE_RELEASE", "1" if on else "0")
+    loop = asyncio.new_event_loop()
+
+    def sweep():
+        out = {}
+        for text in ORDINARY:
+            words = [i + 1 for i, c in enumerate(text) if c == " "]
+            for cuts in ([], words, list(range(1, len(text))), *([c] for c in range(1, len(text)))):
+                out[text, tuple(cuts)] = _releases(loop, text, cuts)
+        return out
+
+    try:
+        ours = sweep()
+        with monkeypatch.context() as m:
+            _without_rows(m, tmp_path)
+            mains = sweep()
+    finally:
+        g._langs.cache_clear()
+        loop.close()
+    different = [k for k in ours if ours[k] != mains[k]]
+    assert len(ours) > 1500 and different == [], different[:3]
+
+
+def test_control_without_the_subject_rule_both_review_sentences_are_held(monkeypatch):
+    """With the first-person requirement dropped, the two sentences are held later than they are now."""
+    loop = asyncio.new_event_loop()
+    try:
+        for text, on in ((KEEP_LATE, "0"), (KEEP_LATE, "1"), (IMPERATIVE, "1")):
+            monkeypatch.setenv("ZOE_FIRST_CLAUSE_RELEASE", on)
+            words = [i + 1 for i, c in enumerate(text) if c == " "]
+            now = _releases(loop, text, words)
+            with monkeypatch.context() as m:
+                m.setattr(g, "_phrase_led", lambda toks, k, lang: True)
+                assert _releases(loop, text, words) != now, (text, on)
+    finally:
+        loop.close()
+
+
+def test_the_hold_starts_only_at_the_subject_and_the_verb():
+    lead = "the forecast is fine and dry all day long "           # nine words: the verb is the unit's twelfth
+    for held in ("so I'll keep ", "so I'll make ", "I will keep ", "I will make ", "so I'll keep that ", "I will make a "):
+        assert g._could_become_claim(lead + held), held
+    for free in ("and please keep ", "so then make ", "so I'll keep you ", "I will make sure ", "and please keep that "):
+        assert not g._could_become_claim(lead + free), free
+    assert g.has_claim_token("I'll keep that in mind") and g.has_claim_token("let me make a note of it")
+    assert not any(g.has_claim_token(x) for x in ("keep that in mind", "please make a note", "she will keep it in mind", "I'll keep"))
 
 
 def _timing(monkeypatch, deltas, on):
@@ -165,13 +264,7 @@ def test_a_note_promise_never_hides_another_claim_in_its_clause(reply, both):
 
 def test_control_without_the_new_rows_they_are_missed(tmp_path, monkeypatch):
     """The lexicon with exactly this change's rows taken out (promise_phrases, bare_claims): every new form is missed again."""
-    data = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))
-    data["en"].pop("promise_phrases")
-    data["en"].pop("bare_claims")
-    path = tmp_path / "write_claims.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setattr(g, "DATA_PATH", path)
-    g._langs.cache_clear()
+    _without_rows(monkeypatch, tmp_path)
     try:
         assert [s for s, _k in NEW_CLAIMS if g.find_claim(s) is not None] == []
     finally:
