@@ -82,8 +82,9 @@ def _wire_voice_command_fakes(monkeypatch, *, panel_user: str | None):
     async def fake_synthesize(payload, caller=None):
         return _Audio()
 
-    async def fake_panel_user(_panel_id, _db):
-        return panel_user
+    async def fake_panel_user(_panel_id, _db, *, only_user=None):
+        # a read keyed by one member (a recognised voice asking "is the sign-in mine?") matches only that member's row
+        return panel_user if only_user in (None, panel_user) else None
 
     async def fake_memory_passes(*_args, **_kwargs):
         return None

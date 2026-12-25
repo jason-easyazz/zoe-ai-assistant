@@ -103,7 +103,7 @@ async def test_a_scoped_read_out_is_pushed_to_its_panel_and_never_enqueued(monke
 
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=B(), panel_channel=v._panel_channel))
     monkeypatch.setattr(ui_orchestrator, "enqueue_ui_action", enqueue)
-    await getattr(v, helper)("panel-a", "Check-up at 9", turn_key="t1")
+    await getattr(v, helper)("panel-a", "Check-up at 9", turn_key="t1", deliver_to="casey")
     assert sent == [("panel_panel-a", "panel_navigate"), ("panel_panel-a", "show_card")]
     assert queued == []
 
@@ -138,10 +138,10 @@ async def test_a_scoped_write_with_no_push_subscriber_still_waits_in_the_queue(m
     card are queued for the panel's poll. CONTROL: the same helper for a read-out (durable left off) queues nothing."""
     _panel_offline(monkeypatch)
     queued = _count_queue(monkeypatch)
-    await getattr(v, helper)("p1", "Done.", turn_key="t1", durable=True)
+    await getattr(v, helper)("p1", "Done.", turn_key="t1", durable=True, deliver_to="casey")
     assert queued == [("panel_navigate", f"{prefix}_nav_p1_t1"), ("show_card", f"{prefix}_card_p1_t1")]
     queued.clear()
-    await getattr(v, helper)("p1", "You have 2 events today.", turn_key="t2")
+    await getattr(v, helper)("p1", "You have 2 events today.", turn_key="t2", deliver_to="casey")
     assert queued == []
 
 
@@ -149,11 +149,11 @@ def test_the_write_call_sites_ask_for_the_queue_and_the_read_outs_do_not():
     import inspect
 
     src = inspect.getsource(v)
-    assert 'summary=reply_text, turn_key=_turn_key, durable=True)' in src                 # quick reminder create / cancel
-    assert 'durable=confirmed_intent.name == "calendar_create")' in src                   # confirmed calendar create
+    assert 'summary=reply_text, turn_key=_turn_key, durable=True, deliver_to=_deliver_to)' in src   # quick reminder create / cancel
+    assert 'durable=confirmed_intent.name == "calendar_create",' in src                   # confirmed calendar create
     # the dispatched-tier lane asks for it on a write only (pinned end to end below); every other caller is a read-out
-    assert src.count("durable=_ui_write)") == 2
-    assert src.count("durable=True)") + src.count('durable=confirmed_intent.name') == 2
+    assert src.count("durable=_ui_write, deliver_to=_deliver_to)") == 2
+    assert src.count("durable=True, deliver_to=_deliver_to)") + src.count('durable=confirmed_intent.name') == 2
 
 
 @pytest.mark.asyncio

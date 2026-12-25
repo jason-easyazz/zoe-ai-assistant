@@ -225,6 +225,15 @@ async def _resolve_current_user(request: Request) -> dict:
             from routers.panel_auth import _resolve_device_token_user
             _resolved = await _resolve_device_token_user(device_token)
             if _resolved is not None:
+                # THE choke point where a device token becomes a principal: a verified token calling from its panel's
+                # registered address keeps that address's proof fresh (panel_principal.note_credentialed_seen; throttled,
+                # never blocks or fails the request)
+                try:
+                    import panel_principal as _pp_seen
+
+                    _pp_seen.note_credentialed_seen(request, _resolved.get("panel_id"))   # background; never awaited
+                except Exception:  # noqa: BLE001
+                    pass
                 return _resolved
         except Exception:
             pass

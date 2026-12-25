@@ -4,6 +4,8 @@ import types
 
 import pytest
 
+import ui_orchestrator as _REAL_UIO  # noqa: E402  (the real served-rows rule, kept in the faked module)
+
 import voice_presence
 import skybridge_service
 import routers.voice_tts as voice_tts
@@ -140,13 +142,16 @@ async def test_request_auth_ui_includes_skybridge_card_metadata(monkeypatch):
         return True
 
     monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=get_db))
-    monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action))
+    monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions))
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=types.SimpleNamespace(broadcast=broadcast)))
 
     delivered = await voice_tts._request_auth_ui(
         panel_id="panel-auth",
         challenge_id="challenge-123",
         reason="Private list request",
+        deliver_to=None,
     )
 
     assert delivered is True
@@ -269,7 +274,7 @@ class _Db:
         if "FROM ui_actions" in sql:
             return _Cursor(rows=self.voice_rows)
         if "UPDATE ui_actions" in sql:
-            updated_id = params[1] if len(params) > 1 else params[0]
+            updated_id = params[-1]                  # update_ui_actions: (set params..., owner, id)
             self.updated_ids.append(updated_id)
             self.events.append(f"updated:{updated_id}")
             return _Cursor()
@@ -306,7 +311,9 @@ async def test_broadcast_weather_ui_supersedes_stale_rows_after_deduped_enqueue(
     monkeypatch.setitem(
         sys.modules,
         "ui_orchestrator",
-        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action),
+        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -314,7 +321,7 @@ async def test_broadcast_weather_ui_supersedes_stale_rows_after_deduped_enqueue(
         types.SimpleNamespace(broadcaster=Broadcaster()),
     )
 
-    await _broadcast_weather_ui("panel-1", summary="Rain later", turn_key="turn-1")
+    await _broadcast_weather_ui("panel-1", summary="Rain later", turn_key="turn-1", deliver_to="panel-user")
 
     assert [call["idempotency_key"] for call in enqueue_calls] == [
         "voice_weather_nav_panel-1_turn-1",
@@ -362,7 +369,9 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
     monkeypatch.setitem(
         sys.modules,
         "ui_orchestrator",
-        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action),
+        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -386,7 +395,7 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         "cards": [card],
     }
 
-    await _broadcast_skybridge_ui("panel-1", result, utterance="show weather", turn_key="turn-1")
+    await _broadcast_skybridge_ui("panel-1", result, utterance="show weather", turn_key="turn-1", deliver_to="panel-user")
 
     assert [call["action_type"] for call in enqueue_calls] == ["panel_navigate", "show_card"]
     # Voice lands on the ESTATE home with display-only params — the estate
@@ -399,9 +408,10 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
     cleanup_selects = [
         params
         for sql, params in db.executed
-        if "FROM ui_actions" in sql and "user_id = ?" in sql
+        if "FROM ui_actions" in sql and "requested_by = 'voice'" in sql and "status IN ('queued', 'running')" in sql
     ]
-    assert cleanup_selects == [("panel-1", "panel-user")]
+    # newest wins within ONE owner: the delivery supersedes only its own mailbox's older rows on this panel
+    assert cleanup_selects == [("panel-user", "panel-1")]   # newest-wins within this delivery's OWN mailbox only
     assert enqueue_calls[1]["payload"]["type"] == "skybridge"
     assert enqueue_calls[1]["payload"]["card"] == card
     assert enqueue_calls[1]["payload"]["result"] == result
@@ -418,7 +428,8 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         "db-panel_navigate",
     ]
     assert "commit" in db.events
-    assert not any("payload::jsonb" in sql for sql, _params in db.executed)
+    # the card/source decision stays in Python (a missing card id is still superseded); the SQL carries only the served-rows rule
+    assert not any("payload::jsonb->>'source'" in sql for sql, _params in db.executed)
 
 
 @pytest.mark.asyncio
@@ -457,7 +468,9 @@ async def test_broadcast_skybridge_ui_skips_supersession_when_card_id_missing(mo
     monkeypatch.setitem(
         sys.modules,
         "ui_orchestrator",
-        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action),
+        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -470,12 +483,14 @@ async def test_broadcast_skybridge_ui_skips_supersession_when_card_id_missing(mo
         {"handled": True, "spoken_summary": "Showing it.", "cards": []},
         utterance="show weather",
         turn_key="turn-no-card-id",
+        deliver_to="panel-user",
     )
 
     assert [call["action_type"] for call in enqueue_calls] == ["panel_navigate", "show_card"]
     assert [item[1] for item in broadcasts] == ["ui_action"]
     assert "calendar" in db.updated_ids
-    assert not any("payload::jsonb" in sql for sql, _params in db.executed)
+    # the card/source decision stays in Python (a missing card id is still superseded); the SQL carries only the served-rows rule
+    assert not any("payload::jsonb->>'source'" in sql for sql, _params in db.executed)
 
 
 @pytest.mark.parametrize(
@@ -515,7 +530,7 @@ async def test_voice_command_uses_skybridge_fast_path(monkeypatch, utterance, re
             ],
         }
 
-    async def broadcast_skybridge_ui(panel_id, result, *, utterance="", turn_key=None):
+    async def broadcast_skybridge_ui(panel_id, result, *, utterance="", turn_key=None, deliver_to):
         calls["broadcast_skybridge_ui"] = {
             "panel_id": panel_id,
             "result": result,
@@ -851,6 +866,7 @@ async def test_voice_identity_challenge_survives_tts_failure(monkeypatch) -> Non
         text="show my calendar",
         session_id="session-auth",
         caller={"user_id": "guest"},
+        deliver_to=None,
     )
 
     assert response["status"] == "awaiting_pin"

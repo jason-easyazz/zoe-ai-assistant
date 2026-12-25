@@ -52,10 +52,13 @@ async def _require_card(request: Request, caller: Optional[dict] = Depends(_call
     return card
 
 
-async def _fresh_panel_member(panel_id: str) -> Optional[str]:
+async def _fresh_panel_member(panel_id: str, only_user: Optional[str] = None) -> Optional[str]:
+    """The panel's fresh PIN sign-in if it is ``only_user``'s own (read keyed by them), else None."""
     from routers import voice_tts
 
-    return await voice_tts._resolve_fresh_panel_member(panel_id)
+    if not only_user:
+        return None                       # this card only ever asks about ONE member's own sign-in
+    return await voice_tts._resolve_fresh_panel_member(panel_id, only_user=only_user)
 
 
 async def fresh_pin(card: prc.Card, caller: Optional[dict]) -> bool:
@@ -65,7 +68,7 @@ async def fresh_pin(card: prc.Card, caller: Optional[dict]) -> bool:
     if not uid or uid != card.member_id or "device_token_role" in c or c.get("auth_degraded"):
         return False
     try:
-        return (await _fresh_panel_member(card.panel_id)) == card.member_id
+        return (await _fresh_panel_member(card.panel_id, only_user=card.member_id)) == card.member_id
     except Exception:  # noqa: BLE001
         return False
 

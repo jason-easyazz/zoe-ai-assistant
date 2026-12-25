@@ -357,9 +357,9 @@ async def _verify_corroboration(db: Any, *, panel_id: str, user_id: str, claims:
         logger.debug("speaker adapt: binding lookup failed: %s", exc)
     try:
         async with db.execute(
-            "SELECT user_id, last_seen_at FROM ui_panel_sessions WHERE panel_id = ? "
+            "SELECT user_id, last_seen_at FROM ui_panel_sessions WHERE panel_id = ? AND user_id = ? "
             "ORDER BY last_seen_at DESC LIMIT 1",
-            (panel_id,),
+            (panel_id, user_id),          # keyed: only whether the panel's sign-in is THIS member's own
         ) as cur:
             row = await cur.fetchone()
         seen = _parse_ts(row[1]) if row else None

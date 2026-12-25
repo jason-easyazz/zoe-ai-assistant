@@ -177,11 +177,19 @@ def require_local_panel(caller: dict, what: str) -> None:
         raise HTTPException(status_code=403, detail=f"{what} is only available to a panel on the home network")
 
 
-async def _fresh_panel_member(panel_id: str) -> Optional[str]:
-    """The panel's FRESH PIN sign-in member (late import: the voice router imports this module)."""
+async def _fresh_panel_member(panel_id: str, only_user: Optional[str] = None) -> Optional[str]:
+    """The panel's FRESH PIN sign-in member (late import: the voice router imports this module). ``only_user``: only if it is
+    that member's own (read keyed by them)."""
     from routers.voice_tts import _resolve_fresh_panel_member
 
+    if only_user:
+        return await _resolve_fresh_panel_member(panel_id, only_user=only_user)
     return await _resolve_fresh_panel_member(panel_id)
+
+
+async def fresh_panel_sign_in_is(panel_id: str, uid: str) -> bool:
+    """Is the panel's FRESH PIN sign-in ``uid``'s own? Read keyed by ``uid`` (another member's sign-in is never read)."""
+    return bool(uid and panel_id) and await _fresh_panel_member(panel_id, only_user=uid) == uid
 
 
 async def resolve_enroll_target(payload_user_id: object, caller: dict, *, kind: str) -> Optional[str]:

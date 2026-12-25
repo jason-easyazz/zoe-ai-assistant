@@ -5,6 +5,82 @@ from typing import Any, Dict, Optional
 from push import broadcaster
 
 ACTION_STATES = {"queued", "running", "success", "failed", "blocked", "skipped"}
+# A voice turn's delivery to a panel's screen carries this payload key (the panel id): that panel's poll serves it whoever it is
+# filed under (routers/ui_actions.get_pending_ui_actions). Nothing else may set it.
+VOICE_PANEL_KEY = "_voice_panel"
+
+# SERVER-ONLY markers, in one place. No inbound payload may carry them: ``enqueue_ui_action`` - the ONE writer of ui_actions rows
+# (tests/test_ui_action_writes_scan.py pins that no other INSERT exists) - strips every key that normalises to one of these, at
+# any depth, from EVERY payload before storage, and only the voice path then sets the marker itself. ``requested_by="voice"`` is
+# reserved the same way. The poll also honours the marker only on a row the voice path produced (``served_to_poll_sql``).
+RESERVED_PAYLOAD_KEYS = frozenset({VOICE_PANEL_KEY})
+RESERVED_REQUESTED_BY = frozenset({"voice"})
+#: the action types a voice delivery produces (the only rows the panel mark is honoured on)
+VOICE_PANEL_ACTION_TYPES = ("panel_navigate", "show_card", "panel_show_action_form", "panel_request_auth")
+
+
+def _norm_key(key) -> str:
+    return "".join(str(key).split()).lower()
+
+
+def strip_reserved(value):
+    """``value`` with every RESERVED_PAYLOAD_KEYS key removed, at any depth (dicts in lists too), spelling-insensitively."""
+    reserved = {_norm_key(k) for k in RESERVED_PAYLOAD_KEYS}
+    if isinstance(value, dict):
+        return {k: strip_reserved(v) for k, v in value.items() if _norm_key(k) not in reserved}
+    if isinstance(value, list):
+        return [strip_reserved(v) for v in value]
+    return value
+
+# A voice delivery filed under SOMEONE ELSE is served to a panel's poll only for this long after it was made: the deferred copy of
+# what was just pushed live to that same screen (the reloaded page's card). Past it, only its owner's own mailbox sees it.
+VOICE_PANEL_SERVE_S = 120
+
+
+GUEST_MAILBOX = "guest"
+
+
+def served_to_poll_sql(credential: bool) -> str:
+    """THE invariant for which of one panel's ``ui_actions`` rows a caller may read - and so acknowledge as DELIVERED, expire or
+    supersede (scope decided once per request by ``routers/ui_actions._poll_scope``). A member's ORDINARY rows are reached only
+    by a caller whose own authenticated identity is that member (``own``; "" for a caller with none): no proof of any kind ever
+    grants another member's ordinary rows. Proof of being the panel only ADDS rows addressed to the panel: ``guest_rows`` (any
+    proof) the guest rows, ``credential`` (credential proof) also voice deliveries marked for this panel within
+    ``VOICE_PANEL_SERVE_S``. Params: ``served_to_poll_params``. Nothing about a card's CONTENT rides on this. Postgres."""
+    marked = ""
+    if credential:
+        types = ", ".join("'" + t + "'" for t in VOICE_PANEL_ACTION_TYPES)
+        marked = (" OR (requested_by = 'voice' AND action_type IN (" + types + ") AND payload::jsonb->>'" + VOICE_PANEL_KEY
+                  + "' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second'))")
+    return ("panel_id = ? AND ((user_id = ? AND user_id <> '') OR (CAST(? AS boolean) AND user_id = '" + GUEST_MAILBOX + "')"
+            + marked + ")")
+
+
+def served_to_poll_params(panel_id: str, own: str, credential: bool, guest_rows: bool = False) -> tuple:
+    base = (panel_id, own or "", bool(guest_rows))
+    return (*base, panel_id, VOICE_PANEL_SERVE_S) if credential else base
+
+
+async def update_ui_actions(db, set_sql: str, set_params: tuple = (), *, owner: str, row_id: Optional[str] = None,
+                            where_sql: str = "", where_params: tuple = ()):
+    """THE way a ``ui_actions`` row is changed. Every UPDATE is partitioned by OWNER (``user_id = owner`` is always part of it):
+    no statement may change a row's status, error fields or timestamps because of a row owned by someone else - a "newest
+    wins" cleanup compares only rows of the same owner. ``row_id``: one row, from a prior owner-checked read. ``where_sql``:
+    further conditions (they must not reach across owners). Pinned by ``tests/test_ui_action_writes_scan.py``."""
+    if not owner or not str(owner).strip():
+        raise ValueError("a ui_actions update names the owner whose rows it changes")
+    if any(w in set_sql.upper() for w in (" WHERE ", "UPDATE ")):
+        raise ValueError("pass conditions as where_sql, not inside the SET clause")
+    where = ["user_id = ?"]
+    params: list = [*set_params, str(owner)]
+    if row_id is not None:
+        where.append("id = ?")
+        params.append(row_id)
+    if where_sql:
+        where.append("(" + where_sql + ")")
+        params.extend(where_params)
+    return await db.execute("UPDATE ui_actions SET " + set_sql + " WHERE " + " AND ".join(where), tuple(params))
+
 ALLOWED_ACTION_TYPES = {
     "navigate",
     "open_panel",
@@ -81,11 +157,23 @@ async def enqueue_ui_action(
     confirmation_token: Optional[str] = None,
     commit: bool = True,
     broadcast: bool = True,
+    voice_panel_delivery: bool = False,
 ) -> Dict[str, Any]:
+    """``voice_panel_delivery``: a voice turn's delivery to ``panel_id``'s SCREEN, filed under ``user_id`` exactly as given (the
+    turn's own settled identity, ``routers.voice_tts._voice_mailbox``) - never rewritten to whoever is signed in at the panel.
+    The row is marked (payload ``VOICE_PANEL_KEY``) so that panel's poll serves it whoever it is filed under."""
     if action_type not in ALLOWED_ACTION_TYPES:
         raise ValueError(f"Unsupported action type: {action_type}")
 
-    if not panel_id:
+    # EVERY inbound payload loses the server-only markers before anything else sees it; only the voice path re-adds its own
+    payload = strip_reserved(payload or {})
+    if str(requested_by or "").strip().lower() in RESERVED_REQUESTED_BY and not voice_panel_delivery:
+        requested_by = "api"              # only the voice path's own deliveries are "voice"
+    if voice_panel_delivery:
+        if not panel_id:
+            raise ValueError("a voice panel delivery names its panel")
+        payload = {**(payload or {}), VOICE_PANEL_KEY: str(panel_id)}
+    elif not panel_id:
         # No panel specified — find the requester's foreground panel.
         cursor = await db.execute(
             """SELECT panel_id
@@ -98,7 +186,7 @@ async def enqueue_ui_action(
         row = await cursor.fetchone()
         panel_id = row["panel_id"] if row else None
 
-    if panel_id:
+    if panel_id and not voice_panel_delivery:
         # Resolve the user that owns this panel (who will poll for its actions).
         # This ensures actions are stored under the panel's user, not the requester's
         # user — so the kiosk can always find its own actions regardless of who queued them.
@@ -207,4 +295,4 @@ async def enqueue_ui_action(
 
 
 #: payload keys kept in the queued row for the server's own delivery checks, never sent to a screen
-_ROW_ONLY_PAYLOAD_KEYS = frozenset({"scope_member", "guest_safe_message"})
+_ROW_ONLY_PAYLOAD_KEYS = frozenset({"scope_member", "guest_safe_message", VOICE_PANEL_KEY})

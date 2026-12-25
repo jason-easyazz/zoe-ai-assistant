@@ -57,13 +57,23 @@ class _PanelSessionDb:
     an upsert did (or did not) happen, and inspect the emitted SQL/params.
     """
 
-    def __init__(self, session_owner):
+    def __init__(self, session_owner, panel_at=None):
         self._session_owner = session_owner
+        self._panel_at = panel_at            # (panel_id, ip) of the registered panel row, for the address proof
         self.writes = []
+        self.selects = []
         self.commits = 0
 
     async def execute(self, sql, params=()):
         head = sql.strip().upper()
+        if "FROM PANELS" in head and "IP_ADDRESS = ?" in head:   # the address proof: every active panel at that address
+            from datetime import datetime, timezone
+
+            hits = [{"panel_id": self._panel_at[0], "last_seen_at": datetime.now(timezone.utc).isoformat()}] \
+                if self._panel_at and params[0] == self._panel_at[1] else []
+            return _Cursor(rows=hits)
+        if "FROM UI_ACTIONS" in head and head.startswith(("SELECT", "WITH")):
+            self.selects.append((sql, params))
         if head.startswith("SELECT") and "FROM UI_PANEL_SESSIONS" in head:
             row = self._session_owner
             if row is not None and "owner_stale" not in row:
@@ -276,30 +286,8 @@ async def test_guest_cannot_pull_pending_for_other_users_panel(monkeypatch):
     assert db.commits == 0
 
 
-@pytest.mark.asyncio
-async def test_guest_pending_never_serves_stale_owner_queue(monkeypatch):
-    """When a guest polls a panel whose non-guest owner is stale (allowed through
-    for reclaim, but the row is not yet rebound), the pending read must serve the
-    GUEST queue — never the real owner's queued actions."""
-    monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
-    db = _PanelSessionDb(session_owner={"user_id": "jason", "owner_stale": True})
-
-    result = await ui_actions.get_pending_ui_actions(
-        panel_id="zoe-touch-pi",
-        limit=10,
-        user=GUEST,
-        db=db,
-    )
-
-    assert result == {"actions": [], "count": 0}
-    # Every ui_actions cleanup query is scoped to user_id='guest', not 'jason'.
-    ui_action_writes = [
-        (sql, params) for sql, params in db.writes if "ui_actions" in sql
-    ]
-    assert ui_action_writes, "expected the pending-path cleanup UPDATEs to run"
-    for _sql, params in ui_action_writes:
-        assert params[0] == "guest"
-        assert "jason" not in params
+# What a guest's poll of a panel with a STALE owner is served is a question for the database, so it is pinned on PostgreSQL:
+# test_voice_panel_delivery_postgres.py::test_a_guest_poll_never_serves_the_stale_owners_queue (with its negative control).
 
 
 # ── enqueue protections (POST /actions) ───────────────────────────────────────
@@ -336,15 +324,28 @@ class _GuestAckDb:
     """Fake DB for the ack path. ``select_row`` is what the ack SELECT returns
     (the matched ui_actions row, or None when the caller isn't authorized)."""
 
-    def __init__(self, select_row):
+    def __init__(self, select_row, panel_owner=None):
         self._select_row = select_row
+        self._panel_owner = panel_owner          # the panel's ui_panel_sessions row (None: unclaimed)
         self.updated = []
         self.ledger = []
         self.commits = 0
 
     async def execute(self, sql, params=()):
-        if "FROM ui_actions" in sql and "EXISTS" in sql:
-            return _Cursor(row=self._select_row)
+        u = " ".join(sql.split())
+        if "FROM ui_panel_sessions" in u:          # _authorize_panel
+            row = self._panel_owner
+            return _Cursor(row=None if row is None else {"owner_stale": False, **row})
+        if "FROM ui_actions" in u:
+            row = self._select_row
+            if row is None:
+                return _Cursor(row=None)
+            if "CAST(? AS boolean)" in u:          # (id, id, panel, own identity, guest rows[, panel, window: a credential])
+                ok = row["panel_id"] == params[2] and ((row["user_id"] == params[3] and params[3])
+                                                      or (params[4] and row["user_id"] == "guest")
+                                                      or ("_voice_panel" in u and row.get("marked_recent")))
+                return _Cursor(row=row if ok else None)
+            return _Cursor(row=row if row["user_id"] == params[2] else None)   # the row's owner
         if "UPDATE ui_actions" in sql:
             self.updated.append((sql, params))
             return _Cursor()
@@ -363,9 +364,9 @@ class _Broadcaster:
 
 
 @pytest.mark.asyncio
-async def test_guest_can_ack_own_guest_owned_action(monkeypatch):
-    """Poll → ack: a guest acks an action stored under user_id='guest' for its
-    own panel. The SQL's ``user_id = ?`` branch matches, so the ack lands."""
+async def test_an_unproven_guest_cannot_ack_a_guest_row(monkeypatch):
+    """"guest" is the shared mailbox, nobody's own: a guest that does not PROVE it is the panel acks nothing, not even a row
+    filed under ``guest`` for that panel (only the proven panel may - pinned on PostgreSQL in the truth table)."""
     monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
     monkeypatch.setattr(ui_actions, "broadcaster", _Broadcaster())
 
@@ -383,23 +384,20 @@ async def test_guest_can_ack_own_guest_owned_action(monkeypatch):
         db=db,
     )
 
-    assert result == {"status": "ok", "action_id": "act-1", "state": "success"}
-    assert len(db.updated) == 1
-    # The UPDATE is scoped to the action's own user_id ('guest').
-    assert db.updated[0][1][-1] == "guest"
-    assert len(db.ledger) == 1
-    assert db.commits == 1
+    assert result == {"status": "already_acked", "action_id": "act-1"}
+    assert db.updated == [] and db.ledger == [] and db.commits == 0
 
 
 @pytest.mark.asyncio
 async def test_guest_cannot_ack_real_users_action(monkeypatch):
-    """A guest that is not registered on the panel cannot ack an action stored
-    under a real user's user_id — the SELECT matches nothing, so it's a no-op
-    (idempotent already_acked), never a cross-user mutation."""
+    """A guest polling a guest-owned panel cannot ack an action stored under a real user's user_id that its poll is not
+    served (not a voice delivery marked for this panel within the reload window) — no-op (idempotent already_acked), never
+    a cross-user mutation."""
     monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
     monkeypatch.setattr(ui_actions, "broadcaster", _Broadcaster())
 
-    db = _GuestAckDb(select_row=None)
+    db = _GuestAckDb(select_row={"id": "act-1", "user_id": "jason", "panel_id": "zoe-touch-pi", "status": "queued"},
+                     panel_owner={"user_id": "guest"})
 
     result = await ui_actions.ack_ui_action(
         "act-1",
@@ -425,3 +423,30 @@ async def test_guest_cannot_use_sensitive_ui_action_type():
 
     assert await can_use_ui_action(None, GUEST, "navigate") is True
     assert await can_use_ui_action(None, GUEST, "panel_navigate") is True
+
+
+
+class _KioskReq:
+    """The touch page's request behind nginx: the TCP peer is the proxy, X-Real-IP the panel's address."""
+
+    def __init__(self, ip):
+        import types as _t
+
+        self.client = _t.SimpleNamespace(host="127.0.0.1")
+        self.headers = {"x-real-ip": ip}
+        self.cookies = {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ip,proven", [("10.0.0.5", True), ("10.0.0.99", False)], ids=["registered-address", "elsewhere"])
+async def test_the_touch_page_as_a_guest_is_the_proven_panel_from_its_registered_address(monkeypatch, ip, proven):
+    """The kiosk polls as a bare guest; from the panel's REGISTERED address (the trusted-proxy X-Real-IP matched to the panel
+    row) it is the proven panel and is served the rows addressed to the panel - guest rows included - so it never goes blank.
+    The same guest from anywhere else is served only its own identity's rows: none."""
+    monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
+    db = _PanelSessionDb(session_owner={"user_id": "guest"}, panel_at=("zoe-touch-pi", "10.0.0.5"))
+    await ui_actions.get_pending_ui_actions(panel_id="zoe-touch-pi", limit=10, user=GUEST, db=db, request=_KioskReq(ip))
+    sql, params = db.selects[-1]
+    assert len(db.selects) == 1
+    # a bare guest owns nothing: by ADDRESS it reaches the guest rows addressed to the panel, from elsewhere nothing
+    assert params[:3] == ("zoe-touch-pi", "", proven), params

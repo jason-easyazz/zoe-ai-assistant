@@ -301,6 +301,52 @@ def panel_push_mode() -> str:
     return mode if mode in ("shadow", "off") else "enforce"
 
 
+# ── The address proof: ONE panel at that address, seen there recently with its own device token ─────────────────────────────
+#
+# A registered address is only a CLAIM: two panels can share one (NAT, a proxy, one host) and a lease can move to another
+# device while the registry still holds it. So the address proves ``panel_id`` only when (1) that address maps to exactly ONE
+# active panel - any ambiguity is no proof for any of them - and (2) that panel's own DEVICE TOKEN was seen calling from that
+# address within ``address_fresh_s()``: ``panels.last_seen_at``, written ONLY by ``note_credentialed_seen`` from a request whose
+# device token was verified (``auth._resolve_current_user``, the one place a device token becomes a principal), never by an
+# address-only or session-only request. The wall panel's voice daemon calls with its token every few seconds (its
+# announcement poll), so the kiosk browser on the same host stays fresh while the daemon runs. FAIL-CLOSED: if the daemon stops
+# for longer than the window, the address stops proving the panel until its next credentialed call; a browser-only kiosk with
+# no daemon needs a device token or the kiosk credential.
+
+ADDRESS_FRESH_S_DEFAULT = 600
+_SEEN_WRITE_EVERY_S = 60.0
+_seen_written: dict = {}
+
+
+def address_fresh_s() -> int:
+    """``ZOE_PANEL_ADDRESS_FRESH_S`` (default 600 = 10 min): how recently the panel's own device token must have been seen at
+    its registered address for that address to prove the panel. Read per call; a bad value is the default; floor 60 s."""
+    from typed_env import env_int
+
+    return max(60, env_int("ZOE_PANEL_ADDRESS_FRESH_S", ADDRESS_FRESH_S_DEFAULT))
+
+
+def _parse_seen(raw: Any):
+    """A ``panels.last_seen_at`` TEXT stamp (``NOW()::TEXT``) as an aware datetime, or None. Never raises."""
+    import re
+    from datetime import datetime, timezone
+
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    m = re.match(r"^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d(?::?\d\d)?)?$", str(raw).strip())
+    if not m:
+        return None
+    frac = (m.group(3) or "0")[:6].ljust(6, "0")
+    tz = m.group(4) or "+00:00"
+    tz = "+00:00" if tz == "Z" else (tz + ":00" if len(tz) == 3 else (tz[:3] + ":" + tz[3:] if ":" not in tz else tz))
+    try:
+        return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}.{frac}{tz}")
+    except ValueError:
+        return None
+
+
 async def _panel_at_address(db: Any, key: str) -> bool:
     panel_id, _, client_ip = key.partition("\n")
     if not panel_id or not client_ip:
@@ -315,8 +361,234 @@ async def _panel_at_address(db: Any, key: str) -> bool:
         return False
 
 
+async def _panel_alone_at_fresh_address(db: Any, key: str) -> bool:
+    panel_id, _, client_ip = key.partition("\n")
+    if not panel_id or not client_ip:
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        cur = await db.execute("SELECT panel_id, last_seen_at FROM panels WHERE ip_address = ? AND is_active = 1", (client_ip,))
+        rows = await cur.fetchall()
+        if len(rows) > 1:
+            return _address_refused(panel_id, "ambiguous_address")   # more than one panel at that address: no proof for any
+        if len(rows) != 1 or str(rows[0]["panel_id"]) != panel_id:
+            return _address_refused(panel_id, "no_match")
+        seen = _parse_seen(rows[0]["last_seen_at"])
+        if seen is None or not (-60 <= (datetime.now(timezone.utc) - seen).total_seconds() <= address_fresh_s()):
+            return _address_refused(panel_id, "stale")              # its device token not seen there within the window
+        return True
+    except Exception as exc:  # noqa: BLE001 - fail closed, but say so
+        logger.warning("panel_principal: panel address lookup failed (%s) - treating the caller as not-the-panel", type(exc).__name__)
+        return False
+
+
+def _seen_is_fresh(raw: Any) -> bool:
+    from datetime import datetime, timezone
+
+    seen = _parse_seen(raw)
+    return seen is not None and -60 <= (datetime.now(timezone.utc) - seen).total_seconds() <= address_fresh_s()
+
+
+def _log_address_proof(panel_id: str, *, matches: bool, unique: bool, fresh: bool) -> None:
+    """One line per panel per throttle window, from the device-token choke point, ``no`` cases included: whether the verified
+    token's address IS the panel's registered one, whether that address is unique, and whether the proof is now fresh.
+    Codes only - never an address or a token. Never raises."""
+    try:
+        yn = lambda b: "yes" if b else "no"  # noqa: E731
+        logger.info("PANEL_ADDRESS_PROOF panel=%s source_matches_registered=%s address_unique=%s last_seen_fresh=%s",
+                    str(panel_id)[:64], yn(matches), yn(unique), yn(fresh))
+    except Exception:  # noqa: BLE001 - a log line never costs authentication
+        pass
+
+
+_REPORT_TIMEOUT_S = 2.0        # the start-up address report never takes longer than this; start-up never waits for it at all
+_report_tasks: set = set()     # a strong reference while it runs
+
+
+def start_registered_address_report() -> bool:
+    """Start ``log_registered_addresses`` in the BACKGROUND (start-up never awaits it), bounded by ``_REPORT_TIMEOUT_S``. True
+    when it was started. Never raises."""
+    import asyncio
+
+    try:
+        task = asyncio.get_running_loop().create_task(_report_with_timeout())
+        _report_tasks.add(task)
+        task.add_done_callback(_report_tasks.discard)
+        return True
+    except Exception as exc:  # noqa: BLE001 - a report line never costs start-up
+        logger.warning("panel_principal: startup address report not started reason=%s", type(exc).__name__)
+        return False
+
+
+async def _report_with_timeout() -> int:
+    import asyncio
+
+    try:
+        return await asyncio.wait_for(log_registered_addresses(), _REPORT_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("panel_principal: startup address report gave up reason=timeout")
+    except asyncio.CancelledError:
+        raise                                              # shutdown: let it go
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("panel_principal: startup address report failed reason=%s", type(exc).__name__)
+    return 0
+
+
+async def log_registered_addresses(db: Any = None) -> int:
+    """At service start: ``PANEL_ADDRESS_PROOF panel=<id> registered_address_set=yes|no`` for every active panel (codes only, no
+    address). Returns how many lines it wrote. Never raises."""
+    async def _go(handle):
+        cur = await handle.execute("SELECT panel_id, ip_address FROM panels WHERE is_active = 1 ORDER BY panel_id")
+        n = 0
+        for r in await cur.fetchall():
+            logger.info("PANEL_ADDRESS_PROOF panel=%s registered_address_set=%s", str(r["panel_id"])[:64],
+                        "yes" if str(r["ip_address"] or "").strip() else "no")
+            n += 1
+        return n
+
+    try:
+        if db is not None:
+            return await _go(db)
+        from db_pool import get_db_ctx
+
+        async with get_db_ctx() as pooled:
+            return await _go(pooled)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("panel_principal: startup address report failed reason=%s", type(exc).__name__)
+        return 0
+
+
+def _address_refused(panel_id: str, code: str) -> bool:
+    """Make a refused address proof observable: one line per panel and reason, rate-limited, a reason CODE only
+    (``ambiguous_address`` / ``no_match`` / ``stale``) - never an address. Returns False."""
+    log_throttled(logger, logging.WARNING, f"panel-address-proof:{panel_id}:{code}",
+                  "panel_principal: address proof refused panel=%s reason=%s", str(panel_id)[:64], code)
+    return False
+
+
+_SEEN_TIMEOUT_S = 2.0          # the stamp never takes longer than this; auth never waits for it at all
+_SEEN_MAX_TASKS = 8            # at most this many stamps in flight in a process (the per-panel throttle keeps it near 1)
+_seen_tasks: set = set()       # strong references: a running stamp is never garbage-collected mid-flight
+
+
+def note_credentialed_seen(request: Any, panel_id: Optional[str]) -> bool:
+    """A request whose DEVICE TOKEN for ``panel_id`` was just verified arrived from ``panel_id``'s registered address: start the
+    stamp (``panels.last_seen_at = NOW()``, the freshness the address proof needs) and the ``PANEL_ADDRESS_PROOF`` line, in the
+    BACKGROUND - the caller (``auth._resolve_current_user``) never waits on it. Throttled per panel (about once a minute; it
+    only saves writes, several workers may each stamp), capped at ``_SEEN_MAX_TASKS`` in flight, bounded by ``_SEEN_TIMEOUT_S``,
+    never started without a running loop. Returns True when a stamp was started. Never raises."""
+    import asyncio
+    import time
+
+    try:
+        pid = str(panel_id or "").strip()
+        if not pid or request is None or _via_public_tunnel(request):
+            return False
+        client_ip = trusted_client_ip(request)            # read NOW: the request is gone by the time the task runs
+        if not client_ip:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False                                   # no loop (a sync caller): nothing is started
+        now = time.monotonic()
+        if now - _seen_written.get(pid, -1e9) < _SEEN_WRITE_EVERY_S or len(_seen_tasks) >= _SEEN_MAX_TASKS:
+            return False
+        _seen_written[pid] = now
+        task = loop.create_task(_stamp_with_timeout(pid, client_ip))
+        _seen_tasks.add(task)
+        task.add_done_callback(_seen_tasks.discard)
+        return True
+    except Exception as exc:  # noqa: BLE001 - never costs the request
+        logger.warning("panel_principal: panel seen-stamp not started (%s)", type(exc).__name__)
+        return False
+
+
+async def _stamp_with_timeout(pid: str, client_ip: str) -> bool:
+    import asyncio
+
+    try:
+        return await asyncio.wait_for(_stamp(pid, client_ip), _SEEN_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("panel_principal: panel seen-stamp gave up panel=%s reason=timeout", pid[:64])
+    except asyncio.CancelledError:
+        raise                                              # shutdown: let it go
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("panel_principal: panel seen-stamp failed panel=%s reason=%s", pid[:64], type(exc).__name__)
+    return False
+
+
+async def _stamp(pid: str, client_ip: str, db: Any = None) -> bool:
+    async def _write(handle):
+        # ONE read (inside the throttle, so at most once a window per panel): every active panel at this address, and this
+        # panel's own row - enough for the stamp decision AND the observability line below. No address is ever logged.
+        cur = await handle.execute(
+            "SELECT panel_id, ip_address, last_seen_at FROM panels WHERE is_active = 1 AND (ip_address = ? OR panel_id = ?)",
+            (client_ip, pid))
+        rows = await cur.fetchall()
+        at_address = [r for r in rows if str(r["ip_address"] or "") == client_ip]
+        own = next((r for r in rows if str(r["panel_id"]) == pid), None)
+        matches = own is not None and str(own["ip_address"] or "") == client_ip
+        if matches:
+            await handle.execute(
+                "UPDATE panels SET last_seen_at = NOW() WHERE panel_id = ? AND ip_address = ? AND is_active = 1", (pid, client_ip))
+            commit = getattr(handle, "commit", None)
+            if commit is not None:
+                await commit()
+        _log_address_proof(pid, matches=matches, unique=len(at_address) == 1,
+                           fresh=matches or _seen_is_fresh(own["last_seen_at"] if own is not None else None))
+        return matches
+
+    if db is not None:
+        return await _write(db)
+    from db_pool import get_db_ctx
+
+    async with get_db_ctx() as pooled:
+        return await _write(pooled)
+
+
+async def wait_for_seen_stamps() -> None:
+    """Tests / shutdown: wait (bounded by each stamp's own timeout) for the stamps in flight. Never raises."""
+    import asyncio
+
+    if _seen_tasks:
+        await asyncio.gather(*list(_seen_tasks), return_exceptions=True)
+
+
 async def _panel_is_active(db: Any, panel_id: str) -> bool:
     return await _registry_has(db, "SELECT 1 FROM panels WHERE panel_id = ? AND is_active = 1 LIMIT 1", panel_id)
+
+
+async def request_proof(request: Any, panel_id: str, db: Any = None, user: Optional[Mapping[str, Any]] = None) -> str:
+    """HOW ``request`` proves it is the panel ``panel_id`` - THE one place for every kind of proof, the tunnel check FIRST:
+      * a request that crossed the public (Cloudflare) tunnel proves NOTHING - not a device token, not a kiosk credential, not
+        an address - unless ``ZOE_PANEL_TOKEN_VIA_CF=panel`` explicitly lets a device token count there (its documented escape
+        hatch; the kiosk credential and the address never count over the tunnel);
+      * ``"credential"``: the principal is a verified DEVICE TOKEN scoped to this panel (``user["panel_id"]``, set only by
+        ``auth`` / the relay after verifying it), or the request's kiosk credential names it;
+      * ``"address"``: its trusted client address is that panel's alone and recently seen with its own token;
+      * ``""``: not proven.
+    A caller that must not rest on an address (another owner's queued voice row) asks for the credential. Never raises."""
+    try:
+        pid = str(panel_id or "").strip()
+        if not pid or request is None:
+            return ""
+        token_here = str((user or {}).get("panel_id") or "").strip() == pid
+        if _via_public_tunnel(request):
+            return "credential" if (token_here and device_token_via_cf_is_panel()) else ""
+        if token_here:
+            return "credential"
+        kiosk_panel = panel_kiosk_credential.credential_panel_id(request)
+        if kiosk_panel and kiosk_panel == pid and await _with_registry(db, _panel_is_active, pid):
+            return "credential"
+        client_ip = trusted_client_ip(request)
+        if client_ip and await _with_registry(db, _panel_alone_at_fresh_address, f"{pid}\n{client_ip}"):
+            return "address"
+        return ""
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.warning("panel_principal: panel proof failed (%s) - refusing", type(exc).__name__)
+        return ""
 
 
 async def request_is_this_panel(request: Any, panel_id: str, db: Any = None) -> bool:
@@ -336,6 +608,13 @@ async def request_is_this_panel(request: Any, panel_id: str, db: Any = None) -> 
     except Exception as exc:  # noqa: BLE001 - fail closed
         logger.warning("panel_principal: panel proof failed (%s) - refusing", type(exc).__name__)
         return False
+
+
+async def request_is_this_panel_strict(request: Any, panel_id: str, db: Any = None) -> bool:
+    """``request_proof`` as a yes / no: the kiosk credential, or a registered address that is that panel's ALONE and where its
+    own device token was seen recently. For queue delivery (``routers/ui_actions``) and the voice screens grant only; the
+    push channel keeps ``request_is_this_panel`` (main's address rule) until #3153."""
+    return bool(await request_proof(request, panel_id, db))
 
 
 # ── Home control: who may drive Home Assistant (lights, switches, covers, locks, media) ─────────────────────────────────────
