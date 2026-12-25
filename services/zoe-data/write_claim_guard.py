@@ -676,7 +676,7 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
 
 # ── the note promise ("I'll make a note") ──────────────────────────────────────────────────────────────────────────────
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
-_NOTE_FIELDS = ("phrases", "subjects", "joiners", "breaks", "denials", "offers", "deferrals", "deferral_not_after", "content")
+_NOTE_FIELDS = ("phrases", "subjects", "joiners", "sharers", "breaks", "denials", "offers", "deferrals", "objects")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
 
 
@@ -691,15 +691,16 @@ def _within(toks: list, phrases_: tuple) -> bool:
 
 def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
     """Where the first-person promise subject of the note phrase at ``toks[k]`` starts, or -1: "I'll" / "let me" right before it
-    (openers and modifiers may stand between), or, after and / or / then, the subject it shares ("I'll add it AND make a note") unless
-    someone else takes over in between ("I'll wait while you open it and make a note")."""
+    (openers and modifiers may stand between), or, straight after and / or / then, the subject it shares ("I'll add it AND make a
+    note"). ANY subordinate clause in between ends the sharing, whoever its subject is ("I'll wait WHILE she opens it and make a
+    note"), as does a "to ..." that is not "to the / your ..." ("I'll ask him TO open it and make a note")."""
     n = lang.note_promise
     j, shared = k - 1, False
     while j >= 0:
         for size in (1, 2, 3):
             if j - size + 1 >= 0 and tuple(toks[j - size + 1:j + 1]) in n["subjects"]:
                 return j - size + 1
-        if (toks[j],) in n["joiners"]:
+        if (toks[j],) in n["sharers"]:
             shared = True
         elif not (toks[j] in lang.openers or toks[j] in lang.promise_fillers or lang.is_modifier(toks[j], by_suffix=True)):
             break
@@ -707,7 +708,13 @@ def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
     if not shared:
         return -1
     s = max((i for i in range(j + 1) if _at(toks, i, n["subjects"])), default=-1)
-    return -1 if s < 0 or _within(toks[s:k], n["breaks"]) else s
+    if s < 0:
+        return -1
+    size = next(len(p) for p in n["subjects"] if _at(toks, s, (p,)))
+    between = toks[s + size:k]
+    ends = _within(between, n["breaks"]) or any(t == "to" and between[i + 1:i + 2] and between[i + 1] not in lang.determiners
+                                                for i, t in enumerate(between))
+    return -1 if ends else s
 
 
 def _note_clauses(text: str, lang: "_Lang") -> list:
@@ -724,22 +731,17 @@ def _note_clauses(text: str, lang: "_Lang") -> list:
 
 def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
     """The SENTENCE's mood, decided once: ``offer`` when a clause up to the promise's subject (``start``) opens with a condition ("If
-    you want, ..."), ``deferred`` when words after the subject put it off ("... once you confirm", "... later"), else ``promise``. What
-    the note is ABOUT defers nothing ("a note to tell him WHEN he asks"), nor does a trailing "if that helps"."""
+    you want, ..."), ``deferred`` when the words straight after the phrase (past "of that") put the note itself off ("make a note of
+    that later", "make a note once you confirm"), else ``promise``. Anything further on belongs to what the note says ("a note to
+    tell Corvin and remind him WHEN he asks") or to another verb ("a note and then LATER explain it"), and defers nothing."""
     n, toks = lang.note_promise, tokenize(text)
-    starts = _note_clauses(text, lang)
-    for c in (c for c in starts if c <= start):
+    for c in (c for c in _note_clauses(text, lang) if c <= start):
         while c < start and toks[c] in lang.discourse:
             c += 1
         if c < start and _at(toks, c, n["offers"]):
             return "offer"
-    about = range(0)
-    if _at(toks, end, n["content"]):
-        about = range(end, next((c for c in starts if c > end), len(toks)))
-    for i in range(start, len(toks)):
-        if i not in about and _at(toks, i, n["deferrals"]) and not (i and (toks[i - 1],) in n["deferral_not_after"]):
-            return "deferred"
-    return "promise"
+    end += next((len(p) for p in n["objects"] if _at(toks, end, (p,))), 0)
+    return "deferred" if _at(toks, end, n["deferrals"]) else "promise"
 
 
 def _note_promise(text: str, lang: "_Lang") -> bool:

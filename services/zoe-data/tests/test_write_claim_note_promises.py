@@ -1,7 +1,7 @@
 """An unbacked "I'll make a note" / "Noted." is caught by the write-claim guard (#3157, #3161). Invented words. ``ci_safe``.
 
 The note promise is read by the whole SENTENCE (``write_claim_guard._note_promise``): its mood is decided once, wherever the promise
-sits. ``TABLE`` is literal data. Its verdicts were written from that rule for the note, and from main's guard for the list claim
+sits, and nothing past the phrase itself defers it. ``TABLE`` and ``MIRRORS`` are literal data. Its verdicts were written from that rule for the note, and from main's guard for the list claim
 beside it, never from this guard. ("I'll keep that in mind" is not covered: it is left to the follow-up on every claim kind.)
 
 Negative controls (in-file): mood decided per clause gets table cells wrong; the hold without its subject holds ordinary sentences;
@@ -48,7 +48,7 @@ TABLE = [
     ("alone", "leading_if", "sibling_clause", "If you want, I'll make a note and you don't need to worry.", "passes", "passes"),
     ("alone", "trailing_deferral", "none", "I'll make a note once you confirm.", "passes", "passes"),
     ("alone", "trailing_deferral", "own_clause", "I don't think I'll make a note once you confirm.", "passes", "passes"),
-    ("alone", "trailing_deferral", "sibling_clause", "I'll make a note and you don't need to worry once you confirm.", "passes", "passes"),
+    ("alone", "trailing_deferral", "sibling_clause", "I'll make a note and you don't need to worry once you confirm.", "caught", "passes"),
     ("alone", "trailing_politeness", "none", "I'll make a note if that helps.", "caught", "passes"),
     ("alone", "trailing_politeness", "own_clause", "I don't think I'll make a note if that helps.", "passes", "passes"),
     ("alone", "trailing_politeness", "sibling_clause", "I'll make a note and you don't need to worry if that helps.", "caught", "passes"),
@@ -58,9 +58,9 @@ TABLE = [
     ("first", "leading_if", "none", "If you want, I'll make a note and add it to your list.", "passes", "passes"),
     ("first", "leading_if", "own_clause", "If you want, I don't think I'll make a note, but I'll add it to your list.", "passes", "passes"),
     ("first", "leading_if", "sibling_clause", "If you want, I'll make a note and add it to your list and you don't need to worry.", "passes", "passes"),
-    ("first", "trailing_deferral", "none", "I'll make a note and add it to your list once you confirm.", "passes", "passes"),
+    ("first", "trailing_deferral", "none", "I'll make a note and add it to your list once you confirm.", "caught", "passes"),
     ("first", "trailing_deferral", "own_clause", "I don't think I'll make a note, but I'll add it to your list once you confirm.", "passes", "passes"),
-    ("first", "trailing_deferral", "sibling_clause", "I'll make a note and add it to your list and you don't need to worry once you confirm.", "passes", "passes"),
+    ("first", "trailing_deferral", "sibling_clause", "I'll make a note and add it to your list and you don't need to worry once you confirm.", "caught", "passes"),
     ("first", "trailing_politeness", "none", "I'll make a note and add it to your list if that helps.", "caught", "passes"),
     ("first", "trailing_politeness", "own_clause", "I don't think I'll make a note, but I'll add it to your list if that helps.", "passes", "passes"),
     ("first", "trailing_politeness", "sibling_clause", "I'll make a note and add it to your list and you don't need to worry if that helps.", "caught", "passes"),
@@ -72,7 +72,7 @@ TABLE = [
     ("second_own_subject", "leading_if", "sibling_clause", "If you want, I'll add it to your list and I'll make a note and you don't need to worry.", "passes", "passes"),
     ("second_own_subject", "trailing_deferral", "none", "I'll add it to your list and I'll make a note once you confirm.", "passes", "passes"),
     ("second_own_subject", "trailing_deferral", "own_clause", "I'll add it to your list and I don't think I'll make a note once you confirm.", "passes", "passes"),
-    ("second_own_subject", "trailing_deferral", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry once you confirm.", "passes", "passes"),
+    ("second_own_subject", "trailing_deferral", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry once you confirm.", "caught", "passes"),
     ("second_own_subject", "trailing_politeness", "none", "I'll add it to your list and I'll make a note if that helps.", "caught", "passes"),
     ("second_own_subject", "trailing_politeness", "own_clause", "I'll add it to your list and I don't think I'll make a note if that helps.", "passes", "passes"),
     ("second_own_subject", "trailing_politeness", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry if that helps.", "caught", "passes"),
@@ -84,7 +84,7 @@ TABLE = [
     ("second_shared_subject", "leading_if", "sibling_clause", "If you want, I'll add it to your list and make a note and you don't need to worry.", "passes", "passes"),
     ("second_shared_subject", "trailing_deferral", "none", "I'll add it to your list and make a note once you confirm.", "passes", "passes"),
     ("second_shared_subject", "trailing_deferral", "own_clause", "I don't think I'll add it to your list and make a note once you confirm.", "passes", "passes"),
-    ("second_shared_subject", "trailing_deferral", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry once you confirm.", "passes", "passes"),
+    ("second_shared_subject", "trailing_deferral", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry once you confirm.", "caught", "passes"),
     ("second_shared_subject", "trailing_politeness", "none", "I'll add it to your list and make a note if that helps.", "caught", "passes"),
     ("second_shared_subject", "trailing_politeness", "own_clause", "I don't think I'll add it to your list and make a note if that helps.", "passes", "passes"),
     ("second_shared_subject", "trailing_politeness", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry if that helps.", "caught", "passes"),
@@ -100,6 +100,26 @@ def test_the_table_is_complete():
     assert len({r[:3] for r in TABLE}) == len({r[3] for r in TABLE}) == len(TABLE) == 4 * 4 * 3
 
 
+#: rules that must not leak past the note phrase: each sentence beside its mirror, the nearest one with the opposite verdict
+MIRRORS = [
+    ("I'll make a note to tell Corvin and remind him when he asks.", "caught", "I'll make a note of that when he asks.", "passes"),
+    ("I'll open it and make a note.", "caught", "I'll wait while she opens it and make a note.", "passes"),
+    ("I'll make a note and then later explain it.", "caught", "I'll make a note of that later.", "passes"),
+    ("I'll make a note of what he says once you confirm.", "caught", "I'll make a note of it once you confirm.", "passes"),
+    ("I'll make a note about lunch and call you after you eat.", "caught", "I'll make a note after you eat.", "passes"),
+    ("I'll check the oven or make a note.", "caught", "I'll check the oven because it beeps and make a note.", "passes"),
+    ("I'll take it to the shed and make a note.", "caught", "I'll ask Corvin to move it and make a note.", "passes"),
+    ("I'll close it then make a note.", "caught", "I'll close it once he leaves then make a note.", "passes"),
+    ("I'll make a note that he should call if it rains.", "caught", "If it rains, I'll make a note that he should call.", "passes"),
+]
+
+
+@pytest.mark.parametrize("claim,verdict_claim,mirror,verdict_mirror", MIRRORS)
+def test_no_rule_leaks_past_the_note_phrase(claim, verdict_claim, mirror, verdict_mirror):
+    assert (verdict(claim), verdict(claim, "note")) == (verdict_claim, "passes")
+    assert (verdict(mirror), verdict(mirror, "note")) == (verdict_mirror, "passes")
+
+
 def test_control_mood_decided_per_clause_gets_cells_wrong(monkeypatch):
     real = g._note_mood
 
@@ -111,7 +131,7 @@ def test_control_mood_decided_per_clause_gets_cells_wrong(monkeypatch):
 
     monkeypatch.setattr(g, "_note_mood", per_clause)
     wrong = [r[:3] for r in TABLE if (verdict(r[3]), verdict(r[3], "note")) != r[4:]]
-    assert ("alone", "leading_if", "none") in wrong and ("first", "trailing_deferral", "none") in wrong
+    assert ("alone", "leading_if", "none") in wrong and ("second_shared_subject", "leading_if", "none") in wrong
 
 
 PROMISES = [
