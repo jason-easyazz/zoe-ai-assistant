@@ -37,8 +37,6 @@ SQL_SITES = {
     ("routers/ui_actions.py", "_authorize_panel"): "may this caller bind/poll this panel (a guest vs an active member)",
     ("routers/ui_actions.py", "bind_panel"): "the panel page binds its own session (write)",
     ("routers/ui_actions.py", "sync_ui_state"): "the panel page syncs its own state (write)",
-                                                "whose mailbox the polling screen drains; voice deliveries are served by their "
-                                                "panel mark within the reload window, not by this owner",
     ("routers/ui_actions.py", "get_session_context"): "keyed by the caller's own user and chat session",
     ("ui_orchestrator.py", "enqueue_ui_action"): "non-voice queueing only: the requester's own foreground panel (keyed) and the "
                                                  "panel-owner mailbox; a voice delivery passes voice_panel_delivery and skips both",
