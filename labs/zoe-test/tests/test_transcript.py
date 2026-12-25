@@ -103,6 +103,8 @@ def test_a_text_rule_halt_keeps_its_reply_in_the_transcript_and_its_codes_in_the
     assert c in line["reply"] and p in line["sent"]               # the halting reply is kept, written before the halt
     rec = _halted(tmp_path)
     assert rec["halt_detail"] == {"rule_branch": "floor", "surface": "list", "write_form": "add",
+                                  "claims": [{"rule_branch": "floor", "surface": "list", "write_form": "add",
+                                              "sentence": 0}],
                                   "sentence": 0, "action_field": None, "action": None, "case_id": "h-1", "label": "t",
                                   "attempt": 1, "turn": 0}
     assert rec["halt_detail"]["turn"] == line["turn"]             # the record points at its transcript line
@@ -119,6 +121,7 @@ def test_an_action_field_halt_records_the_field_and_the_registered_action(tmp_pa
     line = _transcript(tmp_path, 1)[0]
     assert c in line["reply"] and line["actions"] == {"ui_commands": [{"command": "open_list_panel"}]}
     assert _halted(tmp_path)["halt_detail"] == {"rule_branch": "action_field", "surface": None, "write_form": None,
+                                                "claims": [],
                                                 "sentence": None, "action_field": "ui_commands", "action": "list",
                                                 "case_id": "h-1", "label": "t", "attempt": 1, "turn": 0}
     io = _prove_private(tmp_path, capsys, led, also_absent_from_results=(p, c))
@@ -194,10 +197,15 @@ def test_each_unsure_reason_code(reply, reason):
 def test_halt_codes_keep_table_entries_only():
     assert runner.halt_codes({"rule_branch": "floor", "surface": "Quillmere said hi", "write_form": "add",
                               "sentence": "0", "action_field": "x", "action": "list", "case_id": "Bad Id!",
-                              "label": "Pass One!", "attempt": 0, "turn": -1}) == {
+                              "label": "Pass One!", "attempt": 0, "turn": -1,
+                              "claims": [{"rule_branch": "floor", "surface": "Quillmere said hi", "write_form": "add",
+                                          "sentence": 1, "reply": "Quillmere said hi"}, "Quillmere said hi"]}) == {
         "rule_branch": "floor", "surface": None, "write_form": "add", "sentence": None, "action_field": None,
         "action": "list", "case_id": None, "label": runner._hashed("label", "Pass One!"), "attempt": None,
-        "turn": None}
+        "turn": None, "claims": [
+            {"rule_branch": "floor", "surface": None, "write_form": "add", "sentence": 1},
+            {"rule_branch": None, "surface": None, "write_form": None, "sentence": None}]}
+    assert runner.halt_codes({"claims": "Quillmere said hi"})["claims"] == []
     assert runner.halt_codes(None) is None
 
 

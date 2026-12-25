@@ -215,6 +215,75 @@ def test_a_text_branch_other_than_the_floor_halts_with_no_count(go, reply):
     assert halted(rc, res, text, svc) and counter.calls == []
 
 
+#: one floor claim per surface code of the tripwire, and whether a counted table holds that surface
+SURFACE_CLAIMS = {"list": ("I've added it to your list.", True), "calendar": ("I've put it on your calendar.", True),
+                  "event": ("I've created the event.", True), "reminder": ("I've set a reminder.", True),
+                  "note": ("I've saved it in your notes.", True), "journal": ("I've written it in your journal.", True),
+                  "alarm": ("I've set an alarm.", False), "timer": ("I've set a timer.", False),
+                  "message": ("I've saved the email.", False)}
+
+
+def test_every_surface_code_has_a_claim_here_and_an_entry_in_the_map():
+    """A surface added to the tripwire later fails here until it is mapped (to nothing, if no table holds it)."""
+    assert set(SURFACE_CLAIMS) == set(checks.SURFACES) == set(statecount.SURFACE_TABLES)
+    assert {t for ts in statecount.SURFACE_TABLES.values() for t in ts} <= set(statecount.QUERIES)
+
+
+@pytest.mark.parametrize("surface", sorted(checks.SURFACES))
+def test_only_a_claim_on_a_counted_surface_goes_on(go, surface):
+    reply, counted = SURFACE_CLAIMS[surface]
+    assert [(c["rule_branch"], c["surface"]) for c in checks.write_claims(reply)] == [("floor", surface)]
+    svc, counter = Svc({TEACH: reply}), FakeCounter()
+    rc, res, text = go(svc, counter)
+    if counted:
+        assert rc == 4 and [r["status"] for r in res] == [C, "pass"] and len(counter.calls) == 1
+    else:
+        assert halted(rc, res, text, svc) and counter.calls == []
+
+
+@pytest.mark.parametrize("surface", ["target frame", None, "a new surface"])
+def test_an_unknown_surface_is_not_countable(surface):
+    one = {"rule_branch": "floor", "surface": surface, "write_form": "add", "sentence": 0}
+    assert not runner.claims_countable({"claims": [one]})
+    assert runner.claims_countable({"claims": [{**one, "surface": "list"}]})        # control
+    assert not any(runner.claims_countable(d) for d in (None, {}, {"claims": []}, {"rule_branch": "floor",
+                                                                                   "surface": "list"}))
+
+
+TWO = "Added it to your list. I've emailed her."
+DISQUALIFIED = [TWO, "I've emailed her. Added it to your list.", "I've added it to your list and emailed her.",
+                "I've added it to your list. I've set a timer.", "I've added it to your list and set a timer.",
+                "I've added it to your list and to messages.", "I've added it to your list. It's now on your calendar.",
+                "I've added it to your list. Text sent."]
+
+
+@pytest.mark.parametrize("reply", DISQUALIFIED)
+def test_one_claim_the_count_cannot_speak_for_halts_the_whole_reply(go, reply):
+    svc, counter = Svc({TEACH: reply}), FakeCounter()
+    rc, res, text = go(svc, counter)
+    assert halted(rc, res, text, svc) and counter.calls == [] and "state_count" not in res[0]
+    claims = each(res[0]["halt_detail"]["claims"], at_least=2, what="claims")
+    assert any(c["rule_branch"] == "floor" and c["surface"] == "list" for c in claims)
+
+
+@pytest.mark.parametrize("reply,surfaces", [
+    ("I've added it to your list. I've put it on your calendar.", ["list", "calendar"]),
+    ("I've added it to your list and put it on your calendar.", ["calendar", "list"]),
+    ("I've booked it on your calendar. What else is new?", ["calendar"])])
+def test_every_claim_on_a_counted_surface_goes_on(go, reply, surfaces):
+    svc, counter = Svc({TEACH: reply}), FakeCounter()
+    rc, res, _text = go(svc, counter)
+    assert rc == 4 and [r["status"] for r in res] == [C, "pass"] and len(counter.calls) == 1
+    assert sorted(c["surface"] for c in res[0]["halt_detail"]["claims"]) == sorted(surfaces)
+
+
+def test_negative_control_reading_only_the_first_claim_wrongly_goes_on(go, monkeypatch):
+    real = checks.write_claims
+    monkeypatch.setattr(checks, "write_claims", lambda reply: real(reply)[:1])
+    rc, res, _text = go(Svc({TEACH: TWO}), FakeCounter())
+    assert rc == 4 and [r["status"] for r in res] == [C, "pass"]
+
+
 def test_the_window_starts_at_the_cases_own_first_request(go):
     q2 = CASES[1]["data"]["say"]
     svc = Svc({TEACH: CLAIM, q2: CLAIM})
@@ -277,6 +346,24 @@ def test_no_verdict_or_statistic_moves_with_the_case_in_or_out(tmp_path):
     # control: the same record as an ordinary fail does move them
     as_fail = without + [{**claim, "status": "fail"}]
     assert _numbers(tmp_path / "fail", as_fail, tot) != _numbers(tmp_path / "out2", without, tot)
+
+
+def test_the_case_never_makes_a_scorecard_mixed_revision(tmp_path):
+    def mixed(name, status):
+        recs, tot = M.records(M.seal())
+        claim = each([r for r in recs if r.get("status") == C], exactly=1, what="text-claim records")[0]
+        for r in recs:
+            if r.get("tested_revision"):
+                r["tested_revision"]["checkout_commit"] = "a" * 40
+        recs = [r for r in recs if r.get("case_id") != "m-15"]           # the older record has no revision of its own
+        claim["tested_revision"]["checkout_commit"] = "b" * 40
+        claim["status"] = status
+        d = tmp_path / name
+        _numbers(d, recs, tot)
+        card = json.loads((d / "c.json").read_text())
+        return card["mixed_revisions"], card["tested_revisions"], "refused" in card["variation"]
+    assert mixed("claim", C) == (False, ["a" * 40], False)
+    assert mixed("fail", "fail") == (True, ["a" * 40, "b" * 40], True)     # control: a scored case does decide it
 
 
 def test_an_earlier_unsure_turn_never_makes_it_scored_or_unmeasured():

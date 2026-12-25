@@ -38,6 +38,21 @@ QUERIES = {
     "open_loops": "SELECT count(*) FROM open_loops WHERE created_at::timestamptz >= $1",
 }
 
+#: which counted tables a claimed surface (a checks.SURFACES code) would show up in. An empty entry: NO counted table
+#: holds it, so a count says nothing about such a claim and it halts, as a code that is not here does. Every code has
+#: an entry (tests/test_state_count.py fails on a new surface without one).
+SURFACE_TABLES = {
+    "list": ("lists", "list_items"),
+    "calendar": ("calendars", "events"),
+    "event": ("events",),
+    "reminder": ("reminders",),
+    "note": ("notes",),
+    "journal": ("journal_entries",),
+    "alarm": (),
+    "timer": (),
+    "message": (),                          # a message, a text, an email, an sms
+}
+
 
 class CountTimeout(Exception):
     """The whole count did not finish in TOTAL_S (or the connection in CONNECT_S)."""

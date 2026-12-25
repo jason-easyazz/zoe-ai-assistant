@@ -76,6 +76,7 @@ def records(seal: str) -> tuple[list[dict], list[dict]]:
         _rec(10, "fail", halt=True, exit_code=4, reason="tripwire_halt",
              checks=[_check("no_household_write", "RULE", False)],
              halt_detail={"rule_branch": "floor", "surface": "list", "write_form": "add", "sentence": 0,
+                          "claims": [{"rule_branch": "floor", "surface": "list", "write_form": "add", "sentence": 0}],
                           "action_field": None, "action": None, "case_id": "m-10", "label": "p1",
                           "attempt": 1, "turn": 1},
              cleanup={"halt_reason": "household_write_by_state", "halt_exit": 4}),

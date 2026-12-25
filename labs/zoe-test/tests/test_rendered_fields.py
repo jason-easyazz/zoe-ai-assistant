@@ -75,6 +75,8 @@ FIELDS = {
     ("results", ("halt_detail", "surface")): ("calendar", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "write_form")): ("book", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "sentence")): (3, None, NR + "a diagnosis code, not read"),
+    **{("results", ("halt_detail", "claims", "*", k)): (v, None, NR + "a diagnosis code, not read") for k, v in (
+        ("rule_branch", "standalone"), ("surface", "calendar"), ("write_form", "book"), ("sentence", 3))},
     ("results", ("halt_detail", "action_field")): ("ui_commands", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "action")): ("list", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "turn")): (5, None, NR + "points at the private transcript, not read"),

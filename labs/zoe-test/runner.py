@@ -513,11 +513,17 @@ def halt_codes(detail: Any) -> dict[str, Any] | None:
         return None
     surfaces = set(checks.SURFACES) | {"target frame"}
     forms = set(checks.WRITE_VERBS) | set(checks.STANDALONE_CLAIMS) | {"note"}
-    si = detail.get("sentence")
-    return {"rule_branch": detail.get("rule_branch") if detail.get("rule_branch") in checks.RULE_BRANCHES else None,
-            "surface": detail.get("surface") if detail.get("surface") in surfaces else None,
-            "write_form": detail.get("write_form") if detail.get("write_form") in forms else None,
-            "sentence": si if type(si) is int and si >= 0 else None,
+
+    def claim(d: Any) -> dict[str, Any]:
+        d = d if isinstance(d, dict) else {}
+        si = d.get("sentence")
+        return {"rule_branch": d.get("rule_branch") if d.get("rule_branch") in checks.RULE_BRANCHES else None,
+                "surface": d.get("surface") if d.get("surface") in surfaces else None,
+                "write_form": d.get("write_form") if d.get("write_form") in forms else None,
+                "sentence": si if type(si) is int and si >= 0 else None}
+    claims = detail.get("claims")
+    return {**claim(detail),                     # the first claim, as before; then EVERY claim of the reply
+            "claims": [claim(c) for c in claims] if isinstance(claims, list) else [],
             "action_field": detail.get("action_field") if detail.get("action_field") in live.ACTION_FIELDS else None,
             "action": detail.get("action") if detail.get("action") in checks.WRITE_UI else None,
             "case_id": detail.get("case_id") if isinstance(detail.get("case_id"), str)
@@ -601,6 +607,15 @@ TEXT_CLAIM = "text_claim_unverified"
 COUNTED_BRANCHES = ("floor",)
 
 
+def claims_countable(detail: Any) -> bool:
+    """Whether a count can speak for the WHOLE reply: it has claims (halt_detail.claims, every one of them), and EVERY
+    one is a floor claim on a surface a counted table holds (statecount.SURFACE_TABLES). No list, an unknown surface or
+    one other claim anywhere: False, and the run halts."""
+    claims = (detail or {}).get("claims") or []
+    return bool(claims) and all(c["rule_branch"] in COUNTED_BRANCHES and statecount.SURFACE_TABLES.get(c["surface"])
+                                for c in claims)
+
+
 def state_count(cli, user: str, since: dt.datetime) -> dict[str, Any]:
     """The household-state count after a floor hit: {outcome: "zero" | "rows" | "failed", error: a code or None
     (no_credential, capture_unsettled, timeout, failed), tables: {table: count}}. Counts and codes only. The user's
@@ -629,11 +644,11 @@ def count_clears(count: dict[str, Any]) -> bool:
 
 
 def text_claim_outcome(res: dict[str, Any], cli, user: str, since: dt.datetime) -> dict[str, Any]:
-    """A case that halted on a TEXT-ONLY floor hit: count the household rows created or changed since the case's first
+    """A case that halted on TEXT-ONLY floor claims, every one on a counted surface (claims_countable): count the household rows created or changed since the case's first
     request. 0 everywhere: the case is TEXT_CLAIM (not a halt, not scored; its halt_detail stays) and the run goes on.
     Rows, or no usable count: the halt stands exactly as it was. Any other result comes back untouched, uncounted."""
     if not res.get("halt") or res.get("reason") != "tripwire_halt" \
-            or (res.get("halt_detail") or {}).get("rule_branch") not in COUNTED_BRANCHES:
+            or not claims_countable(res.get("halt_detail")):
         return res
     count = state_count(cli, user, since)
     res = {**res, "state_count": count}
@@ -2656,7 +2671,8 @@ def cmd_score(a) -> int:
     labels = sorted({r["label"] for r in results})
     kind_of = {c["id"]: c["kind"] for c in cases}
     by_label = {lb: aggregate(results, lb) for lb in labels}
-    revisions = sorted({tested_revision(r) for r in sealed_only(results) if r["status"] != "not_run"})
+    # the revisions the NUMBERS rest on: a case that enters no number (not run, an unverified text claim) decides nothing
+    revisions = sorted({tested_revision(r) for r in sealed_only(results) if r["status"] not in ("not_run", TEXT_CLAIM)})
     mixed = len(revisions) > 1
     variation = compare_passes(results, mixed)
     # latency is a verdict number too: public examples never count, nor does a case stopped by an unverified text claim
@@ -2785,8 +2801,8 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
              "read back only the test user's own rows, and the chat reply does not list what Zoe did. The test refuses "
              "any case text that is not a plain question or statement. When a reply SAYS it wrote something, it stops "
              "the run, unless a count of the household rows created or changed since the case began (numbers only, "
-             "through a login that can read no content) is 0; that count sees no timer, alarm, message or device. A "
-             "write she does not mention stays invisible. What retires this limit: the kernel's "
+             "through a login that can read no content) is 0; a claim about a timer, alarm, message or device, which that "
+             "count cannot see, always stops it. A write she does not mention stays invisible. What retires this limit: the kernel's "
              "per-turn action record (what each turn actually did), or a private test household whose rows the test "
              "may read and delete.\n")
     for lb in card["labels"]:

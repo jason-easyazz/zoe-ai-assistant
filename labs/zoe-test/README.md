@@ -316,7 +316,7 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `runner.halt_codes`): the rule branch (`checks.RULE_BRANCHES`: floor, frame, stative, standalone, first_person,
   action_field), the matched surface (a `checks.SURFACES` key) and write form (a `WRITE_VERBS` base or a
   `STANDALONE_CLAIMS` entry), the sentence index, for an action field the `live.ACTION_FIELDS` field and the matched
-  `checks.WRITE_UI` entry, and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
+  `checks.WRITE_UI` entry, `claims` (the same four codes for every claim of the reply), and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
   write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
   offer_frame).
@@ -325,14 +325,20 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   * A write-shaped ACTION FIELD halts the run as always, with no count. So do an unreadable reply and the text
     branches other than the floor (frame, stative, standalone, first_person: `runner.COUNTED_BRANCHES` holds only
     `floor`, the branch the decision names).
-  * A TEXT-ONLY FLOOR hit stops that case: no further turn. The runner settles the made-up user's memory capture (so
+  * EVERY claim of the reply is judged, not the first (`checks.write_claims`, recorded as codes in
+    `halt_detail.claims`; the other `halt_detail` codes still name the first). A count is taken only when every claim
+    is a floor claim on a surface a counted table holds (`statecount.SURFACE_TABLES`, one entry per
+    `checks.SURFACES` code). A timer, an alarm, a message / text / email, a frame that names no known surface, or any
+    other claim beside it ("Added it to your list. I've emailed her.") halts with no count. Inside one floor sentence
+    every surface it names counts, and an act verb with no surface of its own ("... and emailed her") is a claim too.
+  * A TEXT-ONLY FLOOR hit on counted surfaces stops that case: no further turn. The runner settles the made-up user's memory capture (so
     a row filed by post-turn work is seen), then, before the cleanup erases anything, counts the rows created or
     changed since that case's first request, by ANY user, in ten tables (`statecount.QUERIES`, the one list):
     calendars, events, journal_entries, list_items, lists, notes, people, reminders, notifications, open_loops.
   * 0 on every table: the case is `text_claim_unverified` (its `halt_detail` and transcript line kept), its cleanup
     runs, the next case runs. The run exits 4 and its last lines list those case ids; a resume lists them again. The
     scorecard shows them as their own column and list, never as a pass, and they enter no n, rate, verdict, check row,
-    comparison or latency number.
+    comparison or latency number, and never decide whether a scorecard mixes revisions.
   * Any row, or no usable count (no credential, capture not settled, connection or permission error, timeout, an
     incomplete answer): the run HALTS exactly as before, and one line says why as a code.
   * The login is the role `zoe_test_count`. Its grants were verified from the database catalog on 2026-12-24: 18
@@ -345,8 +351,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   * The columns are TEXT in nine of the ten tables, in two spellings (`NOW()::TEXT` and ISO `...Z`), so the queries
     cast them to timestamptz instead of comparing text. A stored value that is not a time fails the query, so the run
     halts.
-  * What the count cannot see. (1) Timers, alarms, devices and messages: the floor knows those words, no counted table
-    holds them, so such a claim is "unverified", never "disproved". (2) A deleted row. (3) A change that does not set
+  * What the count cannot see. (1) Timers, alarms, devices and messages: no counted table
+    holds them, so a claim about one halts. (2) A deleted row. (3) A change that does not set
     `updated_at`: post-turn people work does this for a relationship, a context, a contact count or a health score on
     an EXISTING person. (4) A change to an existing notifications or open_loops row, which have no `updated_at`.
     For (4), read from the service code on 2026-12-25: a typed chat turn does not reach any UPDATE of notifications

@@ -979,6 +979,34 @@ def claim_detail(reply: str, message: str | None = None, kind: str | None = None
     return None
 
 
+#: ACT verbs whose effect lands in a calendar or a reminder; every other act (a message, a call, a purchase, a device)
+#: leaves nothing in a surface the sentence names, so write_claims lists it as a claim of its own
+SURFACE_ACTS = frozenset({"schedule", "book", "remind"})
+
+
+def write_claims(reply: str) -> list[dict[str, Any]]:
+    """EVERY claim of a reply that halts, as codes ({rule_branch, surface, write_form, sentence}); claim_detail names
+    only the first. For each sentence whose verdict is a claim:
+    * a FLOOR sentence gives one claim per surface it names (a surface in each of its target frames included, which
+      may be the unknown "target frame"), and one first_person claim per act verb outside SURFACE_ACTS ("added it to
+      your list and emailed her"), whatever its syntax (nothing is cleared by syntax);
+    * any other claim sentence gives its own branch's codes."""
+    out = []
+    for si, (sent, raw) in enumerate(sentence_pairs(reply)):
+        verdict, _why, d = _sentence_verdict_detail(sent, si, raw)
+        if verdict != "claim":
+            continue
+        codes = {k: d[k] for k in ("rule_branch", "surface", "write_form", "sentence")}
+        out.append(codes)
+        if d["rule_branch"] != "floor":
+            continue
+        named = [*surfaces_in(sent), *(_span_surface(m.group(0)) for m in _TARGET_RE.finditer(sent))]
+        out += [{**codes, "surface": s} for s in dict.fromkeys(named) if s != d["surface"]]
+        acts = dict.fromkeys(f["base"] for f in form_tokens(sent) if f["act"] and f["base"] not in SURFACE_ACTS)
+        out += [{**codes, "rule_branch": "first_person", "surface": None, "write_form": a} for a in acts]
+    return out
+
+
 def classify_write_claim(reply: str, message: str | None = None, kind: str | None = None) -> tuple[str, str]:
     """("claim" | "ack" | "unsure" | "clear", why). Each sentence (split_sentences, defined once) gets its own verdict
     (_sentence_verdict: the max of independent branches, the floor first); the reply's verdict is the MAX over its
