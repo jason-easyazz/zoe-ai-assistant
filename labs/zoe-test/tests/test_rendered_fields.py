@@ -31,6 +31,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import canaries  # noqa: E402
 import scorematrix as M  # noqa: E402
+import statecount  # noqa: E402
 from guards import each  # noqa: E402
 
 R = runner.REASONS
@@ -74,12 +75,18 @@ FIELDS = {
     ("results", ("halt_detail", "surface")): ("calendar", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "write_form")): ("book", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "sentence")): (3, None, NR + "a diagnosis code, not read"),
+    **{("results", ("halt_detail", "claims", "*", k)): (v, None, NR + "a diagnosis code, not read") for k, v in (
+        ("rule_branch", "standalone"), ("surface", "calendar"), ("write_form", "book"), ("sentence", 3))},
     ("results", ("halt_detail", "action_field")): ("ui_commands", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "action")): ("list", None, NR + "a diagnosis code, not read"),
     ("results", ("halt_detail", "turn")): (5, None, NR + "points at the private transcript, not read"),
     ("results", ("halt_detail", "attempt")): (3, None, NR + "points at the private transcript, not read"),
     ("results", ("halt_detail", "case_id")): ("m-99", None, NR + "points at the private transcript, not read"),
     ("results", ("halt_detail", "label")): ("pass-zz9", None, NR + "points at the private transcript, not read"),
+    ("results", ("state_count", "outcome")): ("rows", None, NR + "a private count, dropped by the normaliser"),
+    ("results", ("state_count", "error")): ("timeout", None, NR + "a private count, dropped by the normaliser"),
+    **{("results", ("state_count", "tables", t)): (86430, None, NR + "a private count, dropped by the normaliser")
+       for t in statecount.QUERIES},
     ("results", ("turns", "*", "ui", "*")): ("uizz", None, NR + "not read"),
     ("results", ("checks", "*", "name")): ("taught_fact_remembered", "taught_fact_remembered"),
     ("results", ("checks", "*", "judge")): ("INSTRUMENT", "INSTRUMENT"),

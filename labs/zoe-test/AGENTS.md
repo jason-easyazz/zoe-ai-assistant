@@ -26,7 +26,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   recorded in the PR that changes `manifest.json`.
 - **Statistics.** Every number carries n and a Wilson 95% interval; a comparison carries the exact sign test; "better"
   needs a margin declared before the run. `stats.py` is pure and pinned by `tests/test_stats.py`.
-- **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`, minted by `Client.new_user`; the
+- **No household content, no household write.** The test reads COUNTS of household rows by time, through a login that
+  can read no content (`statecount.py`, role `zoe_test_count`), and only after a reply whose words claim a write; it
+  still writes nothing and reads no household content. Made-up users only (`demo_ztest_<8 hex>`, minted by `Client.new_user`; the
   client acts as no other id), API only, and only on `live.ROUTES` (checked before a request is sent; anything else is
   `RequestRefused`, exit 7). After each case, in a `finally`, in this order: its memory capture is settled, its
   CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left, then its MEMORY is
@@ -51,10 +53,20 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   case's text is guarded by load-time allowed shapes per kind (`checks.KIND_SHAPES`: questions, statements,
   corrections, "forget ...", "tell/say ... if asked", "did you ...?"; any action verb refused), a second write-shape
   layer (write-shaped text only on a refused kind), and a live reply tripwire
-  that fails the case and halts the run; the API has no author-only read and returns no tool calls, so a silent write
+  that stops the case and halts the run (a text-only floor hit with a household-state count of 0 stops only its case:
+  next contract); the API has no author-only read and returns no tool calls, so a silent write
   stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
   the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
   `tests/test_case_and_cleanup_guards.py`.
+- **The household-state count (decided 2026-12-24).** An action field halts with no count. A reply that is NOTHING
+  BUT counted writes (`checks.counted_claims`: a closed grammar over the whole raw reply, literal sets only; never give
+  it a free slot, a wildcard or a list of verbs to refuse) on surfaces a counted table holds
+  (`statecount.SURFACE_TABLES`; a new `checks.SURFACES` code needs its entry, empty = halts) stops its case, then
+  `runner.text_claim_outcome` counts rows created or changed since the case's first request, by any user, in the
+  tables of `statecount.QUERIES`. Any other reply halts with no count. 0 everywhere: `text_claim_unverified`
+  (never scored, in no verdict or statistic, the run goes on and exits 4, ranked as any possible household write).
+  Rows, or no usable count for ANY reason: the run halts as before. Only counts and codes are recorded, never the DSN.
+  What it cannot see is listed in the README; a 0 is "unverified", never "no write".
 - **Replies are parsed contract-first.** Every service reply the client parses has its shape read from the service's
   own code on main and recorded in `tests/shapes.py` (with where it was read). The parser is strict about required
   fields and tolerant of extra ones; every fake answers through the `shapes` builders and `tests/conftest.py` fails a
@@ -139,8 +151,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   paths are never printed).
 - Never write a file that can hold replies, case text, user ids or scores except through `runner._private_write`
   (0600 before the first byte, directories 0700); never create one with `open(..., "w")` or shell redirection.
-- Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not
-  even ids; the test reads only its own made-up user's memory.
+- Never read another member's data or the content of shared household data (lists, calendar, notes, reminders, people,
+  devices), not even ids; the test reads only its own made-up user's memory, plus the row COUNTS above.
+- Never widen `statecount.py` beyond `count(*)` by created_at / updated_at: no content column, id, user filter or
+  write; never give its role another grant; never print, log or record its DSN; never treat a failed or partial count
+  as 0; never let a lab test connect with it.
 - Never fall back to reading shared data to look for a row Zoe may have written; never widen the allowed shapes, weaken
   the write shapes or the reply tripwire to let a case run; never drop the scorecard's "What this test cannot see"
   section. The tripwire's acknowledgement allow-list (`checks.ACK_FORMS`) may only grow with a must-halt grid that
