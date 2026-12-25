@@ -681,7 +681,7 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
 
 # ── the note promise ("I'll make a note") ──────────────────────────────────────────────────────────────────────────────
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
-_NOTE_FIELDS = ("phrases", "subjects", "joiners", "sharers", "breaks", "denials", "offers", "deferrals", "objects")
+_NOTE_FIELDS = ("phrases", "subjects", "joiners", "sharers", "breaks", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
 
 
@@ -744,7 +744,9 @@ def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
         if c < start and _at(toks, c, n["offers"]):
             return "offer"
     end += next((len(p) for p in n["objects"] if _at(toks, end, (p,))), 0)
-    return "deferred" if _at(toks, end, n["deferrals"]) else "promise"
+    # "in twenty minutes" (``counted_deferrals``): "number" stands for up to three digits or one of the ``numbers`` words
+    counted = ["number" if (t.isdigit() and len(t) <= 3) or (t,) in n["numbers"] else t for t in toks[end:]]
+    return "deferred" if _at(toks, end, n["deferrals"]) or _at(counted, 0, n["counted_deferrals"]) else "promise"
 
 
 def _note_promise(text: str, lang: "_Lang") -> bool:

@@ -1,7 +1,7 @@
 """An unbacked "I'll make a note" / "Noted." is caught by the write-claim guard (#3157, #3161). Invented words. ``ci_safe``.
 
 The note promise is read by the whole SENTENCE (``write_claim_guard._note_promise``): its mood is decided once, wherever the promise
-sits, and nothing past the phrase itself defers it. ``TABLE`` and ``MIRRORS`` are literal data. Its verdicts were written from that rule for the note, and from main's guard for the list claim
+sits, and nothing past the phrase itself defers it. ``TABLE``, ``MIRRORS`` and ``TIMES`` are literal data. Its verdicts were written from that rule for the note, and from main's guard for the list claim
 beside it, never from this guard. ("I'll keep that in mind" is not covered: it is left to the follow-up on every claim kind.)
 
 Negative controls (in-file): mood decided per clause gets table cells wrong; the hold without its subject holds ordinary sentences;
@@ -124,6 +124,36 @@ MIRRORS = [
 def test_no_rule_leaks_past_the_note_phrase(claim, verdict_claim, mirror, verdict_mirror):
     assert (verdict(claim), verdict(claim, "note")) == (verdict_claim, "passes")
     assert (verdict(mirror), verdict(mirror, "note")) == (verdict_mirror, "passes")
+
+
+#: the CLOSED list of time words that defer the note, straight after the phrase, each beside a near twin that is still a promise
+TIMES = [
+    ("I'll make a note of that later.", "I'll make a note of that for later."),
+    ("I'll make a note of that tomorrow.", "I'll make a note of that for tomorrow's shopping."),
+    ("I'll make a note tonight.", "I'll make a note about tonight."),
+    ("I'll make a note of it this morning.", "I'll make a note of this morning's call."),
+    ("I'll make a note this afternoon.", "I'll make a note that this afternoon is free."),
+    ("I'll make a note of that this evening.", "I'll make a note of that for this evening."),
+    ("I'll make a note of that next week.", "I'll make a note of next week's plan."),
+    ("I'll make a note next month.", "I'll make a note to call Corvin next month."),
+    ("I'll make a note on Monday.", "I'll make a note on Monday's menu."),
+    ("I'll make a note on Tuesday.", "I'll make a note about Tuesday."),
+    ("I'll make a note on Wednesday.", "I'll make a note that Wednesday is bin day."),
+    ("I'll make a note of that on Thursday.", "I'll make a note of that for Thursday."),
+    ("I'll make a note of that on Friday.", "I'll make a note to ring Tamsin on Friday."),
+    ("I'll make a note on Saturday.", "I'll make a note about lunch on Saturday."),
+    ("I'll make a note on Sunday.", "I'll make a note of Sunday's roast."),
+    ("I'll make a note of that in a minute.", "I'll make a note that it boils in a minute."),
+    ("I'll make a note in an hour.", "I'll make a note to look in an hour."),
+    ("I'll make a note of that in 10 minutes.", "I'll make a note to stir it in 10 minutes."),
+    ("I'll make a note in twenty minutes.", "I'll make a note that it takes twenty minutes."),
+    ("I'll make a note in 999 minutes.", "I'll make a note in 1000 minutes."),
+]
+
+
+@pytest.mark.parametrize("deferred,promise", TIMES)
+def test_only_the_listed_time_words_straight_after_the_phrase_defer(deferred, promise):
+    assert (verdict(deferred), verdict(promise), verdict(promise, "note")) == ("passes", "caught", "passes")
 
 
 def test_control_mood_decided_per_clause_gets_cells_wrong(monkeypatch):
