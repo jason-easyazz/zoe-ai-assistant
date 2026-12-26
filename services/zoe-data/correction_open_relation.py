@@ -12,8 +12,9 @@ Kevin sells ...") is not read there at all; here it reaches candidates only.
 * The relation is an OPEN SLOT: any one lower-case word that is not in ``NOT_A_RELATION`` (a closed list missed "grandad" twice).
 * So a candidate is edited only when nothing the member has speaks against it: ``_name_evidence`` reads once, ``_decision`` is pure.
 * The two decisions are independent. "Kevin: sells beetroot" may be edited by the one while the other leaves "User's grandad Kevin sells
-  beetroot" as it was; its code is logged.
-* A correction that changes nothing logs ``VALUE_CORRECTION_STRICT_STOP user= rows= why=<code of STOPS>``: codes and counts, never words.
+  beetroot" as it was.
+* A candidate that is left alone in a turn where ``value_correction`` changed nothing either logs ``VALUE_CORRECTION_STRICT_STOP user= rows=
+  why=<code of STOPS>``: codes and counts, never words. Every other turn is silent here: with no candidate the turn is ``value_correction``'s.
 """
 from __future__ import annotations
 
@@ -203,15 +204,13 @@ def _longer_name(text: str, name: str, edited: bool) -> bool:
     return False
 
 
-#: why no row was edited. First what is wrong with the nearest row that names the person, the nearest miss last; then the rest. A closed set
-_ROW_STOPS = ("no_row", "opener", "relation_differs", "value_unclear", "negated", "other_phrase", "time_mismatch", "follower")
-_APPLY_STOPS = ("unverified", "unidentified", "not_own_words", "opted_out", "too_many", "two_relations", "unknown_person", "relation_unproven", "person_on_file",
-                "linked_elsewhere", "graph_unreadable", "scan_incomplete", "two_people", "refused", "error")
-STOPS = frozenset(_ROW_STOPS + _APPLY_STOPS)
+#: why no candidate was edited. A closed set
+STOPS = frozenset(("too_many", "two_relations", "unknown_person", "relation_unproven", "person_on_file", "linked_elsewhere", "graph_unreadable", "two_people",
+                   "refused", "error"))
 
 
 def _log_stop(user_id: str, why: str, rows: int = 0) -> None:
-    """The line of a correction that left the rows here alone: a code of ``STOPS`` and a count, never a name, a value or a row."""
+    """The line of a correction that left its candidates alone: a code of ``STOPS`` and a count, never a name, a value or a row."""
     logger.info("VALUE_CORRECTION_STRICT_STOP user=%s rows=%d why=%s", user_id, rows, why if why in STOPS else "error")
 
 
@@ -222,29 +221,26 @@ def _ends(rest: str, noun: bool = False) -> bool:
     return bool((_NOUN_ENDS_RE if noun else _VALUE_ENDS_RE).match(rest))
 
 
-def _row_test(text: str, corr: Correction) -> tuple:
-    """``(new text or None, code of _ROW_STOPS)``: the row test, and for a row it refuses the nearest reason. "Rolf's ute is purple" is tried on a row about
-    "Rolf's ute", then on one that says Rolf HAS a ute now ("Rolf drives a turquoise ute"). Pure."""
+def _row_test(text: str, corr: Correction) -> Optional[str]:
+    """The row with the new value, or None: the row test. "Rolf's ute is purple" is tried on a row about "Rolf's ute", then on one that says
+    Rolf HAS a ute now ("Rolf drives a turquoise ute"). Pure."""
     if not corr.lead or not corr.old:
-        return None, "no_row"
-    out, why = _swap_in_row(text, corr, corr.subject, corr.noun, {corr.lead})
+        return None
+    out = _swap_in_row(text, corr, corr.subject, corr.noun, {corr.lead})
     on = vc.owner_noun(corr.subject)
     if out is None and on and corr.lead == ("present", "is"):
-        out, also = _swap_in_row(text, corr, on[0], on[1], {vc._lead_key([w]) for w in vc._POSSESSION})
-        why = also if out is not None else max(why, also, key=_ROW_STOPS.index)
-    if out is not None and vc.drops_value(text, out):
-        return None, "value_unclear"
-    return out, why
+        out = _swap_in_row(text, corr, on[0], on[1], {vc._lead_key([w]) for w in vc._POSSESSION})
+    return None if out is not None and vc.drops_value(text, out) else out
 
 
-def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], leads: set) -> tuple:
+def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], leads: set) -> Optional[str]:
     """The row must OPEN on ``name`` (after a relation, the same one when the correction names one), say one of ``leads``
     (verb phrase and time, ``_lead_key``) and nothing else before the old value, hold no negation, hold the old value once and end the
     thing there (with ``noun``: that noun follows): "Lumessa dropped the accordion", "Lumessa's son is learning the accordion" and
-    "Lumessa is learning the accordion teacher's name" are other facts. ``(new text, "")``, or None and which of these it failed. Pure."""
+    "Lumessa is learning the accordion teacher's name" are other facts. The new text, or None. Pure."""
     sm = _subject_re(name).search(text)
     if not sm:
-        return None, "no_row"
+        return None
     head, tail = text[:sm.start()], text[sm.end():]
     old_n = vc.number_of(corr.old)
     old_words = [w.lower() for w in corr.old.split()]
@@ -254,41 +250,39 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
     at = [i for i in range(len(low) - k + 1)
           if (vc.number_of(low[i]) == old_n if old_n is not None else low[i:i + k] == old_words)]
     if not at:
-        return None, "no_row"
+        return None
     kin = _slot(text, name)
     if kin is None and (listed := vc._row_kin(text, name)) and vc._ROW_KIN_RE.match(head):
         kin = listed
     if head.strip() and not kin:
-        return None, "opener"
+        return None
     if corr.kin and kin and not _same_relation(corr.kin, kin):
-        return None, "relation_differs"
+        return None
     if any(w in ("not", "no", "never", "without", "anymore") or w.endswith("n't") for w in low):
-        return None, "negated"
+        return None
     if len(at) != 1 or re.search(rf"(?<![A-Za-z0-9'’]){re.escape(corr.new)}(?![A-Za-z0-9'’])", text, re.IGNORECASE):
-        return None, "value_unclear"
+        return None
     i, after = at[0], low[at[0] + k:]
     gap = tail[:toks[i].start()]
     if re.search(r"[^A-Za-z0-9'’\-\s:]", gap) or ":" in gap.lstrip()[1:]:
-        return None, "other_phrase"         # other punctuation: another clause (a compact "Name: ..." row has its colon first)
-    said = vc._lead_key(low[:i])
-    if said not in leads:
-        aux = said is not None and len(said) == 2 and said[1] in vc._LEAD_AUX
-        return None, "time_mismatch" if said and any(said[0] != k[0] and (said[1:] == k[1:] or (aux and k[1:] == ("is",))) for k in leads) else "other_phrase"
+        return None         # other punctuation: another clause (a compact "Name: ..." row has its colon first)
+    if vc._lead_key(low[:i]) not in leads:
+        return None
     end = toks[i + k - 1].end()
     if noun:
         if not after or vc._fold_noun(after[0]) != vc._fold_noun(noun):
-            return None, "follower"
+            return None
         if after[0].endswith("'s") or not _ends(tail[toks[i + k].end():], noun=True):
-            return None, "follower"
+            return None
     elif not _ends(tail[end:]):
-        return None, "follower"
+        return None
     was = tail[toks[i].start():end]
     new = vc.number_like(vc.number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
     before = tail[:toks[i].start()]
     if i and low[i - 1] in ("a", "an"):     # "an electrician" -> "a plumber"
         art = "an" if new[:1].lower() in "aeiou" else "a"
         before = before[:toks[i - 1].start()] + (art.capitalize() if toks[i - 1].group(0)[:1].isupper() else art) + before[toks[i - 1].end():]
-    return text[:sm.end()] + before + new + tail[end:], ""
+    return text[:sm.end()] + before + new + tail[end:]
 
 
 class _Evidence(NamedTuple):
@@ -350,11 +344,11 @@ async def _name_evidence(svc, user_id: str, corr: Correction) -> _Evidence:
     return _Evidence(approved, others, people, complete)
 
 
-def _decision(corr: Correction, ev: _Evidence, read_there: bool = True) -> tuple:
-    """``([(row, new text)], "")``: the candidates to edit; else ``(candidates, code of STOPS)``, or ``([], "")`` when there is none and the
-    rows that say the old value are ``value_correction``'s to decide. ``read_there``: it reads this correction itself. From ``ev`` alone:
+def _decision(corr: Correction, ev: _Evidence) -> tuple:
+    """``([(row, new text)], "")``: the candidates to edit; ``(candidates, code of STOPS)``: they are left alone; ``([], "")``: there is none.
+    From ``ev`` alone:
 
-    1. Every row must have been read, else "scan_incomplete". A candidate opens on an unlisted relation (``_slot``) and passes ``_row_test``.
+    1. Every row must have been read, else there is none. A candidate opens on an unlisted relation (``_slot``) and passes ``_row_test``.
     2. The candidates and the rows ``value_correction`` matches are at most ``MAX_ROWS`` and ONE FACT: what they say after the value is the same
        words, or nothing ("... at the market" and "Kevin: sells beetroot"; not "... to the school"): else "too_many".
     3. The name has ONE relation in all the rows and the correction, none that cannot be read (``_stop_kin``): else "two_relations".
@@ -366,23 +360,17 @@ def _decision(corr: Correction, ev: _Evidence, read_there: bool = True) -> tuple
 
     The people file never counts FOR an edit; it stops one only where it conflicts. Pure: no read here, or in anything it calls."""
     name = _name_of(corr)
-    hits, theirs, why = [], [], "no_row"
+    hits, theirs = [], []
     for r in ev.approved:
         text = r.text or ""
         if (new_text := vc.rewrite(text, corr)) and new_text != text:
             theirs.append((r, new_text))
             continue
-        new_text, missed = _row_test(text, corr)
+        new_text = _row_test(text, corr)
         if new_text and new_text != text and _slot(text, name):
             hits.append((r, new_text))
-        else:
-            why = max(why, missed or "follower", key=_ROW_STOPS.index)
-    if not ev.complete:
-        return hits, "scan_incomplete"
-    if not hits:
-        if theirs and not read_there:
-            return hits, "relation_unproven"        # "my grandad Kevin ...", and no row to edit says grandad
-        return hits, "too_many" if len(theirs) > MAX_ROWS else "" if theirs else why
+    if not hits or not ev.complete:
+        return [], ""
     if len(hits + theirs) > MAX_ROWS or len({t for r, new in hits + theirs if (t := _tail_after_swap(r.text or "", new))}) > 1:
         return hits, "too_many"
     every = ev.approved + ev.others
@@ -464,33 +452,24 @@ class _Plan(NamedTuple):
     """What this module will do with one turn, decided before ``value_correction`` changes a row."""
     corr: Optional[Correction] = None
     hits: tuple = ()            # the candidates, as (row, new text)
-    why: str = ""               # code of STOPS: none of them is edited
+    why: str = ""               # code of STOPS: there are some, and none is edited
 
 
 async def _plan(svc, user_message: str, user_id: str, speaker_verified: Optional[bool], own: Optional[str]) -> _Plan:
     """Read the turn, the evidence once, and decide. Writes nothing. An older shape ("Kevin is 76, not 78") has nothing here."""
     from correction_apply import _is_unidentified
 
-    corr = vc.read(user_message, own)
-    read_there = corr is not None
-    corr = corr or _read_open(own)
-    if corr is None:
-        said = own is not None and (vc.read(user_message, user_message) or _read_open(user_message)) is not None
-        return _Plan(why="not_own_words" if said else "")
-    if not corr.strict:
+    corr = vc.read(user_message, own) or _read_open(own)
+    if corr is None or not corr.strict or speaker_verified is False or _is_unidentified(user_id):
         return _Plan()
-    if speaker_verified is False:
-        return _Plan(corr, why="unverified")
-    if _is_unidentified(user_id):
-        return _Plan(corr, why="unidentified")
     try:
         import user_prefs
 
         if await user_prefs.is_memory_opted_out(user_id):
-            return _Plan(corr, why="opted_out")
+            return _Plan()
     except Exception:  # noqa: BLE001 - as value_correction: the store asks again at the write
         pass
-    hits, why = await asyncio.to_thread(_decision, corr, await _name_evidence(svc, user_id, corr), read_there)
+    hits, why = await asyncio.to_thread(_decision, corr, await _name_evidence(svc, user_id, corr))
     return _Plan(corr, tuple(hits), why)
 
 
@@ -503,7 +482,7 @@ def _done(user_id: str, session_id: Optional[str], corr: Correction, user_messag
         vc._strict_done(user_id, session_id, corr, user_message, None)
     if earlier is not None:
         note_correction(user_id, session_id, corr.new, corr.old, user_message, earlier,
-                        fix=lambda fact: vc.rewrite(fact, corr) or (_row_test(fact, corr)[0] if _slot(fact, _name_of(corr)) else None))
+                        fix=lambda fact: vc.rewrite(fact, corr) or (_row_test(fact, corr) if _slot(fact, _name_of(corr)) else None))
 
 
 async def apply(user_message: str, user_id: str, session_id: Optional[str], *, svc=None, speaker_verified: Optional[bool] = None,
@@ -525,9 +504,9 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         plan = await _plan(store, user_message, user_id, speaker_verified, own)
     except Exception as exc:  # noqa: BLE001 - a correction never breaks the turn
         logger.warning("correction_open_relation failed user=%s: %s", user_id, type(exc).__name__)
-        plan = _Plan(why="error")
+        plan = _Plan()
     theirs = await vc.apply(user_message, user_id, session_id, svc=svc, speaker_verified=speaker_verified, acting=acting, own=own)
-    if plan.why and (plan.hits or not theirs):
+    if plan.why and not theirs:         # ``theirs``: the turn did change something, and this row's code would say it did not
         _log_stop(user_id, plan.why, len(plan.hits))
     if plan.why or not plan.hits:
         return theirs
@@ -554,10 +533,10 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 done += 1
         if done:
             logger.info("VALUE_CORRECTION_APPLIED user=%s rows=%d", user_id, done)
-        else:
+        elif not theirs:
             _log_stop(user_id, "refused", len(plan.hits))      # the store took none of them (gone, forgotten, not this member's)
     except Exception as exc:  # noqa: BLE001 - a correction never breaks the turn
         logger.warning("correction_open_relation failed user=%s: %s", user_id, type(exc).__name__)
-        if not done:
+        if not done and not theirs:
             _log_stop(user_id, "error", len(plan.hits))
     return theirs + done

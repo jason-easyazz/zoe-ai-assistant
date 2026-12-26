@@ -100,7 +100,7 @@ def test_what_the_open_slot_does_not_take(store, graph, log, row):
     svc, col = store
     graph(ONE)
     _seed(svc, row)
-    assert _apply(svc, KEV) == 0 and _approved(col) == [row] and _why(log) == ["opener"]
+    assert _apply(svc, KEV) == 0 and _approved(col) == [row] and _why(log) == []
 
 
 @pytest.mark.parametrize("row,said", [
@@ -399,13 +399,13 @@ BY_STATUS = {
     "unread-word": (_rows("User's dear old Kevin lives in Perth"), "two_relations"),
     "of-another": (_rows("Quenda's uncle Kevin likes tea"), "two_relations"),
     "two-surnames": (_rows("Kevin Moss likes tea", "Kevin Tandry likes tea"), "two_people"),
-    "full-page": (_fill, "scan_incomplete"), "unreadable": (_down, "scan_incomplete"),
+    "full-page": (_fill, None), "unreadable": (_down, None),           # no row could be read: no candidate, so no line
 }
 TROUBLES = {f"{st}-{k}": (make(st), why) for k, (make, why) in BY_STATUS.items() for st in FLOOR}
 TROUBLES |= {
     "expired-linked-elsewhere": (_rows("Kevin likes tea", expires_at=PAST, **ELSEWHERE)("approved"), "linked_elsewhere"),
     "expired-of-another": (_rows("Quenda's uncle Kevin likes tea", expires_at=PAST)("approved"), "two_relations"),
-    "older-rows-without-an-owner": (_no_backfill, "scan_incomplete"),
+    "older-rows-without-an-owner": (_no_backfill, None),
 }
 
 
@@ -427,7 +427,7 @@ def test_every_stop_holds_in_every_branch(monkeypatch, store, graph, effects, lo
     make(monkeypatch, svc, col)
     before = dict(col.rows)
     assert _apply(svc, said) == 0 and col.rows == before
-    assert _why(log) == [why] and effects == [] and not vc._REMEMBERED
+    assert _why(log) == ([why] if why else []) and effects == [] and not vc._REMEMBERED
 
 
 @pytest.mark.parametrize("calm", ["nothing", "one-row-short-of-a-page", *[f"{st}-{k}-link" for st in FLOOR for k in ("own", "no")]])
@@ -492,7 +492,7 @@ def test_a_full_page_is_never_gone_through(monkeypatch, store, log, status):
     for fn in ("_pending_for", "_row_test", "_stop_kin"):
         real = getattr(cor, fn)
         monkeypatch.setattr(cor, fn, lambda *a, _real=real, _fn=fn, **k: (read.append(_fn), _real(*a, **k))[1])
-    assert _apply(svc, KEV) == 0 and _why(log) == ["scan_incomplete"] and read == []
+    assert _apply(svc, KEV) == 0 and _why(log) == [] and read == []
     del col.rows["put-0"], col.rows["put-1"]                      # the control: below the limit they are read
     assert _apply(svc, KEV) == 1 and read
 
@@ -593,7 +593,7 @@ def test_what_follows_the_old_value(store, log, tail, edited):
     assert "beetroot" + tail.rstrip(".") in before                              # the store kept the punctuation
     assert _apply(svc, KEV) == int(edited)
     assert _approved(col) == [before.replace("beetroot", "pumpkins") if edited else before]
-    assert edited or _why(log)[0] in ("follower", "no_row")
+    assert _why(log) == []
 
 
 @pytest.mark.parametrize("rest,value,noun", [
@@ -721,15 +721,15 @@ def test_the_compact_row_alone_does_not_prove_the_relation(store, people_db, log
     svc, col = store
     asyncio.run(people_db(TAUGHT, "preference", "sells beetroot at the weekend market"))
     before = _approved(col)
-    assert _apply(svc, GRANDAD_SAID) == 0 and _approved(col) == before and _why(log) == ["relation_unproven"]
+    assert _apply(svc, GRANDAD_SAID) == 0 and _approved(col) == before and _why(log) == []
 
 
 def test_a_stop_of_the_new_row_leaves_value_corrections_edit_alone(store, log):
-    """Said in the pull request: the grandad's row then still holds the old value, and the log says why."""
+    """Said in the pull request: the grandad's row then still holds the old value. The turn did change a row, so no line says it did not."""
     svc, col = store
     _seed(svc, "Kevin: sells beetroot", MARKET, "User's uncle Kevin likes tea")
     assert _apply(svc, KEV) == 1 and MARKET in _approved(col) and "Kevin: sells pumpkins" in _approved(col)
-    assert _why(log) == ["two_relations"]
+    assert _why(log) == []
 
 
 def test_an_earlier_turn_still_in_flight_stores_the_new_value_in_such_a_row(monkeypatch, store):
@@ -751,8 +751,8 @@ def test_an_earlier_turn_still_in_flight_stores_the_new_value_in_such_a_row(monk
 # ── the evidence, row by row ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("said,row,want", [
-    (GRANDAD_SAID, "grandad", 1), (MATE_SAID.replace("workmate", "mother-in-law"), "mother-in-law", 1), (MATE_SAID, "grandad", "relation_differs"),
-    (MATE_SAID.replace("workmate", "uncle"), "grandad", "relation_differs"), (MATE_SAID.replace("workmate", "old"), "grandad", 0),
+    (GRANDAD_SAID, "grandad", 1), (MATE_SAID.replace("workmate", "mother-in-law"), "mother-in-law", 1), (MATE_SAID, "grandad", 0),
+    (MATE_SAID.replace("workmate", "uncle"), "grandad", 0), (MATE_SAID.replace("workmate", "old"), "grandad", 0),
     (MATE_SAID.replace("workmate", "retired workmate"), "workmate", 0),
 ])
 def test_the_relation_word_said_in_the_correction(store, graph, log, said, row, want):
@@ -760,7 +760,7 @@ def test_the_relation_word_said_in_the_correction(store, graph, log, said, row, 
     graph(ONE)
     _seed(svc, SELLS.format(row))
     assert _apply(svc, said) == (1 if want == 1 else 0)
-    assert ("pumpkins" in _approved(col)[0]) is (want == 1) and _why(log) == ([want] if isinstance(want, str) else [])
+    assert ("pumpkins" in _approved(col)[0]) is (want == 1) and _why(log) == []
 
 
 @pytest.mark.parametrize("row,said,people,why", [
@@ -803,7 +803,7 @@ def test_the_members_own_rows(store, log, rows, said, new, why):
     svc, col = store
     _seed(svc, *rows)
     alone = [t for t in rows if (vc.rewrite(t, vc.read(said, said)) or t) != t]
-    assert _apply(svc, said) == new + len(alone) and _why(log) == ([why] if why else [])
+    assert _apply(svc, said) == new + len(alone) and _why(log) == ([why] if why and not alone else [])
     assert sum("pumpkins" in d and "grandad" in d for d in _approved(col)) == new and (MARKET in _approved(col)) is (not new)
     assert not [t for t in alone if t in _approved(col)]
 
@@ -880,7 +880,7 @@ def test_another_row_of_the_name_linked_to_a_different_person_stops_the_edit(sto
 def test_only_a_live_approved_row_is_edited(store, log, status, meta):
     svc, col = store
     _put(col, MARKET, status, **meta)
-    assert _apply(svc, KEV) == 0 and _why(log) == ["no_row"]
+    assert _apply(svc, KEV) == 0 and _why(log) == []
     _put(col, SELLS.format("grandad").replace(" at the weekend market", ""), "approved")                    # control
     assert _apply(svc, KEV) == 1
 
@@ -915,7 +915,7 @@ ALPACAS = "User's workmate Abbot looks after eight alpacas"
 def test_the_end_of_a_counted_noun(store, log, tail, edited):
     svc, col = store
     _seed(svc, ALPACAS + tail)
-    assert _apply(svc, "actually I mixed that up, Abbot looks after six alpacas, not eight") == int(edited) and _why(log) == ([] if edited else ["follower"])
+    assert _apply(svc, "actually I mixed that up, Abbot looks after six alpacas, not eight") == int(edited) and _why(log) == []
 
 
 @pytest.mark.parametrize("kind", sorted(CLOSED_CLASS))
@@ -938,7 +938,7 @@ def test_no_closed_class_word_is_a_relation(kind):
 def test_a_closed_class_word_never_opens_a_row(store, log, word, edited):
     svc, col = store
     _seed(svc, f"User's {word} Kevin sells beetroot")
-    assert _apply(svc, KEV) == int(edited) and _why(log) == ([] if edited else ["opener"])
+    assert _apply(svc, KEV) == int(edited) and _why(log) == []
 
 
 @pytest.mark.parametrize("own,want", [
@@ -958,7 +958,7 @@ def test_a_row_value_correction_can_open_is_never_a_candidate(row, slot):
     assert cor._slot(row, "Kevin") == slot
 
 
-# ── the code of every correction that changes nothing ────────────────────────────────────────────────────────────────────────
+# ── the code of a candidate that is left alone, and silence for every other turn ─────────────────────────────────────────────
 
 def _refuse(svc, monkeypatch, how):
     async def review(*_a, **_k):
@@ -967,13 +967,11 @@ def _refuse(svc, monkeypatch, how):
     monkeypatch.setattr(svc, "review", review)
 
 
-STOPS = {        # the rows, and how many of them the line counts
-    "no_row": (["Kevin likes tea"], 0), "opener": ([SELLS.format("old")], 0), "relation_differs": ([SELLS.format("uncle")], 0),
-    "value_unclear": (["Kevin sells beetroot and pumpkins"], 0), "negated": (["Kevin never sells beetroot"], 0), "other_phrase": (["Kevin grows beetroot"], 0),
-    "time_mismatch": (["Kevin used to sell beetroot"], 0), "follower": (["Kevin sells beetroot seedlings"], 0), "too_many": ([MARKET, GOATS.format("grandad")], 2),
+STOPS = {        # the rows, and how many candidates the line counts
+    "too_many": ([MARKET, GOATS.format("grandad")], 2),
     "two_relations": ([MARKET, "User's workmate Kevin likes tea"], 1), "two_people": ([MARKET, "Kevin Moss likes tea"], 1), "unknown_person": ([MARKET], 1),
-    "relation_unproven": ([MARKET], 1), "person_on_file": ([MARKET], 1), "linked_elsewhere": ([MARKET], 1), "graph_unreadable": ([MARKET], 1), "scan_incomplete": ([MARKET], 0),
-    "unverified": ([MARKET], 0), "unidentified": ([MARKET], 0), "not_own_words": ([MARKET], 0), "opted_out": ([MARKET], 0), "refused": ([MARKET], 1), "error": ([MARKET], 1),
+    "relation_unproven": ([MARKET], 1), "person_on_file": ([MARKET], 1), "linked_elsewhere": ([MARKET], 1), "graph_unreadable": ([MARKET], 1),
+    "refused": ([MARKET], 1), "error": ([MARKET], 1),
 }
 
 
@@ -983,43 +981,82 @@ def test_every_code_has_a_case():
 
 @pytest.mark.parametrize("why", sorted(STOPS))
 def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, effects, caplog, why):
-    import user_prefs
-
     caplog.set_level(logging.DEBUG)
     svc, col = store
     rows, counted = STOPS[why]
     _seed(svc, *rows)
     caplog.clear()
-    said = GRANDAD_SAID if why == "relation_differs" else KEV
-    if why == "opted_out":
-        async def out(_uid):
-            return True
-        monkeypatch.setattr(user_prefs, "is_memory_opted_out", out)
-    if why == "scan_incomplete":
-        _down("pending")(monkeypatch, svc, col)
     if why in ("refused", "error"):
         _refuse(svc, monkeypatch, why)
     if why in ("linked_elsewhere", "person_on_file"):
         next(iter(col.rows.values()))[1].update(entity_type="person", entity_id="p-kev" if why == "person_on_file" else "p-9")
     graph({"graph_unreadable": None, "unknown_person": TWO, "relation_unproven": _on_file("nephew"), "person_on_file": [("p-kev", "Kevin Moss")]}.get(why, ONE))
-    who = "guest" if why == "unidentified" else UID
-    assert asyncio.run(cor.apply(said, who, "s2", svc=svc, own="" if why == "not_own_words" else said, speaker_verified=False if why == "unverified" else None)) == 0
+    assert _apply(svc, KEV) == 0
     assert _approved(col) == sorted(rows) and _why(caplog) == [why] and effects == [] and not vc._REMEMBERED
     lines = [r.getMessage() for r in caplog.records if r.name in (cor.logger.name, vc.logger.name)]
-    assert lines[-1] == f"VALUE_CORRECTION_STRICT_STOP user={who} rows={counted} why={why}"
+    assert lines[-1] == f"VALUE_CORRECTION_STRICT_STOP user={UID} rows={counted} why={why}"
     assert not [w for line in lines for w in ("kevin", "beetroot", "pumpkin", "grandad", "workmate") if w in line.lower()]
 
 
-@pytest.mark.parametrize("rows,people,line", [
-    (["Kevin sells beetroot"] + [f"Kevin sells beetroot at the {w}" for w in ("market", "farm", "school")], [], "STRICT_STOP user={} rows=0 why=too_many"),     # it says nothing itself
-    (["User's nephew Kevin sells beetroot"], TWO, "STRICT_STOP user={} rows=1 why=namesake"),                                                          # its own line, and only that
+NEPHEW = "User's nephew Kevin sells beetroot"
+UNCLE = "User's uncle Kevin likes tea"
+
+
+@pytest.mark.parametrize("rows,kw", [
+    ([f"Kevin sells beetroot at the {w}" for w in ("market", "farm", "school", "shop")], {}), (["Kevin likes tea"], {}), ([SELLS.format("old")], {}),
+    (["Kevin never sells beetroot"], {}), (["Kevin sells beetroot seedlings"], {}), ([MARKET], {"speaker_verified": False}), ([MARKET], {"own": ""}),
 ])
-def test_a_stop_of_value_corrections_own_is_logged_once(store, graph, log, rows, people, line):
+def test_with_no_candidate_a_turn_that_changes_nothing_is_silent(store, graph, log, rows, kw):
     svc, col = store
     _seed(svc, *rows)
-    graph(people)
-    assert _apply(svc, KEV) == 0 and _approved(col) == sorted(rows)
-    assert [m for m in log.messages if "STRICT_STOP" in m] == ["VALUE_CORRECTION_" + line.format(UID)]
+    graph(ONE)
+    assert asyncio.run(cor.apply(KEV, UID, "s2", svc=svc, **{"own": KEV, **kw})) == 0
+    assert _approved(col) == sorted(rows) and _why(log) == []
+
+
+@pytest.mark.parametrize("trouble", ["nothing", "unreadable", "the store refuses"])
+def test_a_stop_of_value_corrections_own_gets_no_second_line(monkeypatch, store, graph, log, trouble):
+    """A row it matches and no candidate: its own line if it logs one, and nothing from here, also when the evidence could not be read."""
+    svc, col = store
+    _seed(svc, NEPHEW)
+    graph(ONE if trouble == "the store refuses" else TWO)
+    if trouble == "unreadable":
+        _down("pending")(monkeypatch, svc, col)
+    if trouble == "the store refuses":
+        _refuse(svc, monkeypatch, "refused")
+    assert _apply(svc, KEV) == 0 and _approved(col) == [NEPHEW]
+    assert _why(log) == ([] if trouble == "the store refuses" else ["namesake"])
+
+
+@pytest.mark.parametrize("candidate,refuses,done,why", [
+    (True, False, 1, []),                       # value_correction changed its row
+    (True, True, 0, ["two_relations"]),         # it changed nothing, its store refusing: the candidate's code
+    (False, True, 0, []), (False, False, 1, []),
+])
+def test_a_code_needs_a_candidate_and_a_turn_that_changed_nothing(monkeypatch, store, graph, log, candidate, refuses, done, why):
+    svc, _col = store
+    _seed(svc, "Kevin: sells beetroot", UNCLE, *([MARKET] if candidate else []))
+    graph(ONE)
+    if refuses:
+        _refuse(svc, monkeypatch, "refused")
+    assert _apply(svc, KEV) == done and _why(log) == why
+
+
+@pytest.mark.parametrize("how", ["refused", "error"])
+@pytest.mark.parametrize("both", [False, True])
+def test_a_refused_edit_here_is_logged_only_when_nothing_else_changed(monkeypatch, store, graph, log, how, both):
+    svc, col = store
+    _seed(svc, MARKET, *(["Kevin: sells beetroot"] if both else []))
+    graph(ONE)
+    real, grandads = svc.review, {i for i, r in col.rows.items() if r[0] == MARKET}
+
+    async def review(row_id, **kw):
+        if row_id not in grandads:
+            return await real(row_id, **kw)
+        if how == "error":
+            raise RuntimeError("down")
+    monkeypatch.setattr(svc, "review", review)
+    assert grandads and _apply(svc, KEV) == int(both) and MARKET in _approved(col) and _why(log) == ([] if both else [how])
 
 
 def test_a_failure_here_costs_value_correction_nothing(monkeypatch, store, log):
