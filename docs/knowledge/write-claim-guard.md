@@ -237,6 +237,31 @@ answered from its history ("still running for 12 minutes" - invented). Ledgered 
 * `push.PushBroadcaster.panel_live(panel_id, max_ack_age_s=None)` / `note_panel_ack(panel_id)`: a subscriber on the panel's
   own channel, and a fresh ack when acks are tracked - the hook the panel-liveness work feeds.
 
+## Written, not queued; removed, not said (2026-12-27, #3170)
+
+Three false replies passed the guard: "I've made a note that X, not Y" (a "not" anywhere in the clause cancelled the claim), any
+"I've made a note" on a turn whose capture was only queued, and "I've removed everything I had noted about <name>" with nothing
+removed.
+
+* **Negation is judged by position** (`_blocked_at`). A blocker BEFORE the claim verb cancels the claim ("I haven't made a note", "I
+  did not save that, not yet"), and so does a negative as the verb's own object ("I've added nothing": `negated_objects`). A negation
+  AFTER the verb describes what was written and cancels nothing ("..., not Y", "... can't eat nuts"); every blocker inside the
+  note's own words is content too ("a note THAT you want tea": `content_openers`). A hedge or condition after the verb still cancels.
+  A participle with no subject passes over a standalone contrast only ("Added milk to your list, not bread", not "Saved notes can't be shared").
+* **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
+  that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
+  can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not
+  counted as a failure (no `WRITE_CLAIM_BLOCKED`, no `claim_correction` note); its decision line says `action=pending`.
+* **A removal claim needs a `forget` receipt** (`memory_forgotten.add`, `memory_retire`). "Everything / what ... about <name>" as the
+  object of a removal is a forget claim on any turn (`_about_what_is_known`, not "... from the draft"); on a turn that orders a forget
+  (`turn_forget.is_forget_instruction`, or the lexicon's own reading, `_forget_ordered`) so is any removal naming no other store. A
+  removal recognised by the turn or the shape alone may also stand on another removal made that turn (`Claim.inferred`). About an earlier
+  turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
+* **Paths.** Every brain turn passes `brain_streaming` / `brain_oneshot`; `expert_dispatch._run_expert` (the recall expert) calls the core
+  lane itself and guards its own answer. `tests/test_write_claim_truth_gaps.py` drives them and pins who may call a raw lane.
+* **Not covered.** False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
+  an acknowledgement, not a claim. A contrast inside a passive SUBJECT ("The milk, not the bread, has been added") still cancels.
+
 ## Open (see `open-problems.md`, "False write claims")
 
 The brain still sometimes skips an offered write tool - the guard makes that visible and honest, it does not make the model
@@ -282,7 +307,7 @@ The first self-introduction ("Will you remember me?", a family intro) was answer
 landed ~70 s later: the brain's "I'll remember that" had no `memory` receipt because the save is the POST-turn capture (regex
 extractor, turn digest, person extractors), which runs after the reply. `write_claim_guard.note_pending_capture(user_id, text)` is
 called where the turn begins (`brain_dispatch._claim_guarded` / `_claim_guarded_text`) and records a `memory` receipt with source
-`pending_capture`, so a memory or note claim on a turn the capture will read is honest. Nothing is recorded for a guest or
+`pending_capture`, so a memory or note PROMISE on a turn the capture will read is honest (a completed claim is not: see "Written, not queued"). Nothing is recorded for a guest or
 unrecognised voice (no durable memory pass runs), an off-the-record turn, a forget turn (it gets the forget line), a recap question
 ("did you save ...", which asks about earlier writes) or words shorter than the digest reads (4). It never vouches for a list,
 calendar, reminder or forget claim. If the capture then fails it is counted and logged (`memory pass ... FAILED`), as before.

@@ -1,0 +1,317 @@
+"""#3170: a note or removal claim needs something WRITTEN behind it. Invented names only; the brain is a stub, no HTTP, no store.
+
+A. A negation cancels a claim by where it stands: before the claim verb it negates the claim, after it it belongs to what was written.
+B. A capture that is only queued backs a promise ("I'll remember that"), never a completed write ("I've made a note").
+C. "I've removed everything I had noted about Quillon" needs a forget receipt.
+Every reply path that carries a brain's own words is driven here, and a new one that skips the guard fails the inventory below.
+
+Negative controls (each run by hand; the named tests go red):
+  A  ``_blocked_at`` returns every blocker of the clause (main's rule)          -> test_a_contrast_or_a_negated_detail_... , the table
+     ``_blocked_at`` returns nothing                                             -> test_a_negation_of_the_claim_verb_...
+  B  ``_backed`` counts ``pending_capture`` for ``done_kinds``                   -> test_a_queued_capture_never_backs_...
+     ``_settled`` never returns the pending line                                 -> same
+  C  ``_removes_what_is_known`` returns False                                    -> test_an_unbacked_removal_... , the three path tests
+  paths: drop the ``guard_text`` call in ``expert_dispatch._run_expert``         -> test_the_recall_expert_...
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import logging
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe
+
+import brain_dispatch as bd
+import claim_correction as cc
+import expert_dispatch
+import write_claim_guard as g
+import write_receipts as wr
+from test_write_claim_kinds import KINDS
+
+UID = "member-truth"
+SAID = "correction: Quillon moved to Perth, not Adelaide"
+ORDER = "forget everything I told you about Quillon"
+EN = g._langs()[0]
+PENDING, FORGET, SAVE = EN.honest_pending, EN.honest_by_kind["forget"], EN.honest_by_kind["note"]
+#: kind -> a completed claim of it, opened by "I've" (the shared table's forget row is a fixed phrase)
+DONE = {**{k: done for k, done, *_ in KINDS}, "forget": "I've forgotten that.", "contact_removed": "I've deleted Quillon from your contacts.",
+        "timer_changed": "I've changed the alarm to 7am.", "note_changed": "I've changed that note.",
+        "reminder_removed": "I've cancelled the reminder about the ferns."}
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    import user_prefs
+
+    monkeypatch.delenv(g.ENV_FLAG, raising=False)
+    monkeypatch.setattr(user_prefs, "cached_memory_opt_out", lambda _uid: False)      # no settings read
+    wr.reset()
+    cc.reset()
+    g._LAST_REPLACED.clear()
+    g.warm()
+    yield
+    wr.reset()
+    cc.reset()
+    g._LAST_REPLACED.clear()
+
+
+def _say(reply, *receipts, said="", queued=False, session_id=""):
+    """The guarded reply; the streamed form, cut at every character, must say the same."""
+    def start():
+        wr.reset()
+        g._LAST_REPLACED.clear()
+        started = wr.begin()
+        for kind in receipts:
+            wr.record(UID, kind, "row-1", "test")
+        if queued:
+            assert g.note_pending_capture(UID, said)
+        return started
+
+    async def stream(started):
+        async def deltas():
+            for ch in reply:
+                yield ch
+        return "".join([d async for d in g.guard_stream(deltas(), UID, started, user_text=said)])
+
+    streamed = asyncio.run(stream(start()))
+    whole = g.guard_text(reply, UID, start(), user_text=said, session_id=session_id)
+    assert streamed == whole, (reply, streamed, whole)
+    return whole
+
+
+# ── A. claim kinds x negation ──────────────────────────────────────────────────────────────────────────────────────────
+
+def test_every_judged_kind_has_a_row():
+    judged = set(EN.honest_by_kind) - set(EN.log_only_kinds)
+    assert judged | {"list", "calendar", "reminder", "timer"} == set(DONE)
+
+
+@pytest.mark.parametrize("kind", sorted(DONE))
+def test_a_contrast_or_a_negated_detail_does_not_cancel_the_claim(kind):
+    body = DONE[kind].rstrip(".")
+    for tail in (", not the other one.", " and not the other one.", " instead of the other one.", " rather than the other one.",
+                 ", the one that isn't blue."):
+        claim = g.find_claim(body + tail)
+        assert claim is not None and kind in claim.kinds, body + tail
+        assert _say(body + tail) != body + tail                    # nothing written: replaced
+        if kind in wr.KINDS:
+            assert _say(body + tail, kind) == body + tail          # written: kept
+
+
+@pytest.mark.parametrize("kind", sorted(DONE))
+def test_a_negation_of_the_claim_verb_cancels_it(kind):
+    rest = DONE[kind][len("I've "):].rstrip(".")
+    for reply in (f"I haven't {rest}.", f"I have not {rest}.", f"I've not {rest}, not yet.", f"I've definitely not {rest}.",
+                  f"I never {rest}.", f"I couldn't say I've {rest}."):
+        assert g.find_claim(reply) is None and _say(reply, said=ORDER) == reply, reply
+
+
+@pytest.mark.parametrize("reply", [
+    "I haven't made a note.", "I did not save that to your notes, not yet.", "I've made no note of that.", "I've added nothing to your list.",
+    "I've added absolutely nothing to your list.", "I've removed nothing from your list.", "Nothing was added to your list.",
+    "Saved notes can't be shared.", "Saved notes do not sync to your calendar.", "I'll remember not to mention the note.",
+    "I can't make a note of that.",
+])
+def test_an_honest_negative_is_not_replaced(reply):
+    assert g.find_claim(reply) is None and _say(reply) == reply
+
+
+@pytest.mark.parametrize("reply,kinds", [
+    ("I've made a note that Quillon lives in Perth, not Adelaide.", ("note",)),
+    ("I've made a note that Quillon can't eat nuts.", ("note",)),
+    ("I've made a note that you want tea.", ("note",)),                      # any blocker inside the note's own words
+    ("Added oat milk to your list, not bread.", ("list",)),                  # no subject: a contrast only
+    ("I'll remember that Quillon lives in Perth, not Adelaide.", ("memory",)),
+    ("I'll remind you not to skip lunch.", ("reminder",)),
+])
+def test_what_the_note_says_never_cancels_the_claim(reply, kinds):
+    assert g.find_claim(reply).kinds == kinds
+    assert _say(reply) != reply
+
+
+# ── B. queued is not written ───────────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("reply", [
+    "I've made a note that Quillon lives in Perth, not Adelaide.", "I've made a note of that.", "I've saved that to your memories.",
+    "Got that noted.", "I've updated my notes.", "I've made a note, and I'll remember it.",
+])
+def test_a_queued_capture_never_backs_a_completed_write(reply):
+    out = _say(reply, said=SAID, queued=True)
+    assert out == PENDING                                          # not "I've saved it", and not "I didn't manage to" either
+    assert _say(reply, "memory", said=SAID, queued=True) == reply  # written this turn: the same words stand
+    assert _say(reply, said=SAID) not in (reply, PENDING)          # nothing queued (a guest, a short turn): the failure line
+
+
+@pytest.mark.parametrize("reply", ["I'll remember that.", "I'll make a note of that.", "I'll remember it's Perth, not Adelaide."])
+def test_a_promise_still_stands_on_a_queued_capture(reply):
+    assert _say(reply, said=SAID, queued=True) == reply
+    assert _say(reply, said=SAID) != reply                         # control: with nothing queued it is a false promise
+
+
+@pytest.mark.parametrize("kind", sorted(set(DONE) - {"note", "memory"}))
+def test_a_queued_capture_backs_no_other_kind(kind):
+    out = _say(DONE[kind], said=SAID, queued=True)
+    assert out not in (DONE[kind], PENDING)
+
+
+def test_a_queued_capture_does_not_hide_a_failed_add():
+    out = _say("I've added it.", said="add oat milk to the shopping list", queued=True)
+    assert "didn't manage to add" in out
+
+
+def test_the_pending_line_is_true_and_is_not_recorded_as_a_failure(monkeypatch, caplog):
+    monkeypatch.setenv(cc.ENV_FLAG, "1")
+    caplog.set_level(logging.INFO, logger="write_claim_guard")
+    assert _say("I've made a note of that.", said=SAID, queued=True, session_id="s-truth") == PENDING
+    assert cc.pending("s-truth") is None                           # the next turn is not told "nothing was saved"
+    assert "WRITE_CLAIM_BLOCKED" not in caplog.text and "evidence=no action=pending" in caplog.text
+    assert "Quillon" not in caplog.text
+    assert _say("I've made a note of that.", said=SAID, session_id="s-truth") == SAVE       # control: a real failure is told
+    assert cc.pending("s-truth") is not None and "WRITE_CLAIM_BLOCKED" in caplog.text
+    assert g.find_claim(PENDING) is None and "?" not in PENDING
+
+
+# ── C. a removal claim needs a forget receipt ──────────────────────────────────────────────────────────────────────────
+
+REMOVALS = ["I've removed everything I had noted about Quillon.", "I've deleted everything about Quillon.", "I've erased what I knew about Quillon.",
+            "Everything about Quillon has been removed.", "Removed everything about Quillon.", "I'll remove everything about Quillon.",
+            "Removing everything about Quillon now.", "I've forgotten that.", "I've removed Quillon from my notes."]
+ON_AN_ORDER = ["I've deleted that.", "I've removed it.", "I've removed Quillon.", "I've forgotten about Quillon.", "Okay, forgotten."]
+
+
+@pytest.mark.parametrize("reply", REMOVALS + ON_AN_ORDER)
+def test_an_unbacked_removal_is_replaced_and_a_receipted_one_is_kept(reply):
+    assert _say(reply, said=ORDER) == FORGET
+    assert _say(reply, "forget", said=ORDER) == reply
+    assert _say(reply, "note", said=ORDER) == FORGET                                          # a write is no removal
+    if reply in REMOVALS:
+        assert _say(reply, said="tell me about the garden") == FORGET                         # whatever the turn was
+    else:
+        assert _say(reply, said="tell me about the garden") == reply                          # names nothing of hers: not judged
+
+
+def test_a_save_claimed_on_a_forget_order_gets_the_forget_line():
+    assert _say("Done, I've made a note of that.", said=ORDER) == FORGET
+
+
+@pytest.mark.parametrize("reply,said", [
+    ("I can't forget that.", ORDER), ("Which one should I forget?", ORDER), ("I haven't forgotten anything.", ORDER),
+    ("I haven't removed anything about Quillon.", ORDER), ("I don't have a way to remove everything about Quillon.", ORDER),
+    ("Do you want me to forget everything about Quillon?", ORDER),
+    ("Sorry, I've forgotten.", "did you forget my sister's name"),
+    ("I've removed it.", "don't forget the bins"),
+    ("I've removed everything about cats from the draft.", "tidy the draft"),
+    ("I've removed everything about cats.", "take everything about cats off the second slide"),
+    ("I've cleared up what the letter is about.", "what is the letter about"),
+    ("I've removed all the lines about cats.", "shorten my poem"),
+])
+def test_an_honest_reply_near_a_removal_is_not_replaced(reply, said):
+    assert _say(reply, said=said) == reply
+
+
+def test_a_removal_that_did_happen_backs_a_removal_that_only_looks_like_a_forget():
+    assert _say("I've removed it.", "list_removed", said="forget the milk") == "I've removed it."
+    assert _say("I've removed everything about the party.", "list_removed", said="clear the party things") != FORGET
+    assert _say(REMOVALS[0], "list_removed", said=ORDER) == FORGET         # "everything about Quillon" on an order: a forget only
+
+
+def test_an_unbacked_forget_claimed_about_an_earlier_turn_says_zoe_cannot_tell():
+    """Receipts reach back half an hour: "I haven't forgotten anything yet" could itself be false about yesterday."""
+    said = "did you forget what I said about Quillon"
+    assert _say("Yes, I've forgotten that.", said=said) == EN.honest_recap["forget"]
+    assert _say("Yes, I've forgotten that.", "forget", said=said) == "Yes, I've forgotten that."
+
+
+# ── the reply paths ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+FALSE_REPLIES = [(ORDER, REMOVALS[0], FORGET), (SAID, "I've made a note that Quillon lives in Perth, not Adelaide.", PENDING)]
+
+
+def _stub_lanes(monkeypatch, reply):
+    """Every raw lane the entry points can reach says ``reply``; which one served is not this test's business."""
+    async def stream(*_a, **_k):
+        yield reply
+
+    async def oneshot(*_a, **_k):
+        return reply
+
+    monkeypatch.setattr(bd, "_route", lambda: (False, None))
+    monkeypatch.setattr(bd, "_fallback_streaming", stream)
+    monkeypatch.setattr(bd, "_fallback_oneshot", oneshot)
+    monkeypatch.setattr(bd, "_provenance_begin", lambda *_a, **_k: (0, 0.0))
+    monkeypatch.setattr(bd, "_provenance_commit", lambda *_a, **_k: None)
+
+
+@pytest.mark.parametrize("said,reply,honest", FALSE_REPLIES)
+def test_the_streamed_brain_reply_is_guarded(monkeypatch, said, reply, honest):
+    _stub_lanes(monkeypatch, reply)
+
+    async def run(**kw):
+        return "".join([d async for d in bd.brain_streaming(said, "s1", UID, **kw)])
+
+    assert asyncio.run(run()) == honest
+    assert asyncio.run(run(voice_mode=True)) == honest
+
+
+@pytest.mark.parametrize("said,reply,honest", FALSE_REPLIES)
+def test_the_one_shot_brain_reply_is_guarded(monkeypatch, said, reply, honest):
+    _stub_lanes(monkeypatch, reply)
+    assert asyncio.run(bd.brain_oneshot(said, "s1", UID)) == honest
+    assert asyncio.run(bd.brain_oneshot(said, "s1", UID, voice_mode=True)) == honest
+
+
+@pytest.mark.parametrize("said,reply,honest", FALSE_REPLIES + [(SAID, "Quillon lives in Perth.", "Quillon lives in Perth.")])
+def test_the_recall_expert_which_skips_brain_dispatch_is_guarded(monkeypatch, said, reply, honest):
+    import zoe_core_client
+
+    async def stream(*_a, **_k):
+        yield reply
+
+    async def search(*_a, **_k):
+        return [types.SimpleNamespace(text="Quillon lives in Perth", metadata={})]
+
+    monkeypatch.setattr(zoe_core_client, "run_zoe_core_streaming", stream)
+    monkeypatch.setitem(sys.modules, "memory_service", types.SimpleNamespace(get_memory_service=lambda: types.SimpleNamespace(search=search)))
+    assert asyncio.run(expert_dispatch._run_expert("memory", said, UID, "s1")) == honest
+
+
+#: who may call a raw lane. ``brain_dispatch`` guards every one of its lanes and ``expert_dispatch`` guards its own (both driven above);
+#: the clients call only themselves; ``pi_intent_lab`` scores an offline baseline and answers nobody.
+RAW_LANES = {"run_zoe_core", "run_zoe_core_streaming", "run_flue_brain", "run_flue_brain_streaming", "run_zoe_agent", "run_zoe_agent_streaming"}
+RAW_CALLERS = {"brain_dispatch.py", "expert_dispatch.py", "zoe_core_client.py", "zoe_flue_client.py", "pi_intent_lab.py"}
+GUARDED_ENTRIES = {"brain_streaming", "brain_oneshot"}
+#: the turn handlers: brain words reach a person from these only, each through a guarded entry
+ENTRY_CALLERS = {"routers/chat.py", "routers/voice_tts.py", "routers/voice_livekit.py"}
+
+
+def _callers(names, root=Path(g.__file__).parent):
+    """The modules that import or name one of ``names`` (a comment or a docstring does not count)."""
+    out = set()
+    for path in root.rglob("*.py"):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(("tests/", ".venv", "venv")) or "site-packages" in rel:
+            continue
+        src = path.read_text(encoding="utf-8", errors="ignore")
+        if not any(n in src for n in names):
+            continue
+        for node in ast.walk(ast.parse(src)):
+            used = {a.name for a in node.names} if isinstance(node, ast.ImportFrom) else \
+                {node.attr} if isinstance(node, ast.Attribute) else {node.id} if isinstance(node, ast.Name) else set()
+            if used & names:
+                out.add(rel)
+                break
+    return out
+
+
+def test_no_reply_path_reaches_a_brain_lane_around_the_guard(tmp_path):
+    """A new module that calls a lane directly must guard its reply, be driven above, and only then be listed."""
+    assert _callers(RAW_LANES) - {"zoe_agent.py"} == RAW_CALLERS
+    assert _callers(GUARDED_ENTRIES) - {"brain_dispatch.py"} == ENTRY_CALLERS
+    (tmp_path / "new_lane.py").write_text("from zoe_core_client import run_zoe_core as ask\n")       # control: the scan sees one
+    (tmp_path / "quiet.py").write_text('"""run_zoe_core"""\n')
+    assert _callers(RAW_LANES, tmp_path) == {"new_lane.py"}
