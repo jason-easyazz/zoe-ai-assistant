@@ -1168,7 +1168,7 @@ def test_two_relation_words_of_one_name_stop_the_edit_listed_or_not(store, effec
     assert _why(log) == ["two_relations"] and effects == [] and not vc._REMEMBERED
 
 
-@pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad", "User's grandad knows Kevin", "Kevin likes tea"])
+@pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad", "User's dear old grandad Kevin likes tea", "Kevin likes tea"])
 def test_control_the_same_word_or_none_is_one_person(store, graph, other):
     svc, col = store
     graph(ONE)
@@ -1325,7 +1325,13 @@ MARKET = SELLS.format("grandad")
     ([MARKET, "Kevin sells beetroot to the school"], KEV, "too_many"),                                          # two facts
     ([MARKET, "User's grandad Kevin sells beetroot seeds"], KEV, 1),                                                # the other is no candidate at all
     ([MARKET, "Kevin sells beetroot"], KEV, 2), ([MARKET, "Kevin: sells beetroot at the weekend market."], KEV, 2),   # one fact, worded twice
-    ([MARKET, "Quenda likes Kevin", "User's sister knows Kevin"], KEV, 1),
+    ([MARKET, "Quenda likes Kevin", "User had lunch with Quenda and Kevin"], KEV, 1),
+    ([MARKET, "User's sister knows Kevin"], KEV, "two_relations"), ([MARKET, "User's old Kevin likes tea"], KEV, "two_relations"),     # read widely
+    ([MARKET, "User's very old workmate Kevin lives in Perth"], KEV, "two_relations"),                              # the reviewer's row
+    ([MARKET, "User's dear old grandad Kevin lives in Perth"], KEV, 1), ([MARKET, "Kevin, the user's dear old grandad, likes tea"], KEV, 1),
+    ([MARKET, "User's Grandad Kevin likes tea"], KEV, 1), ([MARKET, "Kevin, my workmate, likes tea"], KEV, "two_relations"),
+    ([MARKET, "Kevin went to Perth with user's workmate Kevin"], KEV, "two_relations"),                             # the second mention
+    (["User's best friend Kevin sells beetroot", "Kevin is the user's best friend"], KEV, 1),
     (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, 1),                               # his own row says workmate
 ])
 def test_the_members_own_rows_carry_the_edit_or_they_do_not(store, log, rows, said, why):
@@ -1415,6 +1421,10 @@ TROUBLES = {
     "approved-linked-elsewhere": (_row("Kevin likes tea", "approved", **ELSEWHERE), "linked_elsewhere"),
     "pending-two-relations": (lambda _mp, _svc, col: [_put(col, f"User's {w} Kevin likes tea", "pending") for w in ("uncle", "tailor")], "two_relations"),
     "approved-two-relations": (lambda _mp, _svc, col: [_put(col, f"User's {w} Kevin likes tea", "approved") for w in ("uncle", "tailor")], "two_relations"),
+    **{f"{st}-many-words": ((lambda st: lambda _mp, _svc, col: [_put(col, f"User's very old {w} Kevin lives in Perth", st) for w in ("uncle", "tailor")])(st),
+                              "two_relations") for st in ("approved", "pending")},
+    **{f"{st}-unread-word": (_row("User's dear old Kevin lives in Perth", st), "two_relations") for st in ("approved", "pending")},
+    **{f"{st}-linked-to-a-companion": (_row("User had lunch with Corvin and Kevin", st, **ELSEWHERE), "linked_elsewhere") for st in ("approved", "pending")},
     "pending-of-another": (_row("Quenda's uncle Kevin likes tea", "pending"), "two_relations"),
     "approved-of-another": (_row("Quenda's uncle Kevin likes tea", "approved"), "two_relations"),
     "approved-full-page": (_fill("approved"), "scan_incomplete"), "pending-full-page": (_fill("pending"), "scan_incomplete"),
@@ -1563,14 +1573,16 @@ def test_another_row_of_the_name_linked_to_a_different_person_stops_the_edit(sto
 
 @pytest.mark.parametrize("other,link,n", [
     ("User's workmate Kevin likes tea", KEV_LINK, 1), ("Quenda likes Kevin", {"entity_type": "person", "entity_id": "p-q"}, 1),   # his own; hers
-    ("User had lunch with Kevin", {"entity_type": "person", "entity_id": "p-q"}, 0), ("Corvin likes tea", ELSEWHERE, 1),
+    ("Quenda's boss is Kevin", {"entity_type": "person", "entity_id": "p-q"}, None), ("Quenda took Kevin to Perth", _pending("slug:quenda_moss"), 1),
+    ("User had lunch with Kevin", {"entity_type": "person", "entity_id": "p-q"}, 0),
+    ("User had lunch with Quenda and Kevin", {"entity_type": "person", "entity_id": "p-q"}, 0), ("User saw Quenda and Kevin", _pending("slug:quenda"), 0), ("Corvin likes tea", ELSEWHERE, 1),
 ])
 def test_whose_link_it_is(store, graph, log, other, link, n):
     svc, col = store
     _seed_linked(svc, col, other, **link)
     _seed(svc, SELLS.format("workmate"))
     graph(ONE + [("p-2", "Corvin"), ("p-q", "Quenda")])
-    assert _apply(svc, KEV) == n and _why(log) == ([] if n else ["linked_elsewhere"])
+    assert _apply(svc, KEV) == (n or 0) and _why(log) == ([] if n else ["linked_elsewhere"] if n == 0 else ["two_relations"])
 
 
 def _refuse(svc, monkeypatch, how):

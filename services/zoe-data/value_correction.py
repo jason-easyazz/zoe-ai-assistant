@@ -960,9 +960,11 @@ _ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:[a-z\-]+\s+)
 
 #: the open relation slot of a row: its own opening, ONE word, straight before the name ("User's grandad Kevin ...")
 _ROW_SLOT_RE = re.compile(rf"^\s*(?i:the\s+)?(?i:user['’]?s)\s+(?P<kin>{_KIN_WORD})\s+$")
-#: where else a row may give the name a relation, read ONLY to notice that the name has two of them (``_row_kin``): never to edit
-_ROW_ANY_KIN_RES = (re.compile(rf"(?i:my|our|user['’]?s)\s+(?P<more>{_KIN_WORD}\s+)?(?P<kin>{_KIN_WORD})\s+$"),
-                    re.compile(rf"\s+is\s+(?i:the\s+)?(?i:my|our|user['’]?s)\s+(?:(?:{'|'.join(sorted(NOT_A_RELATION))})\s+)*(?P<kin>{_KIN_WORD})(?![\w'’-])"))
+#: a possessive before a name, wherever it stands: the member's own ("User's", "my") or somebody else's ("Quenda's", "her"), and the same after
+#: it ("Kevin is the user's ...", "Kevin, my ..."). Read ONLY to stop an edit (``_stop_kin``)
+_POSSESSIVE_RE = re.compile(r"(?i)(?<![\w'’-])(?:(?P<own>user['’]?s|my|our)|[\w-]+['’]s|[\w-]+s['’]|his|her|their|your|its)(?![\w'’-])")
+_AFTER_NAME_RE = re.compile(r"(?i)(?:\s+(?:is|was)|\s*[,(:\-–—])\s*(?:the\s+)?(?:user['’]?s|my|our)\s+(?P<words>[^.,;:()!?]*)")
+_UNREAD = "?"       # a relation is said and cannot be read: it differs from every word
 
 
 def _listed_kin(row_text: str, name: str) -> Optional[str]:
@@ -978,18 +980,38 @@ def _listed_kin(row_text: str, name: str) -> Optional[str]:
     return got.group("kin").lower() if got else None
 
 
-def _row_kin(row_text: str, name: str) -> Optional[str]:
-    """The relation a row gives ``name``, whatever word it is: "User's grandad Kevin ..." / "Kevin is the user's grandad" -> "grandad", else
-    None. Wider than what may be EDITED: it answers "does this name have two relations", where a word too many costs only a miss. Pure."""
-    kin = _listed_kin(row_text, name)
-    m = None if kin else _subject_re(name).search(row_text or "")
-    if not m:
-        return kin
-    got = _ROW_ANY_KIN_RES[0].search(row_text[:m.start()])
-    if got and _open_kin(got.group("kin")) and not (got.group("more") and _phrase_time([got.group("kin")])):     # not "User's sister knows Kevin"
-        return got.group("kin")
-    got = _ROW_ANY_KIN_RES[1].match(row_text[m.end():])
-    return _open_kin(got.group("kin")) if got else None
+def _allow_kin(row_text: str, name: str) -> Optional[str]:
+    """ALLOW-reader: the relation a row OPENS on, "User's grandad Kevin ..." -> "grandad" (one word, or one the older readers know), else None.
+    The only reading of a relation that may count in favour of an edit; what may count against one is ``_stop_kin``. Pure."""
+    m = _subject_re(name).search(row_text or "")
+    head = row_text[:m.start()] if m else ""
+    listed = _listed_kin(row_text, name)
+    if listed and _ROW_KIN_RE.match(head):
+        return listed
+    slot = _ROW_SLOT_RE.match(head)
+    return _open_kin(slot.group("kin")) if slot else None
+
+
+def _stop_kin(row_text: str, name: str) -> set:
+    """STOP-reader: every relation word a row MAY give ``name``, read widely because each can only stop an edit (two different ones do). Any
+    words between a possessive and the name count, however many: the last one that is no describing word ("User's very old workmate Kevin" ->
+    "workmate"). After the name, the first such word ("Kevin is the user's grandad"). Somebody else's possessive ("Quenda's uncle Kevin"),
+    or nothing left to read ("User's old Kevin"), is ``_UNREAD``. So "User's sister knows Kevin" stops too: a miss, never a wrong edit. Pure."""
+    text, out = row_text or "", set()
+    for m in _subject_re(name).finditer(text):
+        before = list(_POSSESSIVE_RE.finditer(text, 0, m.start()))
+        if before:
+            words = re.findall(r"[^\W_]+(?:-[^\W_]+)*", text[before[-1].end():m.start()].lower())
+            left = [w for w in words if w not in NOT_A_RELATION]
+            if not before[-1].group("own") or (words and not left):
+                out.add(_UNREAD)
+            elif left:
+                out.add(left[-1])
+        after = _AFTER_NAME_RE.match(text, m.end())
+        if after:
+            left = [w for w in re.findall(r"[^\W_]+(?:-[^\W_]+)*", after.group("words").lower()) if w not in NOT_A_RELATION]
+            out.add(left[0] if left else _UNREAD)
+    return out
 
 
 def _opens_on(head: str, listed: Optional[str]) -> bool:
@@ -1007,10 +1029,6 @@ def _in_open_slot(row_text: str, name: str) -> bool:
     m = _subject_re(name).search(row_text or "")
     head = row_text[:m.start()] if m else ""
     return bool(head.strip()) and not (_listed_kin(row_text, name) and _ROW_KIN_RE.match(head))
-
-
-#: "Quenda's uncle Kevin", "his boss Kevin": the name is given to somebody else, right before it
-_OTHERS_RE = re.compile(r"(?i)(?:\b(?!user['’]?s\b)[\w-]+(?:['’]s|s['’])|\b(?:his|her|their))\s+(?:[a-z-]+\s+){1,2}$")
 
 
 def _tail_after_swap(old_text: str, new_text: str) -> tuple:
@@ -1033,7 +1051,7 @@ def _own_rows_stop(hits: list, own: list, name: str, said_kin: Optional[str]) ->
       beetroot"; not "... to the school" beside "... at the market"): "too_many".
 
     Pure."""
-    if said_kin and not any(_row_kin(r.text or "", name) for r in own):
+    if said_kin and not any(_allow_kin(r.text or "", name) for r in own):
         return "relation_unproven"
     return "too_many" if len({t for r, new in hits if (t := _tail_after_swap(r.text or "", new))}) > 1 else ""
 
@@ -1051,8 +1069,9 @@ def _link_stop(rows: list, name: str, on_file: dict) -> bool:
     second Kevin may be known from a row about his tea. ``on_file``: the member's people, id -> name.
 
     The name's own links: a person on file who carries it, or the pending slug its writers make of exactly it. Any other person link
-    counts, except on a row that is about the linked person and only mentions this one ("Quenda likes Kevin", linked to Quenda). With
-    nobody of the name on file a pending link that contains it ("slug:kevin_moss") counts whatever the row says. Pure."""
+    counts, except on a row whose SUBJECT is the linked person: it opens with their name ("Quenda likes Kevin", "Quenda's boss is Kevin",
+    linked to Quenda; not "User had lunch with Quenda and Kevin"). With nobody of the name on file a pending link that contains it
+    ("slug:kevin_moss") counts whatever the row says. Pure."""
     from memory_extractor import _slug_body
     from people_graph import name_tokens
 
@@ -1073,8 +1092,8 @@ def _link_stop(rows: list, name: str, on_file: dict) -> bool:
             if not known and _pending_for(r, name):
                 return True
             continue
-        about = _opens_on(text[:m.start()], _listed_kin(text, name)) or _row_kin(text, name)
-        if about or not whose or want <= whose or not whose <= set(name_tokens(text)):
+        first = re.match(r"\s*([^\W\d_]+(?:-[^\W\d_]+)*)", text)
+        if want <= whose or not first or not set(name_tokens(first.group(1))) <= whose:
             return True
     return False
 
@@ -1132,7 +1151,7 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
         return None, "no_row"
     if not _opens_on(head, _listed_kin(text, name)):
         return None, "opener"
-    kin = _row_kin(text, name)
+    kin = _allow_kin(text, name)
     if corr.kin and kin and corr.kin != kin:
         return None, "relation_differs"
     if any(w in ("not", "no", "never", "without", "anymore") or w.endswith("n't") for w in low):
@@ -1852,8 +1871,8 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     ``ev`` alone, in this order, the same for every kind of row:
 
     1. Every row must have been read, else "scan_incomplete". A row says the old value the same way (``_strict_row``), at most ``MAX_ROWS``.
-    2. The name has ONE relation word in all the rows and the correction, and no row gives it to somebody else ("Quenda's uncle Kevin"): else
-       "two_relations".
+    2. The name has ONE relation word in all the rows and the correction, none that cannot be read, and no row gives it to somebody else
+       ("Quenda's uncle Kevin"): else "two_relations". Read by ``_stop_kin``; what counts FOR an edit is read by ``_allow_kin`` alone.
     3. The people on file ("graph_unreadable" when unread). More than one carries the name: "namesake". Two kinds of row do not say by
        themselves whose name it is: one that opens on an unlisted word (``_in_open_slot``: "User's shop Amazon"), and one that gives no
        relation when the correction does ("my workmate Kevin" may not be the row's Kevin). For them more than one person is
@@ -1877,8 +1896,8 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     if not 0 < len(hits) <= MAX_ROWS:
         return hits, "too_many" if hits else why
     every = ev.approved + ev.waiting
-    kins = {k for r in every if (k := _row_kin(r.text or "", name))} | ({corr.kin} if corr.kin else set())
-    if len(kins) > 1 or any((m := _subject_re(name).search(r.text or "")) and _OTHERS_RE.search(r.text[:m.start()]) for r in every):
+    kins = {k for r in every for k in _stop_kin(r.text or "", name)} | ({corr.kin.split()[-1]} if corr.kin else set())
+    if len(kins) > 1 or _UNREAD in kins:
         return hits, "two_relations"
     if not re.match(r"(?i)^(?:the|my|our|a|an)\s", name):
         if ev.people is None:
@@ -1887,10 +1906,10 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
 
         roles = [role.lower() for n, role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
         slot = any(_in_open_slot(r.text or "", name) for r, _new in hits)
-        bare = bool(corr.kin) and any(_row_kin(r.text or "", name) is None for r, _new in hits)
+        bare = bool(corr.kin) and any(_allow_kin(r.text or "", name) is None for r, _new in hits)
         if len(roles) > 1:
             return hits, "unknown_person" if slot else "relation_unproven" if bare else "namesake"
-        if (slot or bare) and roles and roles[0] and kins - set(roles):
+        if (slot or bare) and roles and roles[0] and kins - {roles[0].split()[-1]}:
             return hits, "relation_unproven"
         if (slot or bare) and not roles and (short := _own_rows_stop(hits, list(ev.approved), name, corr.kin)):
             return hits, short
