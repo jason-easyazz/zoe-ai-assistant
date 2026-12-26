@@ -1627,13 +1627,17 @@ async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
     asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
     name: "namesake". One person, or nobody, and a row is linked to somebody else: "other_person". The graph cannot be read:
     "unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
-    second person on file nothing suggests one. "my aunt" is no name to look up: "". Never raises."""
+    second person on file nothing suggests one. A PENDING link (``person_pending`` / ``slug:<name>``, filed before the person is on file)
+    is a link too: it must be exactly the slug its writers make of ``name``. "Lumessa Finch" may be her or a namesake, and an id of any
+    other form names nobody: "other_person". "my aunt" is no name to look up: "". Never raises."""
     if re.match(r"(?i)^(?:the|my|our|a|an)\s", name or ""):
         return ""
     try:
         import people_graph
         import person_extractor as pe
+        from memory_extractor import _slug_body
 
+        pending = "slug:" + _slug_body(name)
         db, opened = await pe._ensure_db(None)
         if db is None:
             return "unreadable"
@@ -1649,7 +1653,11 @@ async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
     for r in rows:
         meta = getattr(r, "metadata", None) or {}
         eid = str(meta.get("entity_id") or "").strip()
-        if str(meta.get("entity_type") or "").strip().lower() == "person" and eid and not eid.startswith("slug:") and eid not in people:
+        kind = str(meta.get("entity_type") or "").strip().lower()
+        if eid.startswith("slug:") or (eid and kind == "person_pending"):
+            if eid != pending:
+                return "other_person"
+        elif kind == "person" and eid and eid not in people:
             return "other_person"
     return ""
 
@@ -1906,7 +1914,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         # (any OTHER value of it, mined from turns older than this, is stale).
         displaced = ([_displaced_value(r.text or "", t, corr) for r, t in hits]
                      if corr.old is None and 0 < len(hits) <= MAX_ROWS else [])
-        for old in [d for d in displaced if d] or [None]:
+        # A #3166 shape is remembered below, once an edit has gone through: a refused one must not look as if it had.
+        for old in ([d for d in displaced if d] or [None]) if not corr.strict else ():
             _remember(user_id, corr._replace(old=old) if old else corr, user_message)
         if not hits or len(hits) > MAX_ROWS:
             await _shadow_record(user_id, user_message, corr, displaced, (), *_reg_snap)
@@ -1920,6 +1929,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 source_excerpt=excerpt, anchor_text=excerpt, session_id=session_id,
                 **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting)
             if ref is not None:
+                if corr.strict and not done and _registry_snapshot(user_id) == _reg_snap:      # not after a forget that ran meanwhile
+                    _remember(user_id, corr, user_message)
                 done += 1
                 tied.append(getattr(ref, "id", None))
         if not corr.strict:         # a count ("six alpacas") is no age: the registry's one kind is not this

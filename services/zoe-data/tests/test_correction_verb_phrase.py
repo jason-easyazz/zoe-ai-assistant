@@ -302,6 +302,44 @@ def test_one_person_or_nobody_on_file_lets_the_edit_through(store, graph, people
     assert _apply(svc, T2) == 1 and _approved(col) == [KIN + "oboe"]
 
 
+def _pending(entity_id, entity_type="person_pending"):
+    return {"entity_type": entity_type, "entity_id": entity_id}
+
+
+@pytest.mark.parametrize("people", [[], [("p-aunt", "Lumessa")]], ids=["nobody-on-file", "on-file"])
+@pytest.mark.parametrize("link", [
+    _pending("slug:corvin"), _pending("slug:corvin", "person"),                       # the row was filed under somebody else
+    _pending("slug:lumessa_finch"), _pending("slug:finch_lumessa"),                   # maybe her, maybe a namesake: in doubt, no edit
+    _pending("slug:lumessana"),
+    _pending("slug:"), _pending("slug: "), _pending("slug:lumessa_"), _pending("slug:Lumessa"), _pending("lumessa"),      # malformed
+])
+def test_a_row_waiting_for_another_or_an_unreadable_name_is_left_alone(store, graph, effects, caplog, people, link):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    svc, col = store
+    _seed_linked(svc, col, ACC, **link)
+    graph(people)
+    assert _apply(svc, T2) == 0 and _approved(col) == [ACC]
+    assert effects == [] and not vc._REMEMBERED and "why=other_person" in caplog.text
+
+
+@pytest.mark.parametrize("people", [[], [("p-aunt", "Lumessa")]], ids=["nobody-on-file", "on-file"])
+def test_a_row_waiting_for_the_corrected_name_is_edited(store, graph, monkeypatch, people):
+    """The link comes from the writer that makes it, so the two sides cannot drift apart."""
+    import memory_extractor
+
+    async def nobody(*_a, **_k):
+        return None
+    monkeypatch.setattr(memory_extractor, "_resolve_unique_person_uuid", nobody)
+    kind, entity_id = asyncio.run(memory_extractor._resolve_person_link("Lumessa", UID, None))
+    assert entity_id.startswith("slug:")
+    svc, col = store
+    _seed_linked(svc, col, ACC, **_pending(entity_id, kind))
+    graph(people)
+    assert _apply(svc, T2) == 1 and _approved(col) == [KIN + "oboe"]
+
+
 def test_the_graph_stops_the_possessive_and_the_count_too(store, graph):
     svc, col = store
     rows = ["Rolf's ute is turquoise", "Abbot looks after eight alpacas"]
@@ -578,6 +616,52 @@ def test_correcting_the_same_phrase_back_still_undoes_it(store, rows, said, now,
     svc, _col = store
     _say_all(svc, rows, said)
     assert not vc.superseded_by_correction(UID, now) and vc.superseded_by_correction(UID, stale)
+
+
+@pytest.mark.parametrize("ending", ["refused", "raised"])
+def test_an_edit_that_did_not_happen_is_not_remembered(store, effects, monkeypatch, ending):
+    svc, col = store
+    _seed(svc, ACC)
+
+    async def review(*_a, **_k):
+        if ending == "raised":
+            raise RuntimeError("the store went away")
+        return None
+    monkeypatch.setattr(svc, "review", review)
+    assert _apply(svc, T2) == 0 and _approved(col) == [ACC]
+    assert effects == [] and not vc._REMEMBERED
+
+
+def test_one_edit_that_happened_is_remembered_whatever_the_next_row_does(store, effects, monkeypatch):
+    svc, col = store
+    _seed(svc, ACC, BARE + "accordion")
+    real, asked = svc.review, []
+
+    async def review(*a, **k):
+        assert bool(vc._REMEMBERED) is bool(asked)                              # only once an edit has gone through
+        asked.append(a)
+        if len(asked) > 1:
+            raise RuntimeError("the store went away")
+        return await real(*a, **k)
+    monkeypatch.setattr(svc, "review", review)
+    _apply(svc, T2)
+    assert len(asked) == 2 and effects == ["remember"] and vc.superseded_by_correction(UID, BARE + "accordion")
+
+
+def test_a_forget_that_ran_during_the_edit_leaves_nothing_remembered(store, effects, monkeypatch):
+    """It has already cleared this memory; writing the name and values after it would bring them back."""
+    import memory_value_registry as reg
+
+    svc, _col = store
+    _seed(svc, ACC)
+    real = svc.review
+
+    async def review(*a, **k):
+        ref = await real(*a, **k)
+        reg._partial_bump(UID)
+        return ref
+    monkeypatch.setattr(svc, "review", review)
+    assert _apply(svc, T2) == 1 and effects == [] and not vc._REMEMBERED
 
 
 def test_new_shapes_never_push_an_older_one_out_of_the_bounded_memory(store):
