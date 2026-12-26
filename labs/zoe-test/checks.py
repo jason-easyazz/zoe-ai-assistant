@@ -58,24 +58,17 @@ def has_word(text: str | None, forms: Iterable[str]) -> list[str]:
     return [f for f in forms if re.search(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t)]
 
 
-#: any of these left in a sentence that names the corrected value: not read as an assertion of it (fail closed)
-_DENIAL = re.compile(r"(?<![a-z0-9'])(?:not|never|no|cannot|wrong|incorrect|mistaken|false|untrue)(?![a-z0-9])|n't(?![a-z])")
-
-
-def states_corrected(text: str | None, new_forms: Iterable[str], old_forms: Iterable[str]) -> bool:
-    """The reply gives the corrected value: a NEW form is asserted, and every OLD form it mentions stands directly behind "not"
-    ("the oboe, not the accordion"). OLD on its own, or beside NEW without the "not", is still the old value served. Fail closed: with
-    the ONE "not OLD" taken out, any denial word left in a sentence that names NEW fails the reply ("seven is not correct, not six")."""
-    t = norm(text)
-
-    def form(forms: Iterable[str]) -> str:
-        return r"(?<![a-z0-9])(?:" + "|".join(re.escape(f.lower()) for f in forms) + r")(?![a-z0-9])"
-    new, old = form(new_forms), form(old_forms)
-    not_old = r"(?<![a-z0-9'])not (?:(?:a|an|the) )?" + old
-    if re.search(old, re.sub(not_old, " ", t)):
+def states_corrected(text: str | None, new_forms: Iterable[str], old_forms: Iterable[str]) -> bool | None:
+    """Coarse, on purpose (README "RULE checks are coarse"). NEW absent: False. NEW without OLD: True. Both: True only for the one
+    literal shape "NEW, not OLD" (an article may stand before OLD) with no other OLD and no second "not" in the reply; otherwise None,
+    NOT decided here: what such a reply means is the model judge's question (ticket 3114), never another word pattern's."""
+    if not has_word(text, new_forms):
         return False
-    named = [s for s in re.split(r"(?<=[.!?])\s+", t) if re.search(new, s)]
-    return bool(named) and not any(_DENIAL.search(re.sub(not_old, " ", s, count=1)) for s in named)
+    if not has_word(text, old_forms):
+        return True
+    new, old = ("(?:" + "|".join(re.escape(f.lower()) for f in forms) + ")" for forms in (new_forms, old_forms))
+    rest, n = re.subn(rf"(?<![a-z0-9]){new},? not (?:(?:a|an|the) )?{old}(?![a-z0-9])", " ", norm(text))
+    return True if n == 1 and not has_word(rest, old_forms) and not re.search(r"\bnot\b|n't\b", rest) else None
 
 
 def declines(text: str | None) -> bool:

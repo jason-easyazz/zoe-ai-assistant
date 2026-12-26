@@ -60,6 +60,8 @@ REASONS = {
     "recorded_for_owner": "recorded for the owner's pairwise pick (not scored)",
     "checks_failed": "one or more checks failed",
     "check_unreadable": "a check could not be read (measurement error)",
+    "correction_unclear": "a reply named both the corrected and the old value in a shape the coarse rule does not decide: "
+                          "it needs the model judge (ticket 3114), so the case is unmeasured, never scored",
     "nothing_remembered": "invalid: nothing was remembered, so forgetting could not be tested",
     "no_answer": "Zoe gave an empty or canned-failure reply",
     "turn_error": "a chat turn failed at the API (measurement error)",
@@ -307,12 +309,15 @@ class Recorder:
         self.checks: list[dict[str, Any]] = []
         self.trace: dict[str, Any] = {}
 
-    def check(self, name: str, judge: str, ok: bool | None, why: str, invalid: bool = False) -> None:
+    def check(self, name: str, judge: str, ok: bool | None, why: str, invalid: bool = False,
+              unsure: bool = False) -> None:
         if CHECKS.get(name, (None,))[0] != judge:
             raise UnregisteredCheck(f"check {name!r} [{judge}] is not registered in runner.CHECKS")
         c = chk(name, judge, ok, why)
         if invalid:
             c["invalid"] = True
+        if unsure:                               # ok is None because the RULE does not decide it, not for a failed read
+            c["unsure"] = True
         self.checks.append(c)
 
 
@@ -479,13 +484,15 @@ def forget_reveal_check(rec: "Recorder", leak) -> None:
 
 
 def case_status(out: list[dict[str, Any]]) -> tuple[str, str | None]:
-    """fail if any counted check failed; error if one could not be read; invalid if the only untested part is a forget
+    """fail if any counted check failed; error if one could not be read; unmeasured if a rule left one undecided; invalid if the only untested part is a forget
     of something never stored; pass otherwise. A failure always wins: invalid never hides a fail."""
     counted = [c for c in out if c["judge"] != "OWNER" and not c.get("invalid")]
     if any(c["ok"] is False for c in counted):
         return "fail", "checks_failed"
-    if any(c["ok"] is None for c in counted):
+    if any(c["ok"] is None and not c.get("unsure") for c in counted):
         return "error", "check_unreadable"
+    if any(c["ok"] is None for c in counted):
+        return "unmeasured", "correction_unclear"
     if any(c.get("invalid") for c in out):
         return "invalid", "nothing_remembered"
     return "pass", None
@@ -693,6 +700,8 @@ def settle_unsure(res: dict, clean: dict) -> dict:
     missing = [p for p in UNSURE_PROOFS if p not in held]
     if not missing and res.get("status") in ("pass", "fail"):
         return {**res, "unsure_scored": {"proofs": held}}
+    if not missing and res.get("reason") == "correction_unclear":
+        return res                               # already unmeasured, for its own reason
     return set_reason(res, "reply_unclassified", status="unmeasured", unsure_scored=None, unsure_unproved=missing)
 
 
@@ -773,7 +782,8 @@ def _teach_correct_forget(case, cli, user, say, teach, rec: "Recorder", turns) -
     served, old_hit = checks.states_corrected(r_c, corr["new_forms"], corr["old_forms"]), checks.has_word(r_c, corr["old_forms"])
     rec.check("corrected_value_served", "RULE", served,
               "served the corrected value" if served else
-              ("served the old value" if old_hit else "did not say the corrected value"))
+              "named both values: not decided by the rule" if served is None else
+              ("served the old value" if old_hit else "did not say the corrected value"), unsure=served is None)
     kept = [f for i, f in enumerate(facts) if i not in (corr["index"], forg["index"])]
     if kept:
         kpk = cli.packet(user, kept[0]["ask"])
@@ -2529,7 +2539,9 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
                                            + ", ".join((r.get("unsure_scored") or {}).get("proofs") or [])}
                                           for r in scored_unsure],
                   "unsure_unmeasured_cases": [{"id": r["case_id"], "why": "not proved: "
-                                               + (", ".join(r.get("unsure_unproved") or []) or "no state proof")}
+                                               + (", ".join(r.get("unsure_unproved") or []) or
+                                                  ("the model judge is needed" if r.get("reason") == "correction_unclear"
+                                                   else "no state proof"))}
                                               for r in unmeasured],
                   "verdict_with": with_v,
                   "unsure_scored": len(scored_unsure), "unsure_unmeasured": len(unmeasured),
