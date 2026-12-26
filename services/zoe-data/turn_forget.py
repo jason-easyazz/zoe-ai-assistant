@@ -145,14 +145,16 @@ def instruction_patterns() -> list:
     from intent_router import _FORGET_ENTITY_RE, _FORGET_LAST_RE
 
     return [memory_quality._FORGET_WHOLE_RE, memory_quality._FORGET_I_SAID_RE, memory_quality._FORGET_CLAUSE_RE,
-            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE]
+            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE,
+            forget_topic._WHO_RE, forget_topic._EVERYTHING_RE]
 
 
 def is_forget_instruction(text: str) -> bool:
     """Is ``text`` a FORGET COMMAND of any kind: a short retraction of the previous turn (``is_forget_turn``, bounded by
     ``memory_quality.FORGET_MAX_WORDS`` exactly as the chat capture bounds it), a TOPIC forget ("forget that I told you about
     my brother", ``forget_topic.parse``) or an ENTITY forget ("forget everything about Dana", ``intent_router._FORGET_ENTITY_RE``)?
-    The union of the existing detectors, no pattern of its own. Pure; never raises.
+    The union of the existing detectors, no pattern of its own, on the words as said and without their politeness ("could you
+    forget what I said about Dana?": the intent detector reads it so, and so must this). Pure; never raises.
 
     Such a turn is an instruction, never a fact: its saved row is flagged off the record and every transcript reader skips it
     (QA round 10a: a topic forget writes no ledger entry, so idle consolidation re-mined the command itself into "the user told
@@ -160,6 +162,18 @@ def is_forget_instruction(text: str) -> bool:
     t = (text or "").strip()
     if not t:
         return False
+    if _is_instruction(t):
+        return True
+    try:
+        from conversation_cues import strip_command_filler
+
+        bare = strip_command_filler(t)
+    except Exception:  # noqa: BLE001
+        return False
+    return bare != t and _is_instruction(bare)
+
+
+def _is_instruction(t: str) -> bool:
     try:
         import memory_quality
 
@@ -170,7 +184,7 @@ def is_forget_instruction(text: str) -> bool:
     try:
         import forget_topic
 
-        if forget_topic.parse(t) is not None:
+        if forget_topic.parse(t) is not None or forget_topic.no_target(t):
             return True
     except Exception:  # noqa: BLE001
         pass
@@ -180,6 +194,14 @@ def is_forget_instruction(text: str) -> bool:
         return bool(_FORGET_ENTITY_RE.match(t))
     except Exception:  # noqa: BLE001
         return False
+
+
+def never_a_target(text: str) -> bool:
+    """May this noted turn NOT be what a forget points at, because it is a forget command itself? The ONE test of every picker
+    (``previous_turn``, ``turns_matching``). It asks ``is_forget_instruction``, which ``forget_route.decide`` asks before it claims
+    anything, so a turn the route claims is always skipped here: "could you forget that?" is noted before it is routed, and was
+    picked as its own target (review of #3172). A retraction inside a longer turn (``is_forget_turn`` alone) is skipped as before."""
+    return is_forget_turn(text) or is_forget_instruction(text)
 
 
 # ── the turn notes ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -217,7 +239,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
     for turn in reversed(turns):
         if t - turn.ts > TURN_TTL_S:
             return None
-        if turn.text and is_forget_turn(turn.text):
+        if turn.text and never_a_target(turn.text):
             continue
         return Turn(turn.text, turn.ts, turn.h, turn.tid)
     return None
@@ -233,8 +255,7 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
         return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
-                if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)
-                and not is_forget_instruction(x.text)]
+                if x.text and t - x.ts <= TURN_TTL_S and predicate(x.text) and not never_a_target(x.text)]
     except Exception:  # noqa: BLE001
         return []
 

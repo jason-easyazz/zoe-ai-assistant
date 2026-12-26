@@ -1115,6 +1115,37 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         memory_capture_stats.completed(user_id, ok=ok)
 
 
+def _turn_task_class(message: str) -> str:
+    """``classify_query``, except that a forget instruction is never research: "forget everything I told you about the best flights
+    to compare" gets the forget route, not a research brief (whose path skips the fast tiers and ends at the brain)."""
+    try:
+        import forget_route
+
+        if forget_route.decide(message) is not None:
+            return "general"
+    except Exception:  # noqa: BLE001
+        pass
+    return classify_query(message)
+
+
+async def _forget_first(message: str, user_id: str, session_id: str, channel: str):
+    """The forget route's result when the member's own words are a forget instruction, else None. Both typed lanes ask it FIRST: before the
+    capabilities text, the WhatsApp flow (which replaces the words), the research brief, the fast-path switch and the brain. Fenced
+    third-party text is never a command. Never raises."""
+    try:
+        import forget_route
+
+        if untrusted_content.untrusted_source_in(message) or forget_route.decide(message) is None:
+            return None
+        import fast_tiers
+
+        return (await fast_tiers.resolve(message, user_id, session_id, channel=channel)
+                or await forget_route.answer(message, user_id, lane=channel))
+    except Exception as exc:  # noqa: BLE001 - never breaks a turn
+        logger.warning("chat forget route failed (non-fatal): %s", type(exc).__name__)
+        return None
+
+
 def _capture_words(user_message: str) -> str:
     """The user's own words of a turn (the voice-mode lane appends its spoken-reply instructions to the message)."""
     words = user_message or ""
@@ -1200,6 +1231,9 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
             from intent_router import _execute_forget_last
             await _execute_forget_last(user_id)
             return True
+        import forget_route as _fr
+        if _fr.decide(_own) is not None:
+            return True          # the polite and target-less forms the anchored patterns above do not read ("could you forget ...")
     except Exception:
         pass  # never let the guard break extraction itself
     # The mirror case: an EXPLICIT "remember/note that …" utterance clears any
@@ -1831,8 +1865,10 @@ async def chat_stream_generator(
                 )
             )
 
-        lc = message_for_processing.lower().strip()
-        task_class = classify_query(message_for_processing)
+        # A new early return above this line must be listed in tests/test_forget_first.py, with the reason it may come before a forget.
+        _forgot = await _forget_first(message_for_processing, user_id, session_id, channel)
+        lc = "" if _forgot is not None else message_for_processing.lower().strip()
+        task_class = _turn_task_class(message_for_processing)
         response_text = ""
         if task_class == "research":
             missing = missing_brief_fields(message_for_processing)
@@ -1878,7 +1914,7 @@ async def chat_stream_generator(
             await _save_chat_message(session_id, "assistant", capabilities_text, user_id=user_id, message_id=_claim_mid())
             return
 
-        if _WHATSAPP_FLOW_ENABLED and is_whatsapp_connect_request(message_for_processing) \
+        if _forgot is None and _WHATSAPP_FLOW_ENABLED and is_whatsapp_connect_request(message_for_processing) \
                 and not untrusted_content.untrusted_source_in(message_for_processing):
             yield emit(
                 CustomEvent(
@@ -1904,7 +1940,7 @@ async def chat_stream_generator(
                 "and remediation steps. Use guarded execution and ask for confirmation before any write/auth step."
             )
 
-        use_intent_fast_path = _INTENT_FAST_PATH_ENABLED
+        use_intent_fast_path = _INTENT_FAST_PATH_ENABLED or _forgot is not None
         if task_class == "research":
             # Research requests must flow through the evidence path, not terse intent handlers.
             use_intent_fast_path = False
@@ -1921,7 +1957,7 @@ async def chat_stream_generator(
             # only confident matches short-circuit; otherwise None → hybrid unchanged.
             try:
                 import fast_tiers as _fast_path
-                _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
+                _fp_res = _forgot or (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                     message_for_processing, user_id, session_id,
                     channel=channel,
                 )
@@ -2741,8 +2777,10 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                     return {"error": "Invalid approval token", "session_id": session_id}
                 message_for_processing = approved.get("request_text") or message_for_processing
 
-            lc = message_for_processing.lower().strip()
-            task_class = classify_query(message_for_processing)
+            # A new early return above this line must be listed in tests/test_forget_first.py (see the stream path).
+            _forgot = await _forget_first(message_for_processing, user_id, session_id, req_channel)
+            lc = "" if _forgot is not None else message_for_processing.lower().strip()
+            task_class = _turn_task_class(message_for_processing)
             if task_class == "research":
                 missing = missing_brief_fields(message_for_processing)
                 if missing:
@@ -2770,7 +2808,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                 await _save_chat_message(session_id, "assistant", capabilities_text, user_id=user_id)
                 return {"response": capabilities_text, "session_id": session_id}
 
-            use_intent_fast_path = _INTENT_FAST_PATH_ENABLED
+            use_intent_fast_path = _INTENT_FAST_PATH_ENABLED or _forgot is not None
             if task_class == "research":
                 # Keep research prompts on the evidence-producing flow.
                 use_intent_fast_path = False
@@ -2790,7 +2828,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                 _fp_res = None
                 try:
                     import fast_tiers as _fast_path
-                    _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
+                    _fp_res = _forgot or (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                         message_for_processing, user_id, session_id,
                         channel=req_channel,
                     )

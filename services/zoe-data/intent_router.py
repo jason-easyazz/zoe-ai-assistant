@@ -39,6 +39,7 @@ from typed_env import env_str, flag
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
 import people_service
+from forget_topic import KNOWN as _FORGET_KNOWN, TOLD as _FORGET_TOLD
 from conversation_context import device_climate_unit as _device_climate_unit, device_followup_slots as _device_followup_slots
 from conversation_context import may_ask_which as _may_ask_which, take_which as _take_which, ask_which as _ask_which
 
@@ -392,10 +393,10 @@ def _is_forget_command(text: str) -> bool:
 _FORGET_ENTITY_RE = re.compile(
     r"^(?:please\s+)?"
     r"(?:forget|delete|remove|erase|scrap)\s+"
-    r"(?:everything|all(?:\s+of\s+it)?|anything"
+    r"(?:(?:everything|all(?:\s+of\s+it)?|anything)" + _FORGET_TOLD + r"?"
     r"|what(?:ever)?\s+i(?:'?ve)?\s+(?:just\s+)?(?:told\s+you|said|mentioned)"
     r"|what\s+you\s+know|your\s+memories|the\s+memories)?\s*"
-    r"(?:you\s+know\s+)?about\s+"
+    + _FORGET_KNOWN + r"about\s+"
     r"(?P<entity>[A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*){0,2})"
     r"\s*[.!?]*\s*$",
     re.IGNORECASE,

@@ -242,6 +242,11 @@ def parse_stateless(text: str) -> Optional[Ask]:
     return None
 
 
+def is_forget_it(text: str) -> bool:
+    """"forget it" / "forget that" / "delete this note": words that mean the row the previous answer named, when it named one. Pure."""
+    return bool(_FORGET_IT_RE.match((text or "").strip()))
+
+
 def parse_stateful(text: str) -> Optional[Ask]:
     """The shapes that mean the row the previous answer named: "forget it", "that's wrong, it's X", "actually X". Only ever
     consulted on the turn right after an answer named a row. Pure."""
