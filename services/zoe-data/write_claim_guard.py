@@ -201,6 +201,9 @@ class _Lang:
     negated_objects: frozenset = frozenset()  # straight after the claim verb they negate the claim ("I've added NOTHING")
     content_openers: frozenset = frozenset()  # "a note THAT <clause>": what follows is what the note says
     content_kinds: frozenset = frozenset()
+    claim_deferrals: tuple = ()               # token tuples, longest first: closing a completed claim they make it a promise (``_deferred``)
+    deferral_objects: frozenset = frozenset() # "a note FOR later": the time is the thing's, not the writing's
+    detail_openers: frozenset = frozenset()   # "a note TO call her later"
     # What Zoe KNOWS as the object of a removal ("removed EVERYTHING ... ABOUT Quillon"): ``_removes_what_is_known``.
     universals: frozenset = frozenset()
     knowledge_heads: frozenset = frozenset()  # those that name it without a forget order ("all the lines about cats" may be a text's)
@@ -319,6 +322,8 @@ def _langs() -> tuple:
             home_request_verbs=words("home_request_verbs"),
             negations=words("negations"), contrast_words=words("contrast_words"), auxiliaries=words("auxiliaries"),
             negated_objects=words("negated_objects"), content_openers=words("content_openers"),
+            claim_deferrals=tuple(sorted((tuple(p.split()) for p in phrases("claim_deferrals")), key=len, reverse=True)),
+            deferral_objects=words("deferral_objects"), detail_openers=words("detail_openers"),
             content_kinds=frozenset(str(k) for k in (lex.get("content_kinds") or [])),
             universals=words("universals"), knowledge_heads=words("knowledge_heads"), abouts=words("abouts"), containers=words("containers"),
             forget_negators=words("forget_negators"), honest_pending=str(lex.get("honest_pending") or "").strip(),
@@ -343,9 +348,6 @@ class Claim:
     note_promise: bool = False
     # The kinds a COMPLETED clause claims ("I've made a note"): a capture that is only queued never backs these (``supported``).
     done_kinds: tuple = ()
-    # A removal read as a forget by its shape alone in a turn that ordered none ("I've removed everything about the party"), or by the
-    # turn alone ("forget the milk" -> "I've removed it"): any removal made this turn may be the one it reports.
-    inferred: bool = False
     # Set by ``_settled``: the honest line is the pending one, so nothing is known to have failed.
     pending: bool = False
 
@@ -474,7 +476,6 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         # milk to your list, but I'm not sure about eggs" and "… as you wanted" still claim the milk (review, #2004). Within the
         # clause a blocker counts by where it stands (``_blocked_at``).
         found: list = []            # (kinds, in_progress) for each claiming clause
-        inferred = False
         conditional = any(t in lang.conditionals for t in tokenize(text))
         # A standing promise needs the WHOLE unit free of what makes it a plan: a deferral ("later", "as soon as you say") or a
         # leading temporal clause ("After I've added milk, I'll set a reminder").
@@ -490,7 +491,10 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                              and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
                              and not (unit_toks and unit_toks[0] in lang.temporal_firsts))
         prev_claimed = False        # did the clause just before this one claim a write?
-        for offset, toks, temporal_tail, head in _clauses(text, lang):
+        clauses = _clauses(text, lang)
+        breaks = _breaks(text) if lang.claim_deferrals else frozenset()
+        for n, (offset, toks, temporal_tail, head) in enumerate(clauses):
+            after = clauses[n + 1][1] if n + 1 < len(clauses) else []
             if head and prev_claimed:
                 # A temporal tail that FOLLOWS a claim ("… after I've scheduled the physio") reports a second, completed write: its
                 # leading temporal word only orders the two, so it is not a blocker here and the tail's claim needs its own receipt.
@@ -507,7 +511,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                 phrase_kind = None      # "Consider it done - the lights are off.": a callable action with no tracked receipt, not a write claim
             if phrase_kind is not None:
                 # "…, got that noted." / "Consider it forgotten.": a whole phrase that says the write is done.
-                found.append(((() if phrase_kind == "any" else (phrase_kind,)), False))
+                found.append(((() if phrase_kind == "any" else (phrase_kind,)), _deferred(toks, phrase_at, offset, breaks, after, lang)))
                 prev_claimed = True
                 if phrase_kind != "any":
                     continue
@@ -548,8 +552,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         kinds = (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
                             else _named_kinds(padded, lang, tok)
                         if not kinds and p_action == "remove" and _removes_what_is_known(toks, i, padded, lang, forget_turn, removes_elsewhere):
-                            kinds = ("memory",)         # "I'll remove everything I had about Quillon"
-                            inferred = inferred or not (_truth(forget_turn) and _about_what_is_known(toks, i, lang))
+                            kinds = _known_removal_kinds(toks, i, lang)         # "I'll remove everything I had about Quillon"
                         if not kinds:
                             if any(_has_phrase(padded, o) for o in lang.other_targets):
                                 continue
@@ -611,8 +614,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     kinds = tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)
                                   and (k not in lang.forget_turn_only_targets or _truth(forget_asked) or _truth(forget_turn)))
                     if not kinds and _removes_what_is_known(toks, i, padded, lang, forget_turn, removes_elsewhere):
-                        kinds = ("memory",)
-                        inferred = inferred or not (_truth(forget_turn) and _about_what_is_known(toks, i, lang))
+                        kinds = _known_removal_kinds(toks, i, lang)
                 if not kinds:
                     if any(_has_phrase(padded, o) for o in lang.other_targets):
                         continue
@@ -624,7 +626,8 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         continue        # "The restaurant was booked solid": a past passive with no target noun claims no write
                     else:
                         kinds = () if verb_kind == "any" else (verb_kind,)
-                found.append((_coordinated_action_kinds(kinds, tok, action, toks, lang), progressive))
+                found.append((_coordinated_action_kinds(kinds, tok, action, toks, lang),
+                              progressive or _deferred(toks, i, offset, breaks, after, lang)))
                 prev_claimed = True
                 break                   # one claim per clause: its target nouns are already all in ``kinds``
         if found:
@@ -634,8 +637,17 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             # ANY in-progress clause defers the whole unit to the end of the turn (a reminder "I'm setting now" may land after the
             # sentence); judged then, every kind still needs its own receipt.
             return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found), note_promise=noted,
-                         done_kinds=tuple(k for k in ordered if any(k in kinds for kinds, p in found if not p)), inferred=inferred)
+                         done_kinds=tuple(k for k in ordered if any(k in kinds for kinds, p in found if not p)))
     return None
+
+
+def _breaks(text: str) -> frozenset:
+    """The word indexes that stand straight after a comma, semicolon, colon or dash."""
+    out, i = set(), 0
+    for part in re.split(r"[,;:\u2014\u2013]", text)[:-1]:
+        i += len(tokenize(part))
+        out.add(i)
+    return frozenset(out)
 
 
 def _blocker_spots(toks: list, lang: "_Lang") -> list:
@@ -702,6 +714,31 @@ def _removes_what_is_known(toks: list, i: int, padded: str, lang: "_Lang", forge
     if _about_what_is_known(toks, i, lang) and not _truth(removes_elsewhere):
         return True
     return _truth(forget_turn) and not any(_has_phrase(padded, o) for o in lang.other_targets)
+
+
+def _known_removal_kinds(toks: list, i: int, lang: "_Lang") -> tuple:
+    """"Everything ... about Quillon" is Zoe's memory (a forget); "I've removed it" on a forget order names nothing (``UNTARGETED``)."""
+    return ("memory",) if _about_what_is_known(toks, i, lang) else (UNTARGETED,)
+
+
+#: the claim kind of a removal that names no target; what backs it is its row in ``write_receipts.BACKED_BY``
+UNTARGETED = "removed"
+
+
+def _deferred(toks: list, i: int, offset: int, breaks: frozenset, after: list, lang: "_Lang") -> bool:
+    """A deferral closes the clause of the completed verb at ``toks[i]`` ("I've made a note of that, not yet", "... later", "... when I
+    can"): the write is put off, so it is a PROMISE. ``after``: the clause behind it ("when I can" is split off as one). Not a
+    deferral of the write: the end of a content clause ("a note that you'll call later"), a time the thing is FOR ("a note for
+    later"), and, with no break in front of it, the end of what a note is to say ("a note to call her later") - unless it says NOT."""
+    if tuple(after) in lang.claim_deferrals:
+        return _content_from(toks, i, lang) == len(toks)
+    k = next((len(toks) - len(d) for d in lang.claim_deferrals if len(d) < len(toks) - i and tuple(toks[-len(d):]) == d), 0)
+    if not k or k > _content_from(toks, i, lang) or toks[k - 1] in lang.deferral_objects:
+        return False
+    if offset + k in breaks or toks[k] in lang.contrast_words:
+        return True
+    nouns = {p.split()[-1] for kind in lang.content_kinds for p in lang.targets.get(kind, ())}
+    return not any(toks[j - 1] in nouns and toks[j] in lang.detail_openers for j in range(i + 2, k))
 
 
 def _coordinated_action_kinds(kinds: tuple, verb: str, action: str, toks: list, lang: "_Lang") -> tuple:
@@ -1212,15 +1249,12 @@ def _backed(claim: Claim, user_id: Optional[str], started: float, user_text: str
         # a retrospective "did you save that?" asks about COMMITTED writes: a capture merely queued for a turn (pending_capture) is a
         # promise about the future, never evidence of an earlier save
         def _has(kind=None):
-            rs = write_receipts.since(user_id, since, [kind] if kind else None, turn=turn)
-            return any(r.source != "pending_capture" and (kind or r.kind not in write_receipts.NOT_A_WRITE) for r in rs)
+            rs = write_receipts.since(user_id, since, (kind or "any",), turn=turn)
+            return any(r.source != "pending_capture" for r in rs)
 
         return _has() if not kinds else all(_has(kind) for kind in kinds)
     if not kinds:
         return write_receipts.has(user_id, since, turn=turn)
-    if claim.inferred and kinds == ("forget",) and any(r.kind == "forget" or r.kind.endswith("_removed")
-                                                       for r in write_receipts.since(user_id, since, turn=turn)):
-        return True
     return all(any(queued or kind not in claim.done_kinds or r.source != "pending_capture"
                    for r in write_receipts.since(user_id, since, (kind,), turn=turn)) for kind in kinds)
 
@@ -1247,7 +1281,7 @@ def _settled(claim: Claim, user_id: Optional[str], started: float, user_text: st
     lang = _lang_of(claim)
     if lang is None:
         return claim
-    if claim.kinds == ("forget",):
+    if set(claim.kinds) <= {"forget", UNTARGETED} and claim.kinds:
         line = (lang.honest_recap or {}).get("forget") if is_recap_question(user_text) else ""
         return replace(claim, honest=line) if line else claim
     if not lang.honest_pending or is_recap_question(user_text) or not _capture_queued(user_id, started):
@@ -1344,7 +1378,7 @@ def _log_only(claim: Claim) -> bool:
 
 def _bases(kinds) -> frozenset:
     """The AREA of each receipt kind ("calendar_changed" -> "calendar", "forget" -> "memory")."""
-    return frozenset("memory" if k == "forget" else k.split("_")[0] for k in kinds)
+    return frozenset("memory" if k in ("forget", UNTARGETED) else k.split("_")[0] for k in kinds)
 
 
 def requested_kinds(user_text: str) -> frozenset:

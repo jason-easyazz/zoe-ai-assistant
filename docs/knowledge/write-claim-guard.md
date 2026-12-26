@@ -256,8 +256,15 @@ removed.
   object of a removal is a forget claim on any turn (`_about_what_is_known`, not "... from the draft"); on a turn that orders a forget
   (`turn_forget.is_forget_instruction`, or the lexicon's own reading, `_forget_ordered`) so is any removal naming no other store. A
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
-  Zoe cannot confirm one, never that nothing was forgotten. A removal recognised by the turn or the shape alone may also stand on another removal made that turn (`Claim.inferred`). About an earlier
+  Zoe cannot confirm one, never that nothing was forgotten. About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
+* **One evidence table** (`write_receipts.BACKED_BY`): claim kind -> the receipt kinds that back it, read by every lookup. Each kind
+  stands on itself; calendar / reminder and note / memory are one act under two names. "I've removed everything I had noted about
+  <name>" stands on a `forget` only. A removal that names no target after a forget order ("forget the milk" -> "I've removed it") is
+  the kind `removed`: any removal or forget backs it, a write never does.
+* **A deferral that closes the claim's clause makes it a promise** (`_deferred`, `claim_deferrals`): "I've made a note of that, not
+  yet" / "... later" / "... when I can" is held to the end of the turn and a queued capture backs it. A time inside what the note
+  says ("that you'll call later", "to call her later") or that the thing is for ("for later") defers nothing.
 * **Paths.** Every brain turn passes `brain_streaming` / `brain_oneshot`; `expert_dispatch._run_expert` (the recall expert) calls the core
   lane itself and guards its own answer. `tests/test_write_claim_truth_gaps.py` drives them and pins who may call a raw lane.
 * **Not covered.** False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays

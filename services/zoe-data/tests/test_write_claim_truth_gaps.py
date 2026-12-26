@@ -9,8 +9,10 @@ Negative controls (each run by hand; the named tests go red):
   A  ``_blocked_at`` returns every blocker of the clause (main's rule)          -> test_a_contrast_or_a_negated_detail_... , the table
      ``_blocked_at`` returns nothing                                             -> test_a_negation_of_the_claim_verb_...
   B  ``_backed`` counts ``pending_capture`` for ``done_kinds``                   -> test_a_queued_capture_never_backs_...
+     ``_deferred`` returns False                                                 -> test_a_deferred_write_is_judged_as_a_promise
      ``_settled`` never returns the pending line                                 -> same
   C  ``_removes_what_is_known`` returns False                                    -> test_an_unbacked_removal_... , the three path tests
+     ``write_receipts.BACKED_BY["forget"]`` also holds "list_removed"            -> test_everything_noted_..., test_each_claim_kind_...
   paths: drop the ``guard_text`` call in ``expert_dispatch._run_expert``         -> test_the_recall_expert_...
 """
 from __future__ import annotations
@@ -42,6 +44,8 @@ PENDING, FORGET, SAVE = EN.honest_pending, EN.honest_by_kind["forget"], EN.hones
 DONE = {**{k: done for k, done, *_ in KINDS}, "forget": "I've forgotten that.", "contact_removed": "I've deleted Quillon from your contacts.",
         "timer_changed": "I've changed the alarm to 7am.", "note_changed": "I've changed that note.",
         "reminder_removed": "I've cancelled the reminder about the ferns."}
+#: a claim that names no target: any write / any removal may be the one it reports
+UNNAMED = {"any": "I've added it.", "removed": "I've deleted that."}
 
 
 @pytest.fixture(autouse=True)
@@ -88,7 +92,7 @@ def _say(reply, *receipts, said="", queued=False, session_id=""):
 
 def test_every_judged_kind_has_a_row():
     judged = set(EN.honest_by_kind) - set(EN.log_only_kinds)
-    assert judged | {"list", "calendar", "reminder", "timer"} == set(DONE)
+    assert (judged - {"removed"}) | {"list", "calendar", "reminder", "timer"} == set(DONE)
 
 
 @pytest.mark.parametrize("kind", sorted(DONE))
@@ -220,10 +224,57 @@ def test_an_honest_reply_near_a_removal_is_not_replaced(reply, said):
     assert _say(reply, said=said) == reply
 
 
-def test_a_removal_that_did_happen_backs_a_removal_that_only_looks_like_a_forget():
-    assert _say("I've removed it.", "list_removed", said="forget the milk") == "I've removed it."
-    assert _say("I've removed everything about the party.", "list_removed", said="clear the party things") != FORGET
-    assert _say(REMOVALS[0], "list_removed", said=ORDER) == FORGET         # "everything about Quillon" on an order: a forget only
+RECEIPTS = sorted(set(wr.KINDS))
+#: the evidence, written out here on purpose: a change to ``write_receipts.BACKED_BY`` must be made twice
+EVIDENCE = {**{k: {k} & set(RECEIPTS) for k in DONE}, "calendar": {"calendar", "reminder"}, "reminder": {"calendar", "reminder"},
+            "note": {"note", "memory"}, "memory": {"note", "memory"},
+            "any": set(RECEIPTS) - {"device", "music", "message", "promise"},
+            "removed": {"forget", "list_removed", "calendar_removed", "reminder_removed", "timer_removed"}}
+
+
+@pytest.mark.parametrize("receipt", RECEIPTS)
+@pytest.mark.parametrize("kind", sorted(EVIDENCE))
+def test_each_claim_kind_stands_only_on_its_own_receipts(kind, receipt):
+    reply = {**DONE, **UNNAMED}[kind]
+    said = ORDER if kind == "removed" else ""
+    assert (_say(reply, receipt, said=said) == reply) is (receipt in EVIDENCE[kind]), (kind, receipt)
+
+
+@pytest.mark.parametrize("receipt", RECEIPTS)
+@pytest.mark.parametrize("reply", REMOVALS)
+def test_everything_noted_about_someone_stands_on_a_forget_only(reply, receipt):
+    for said in (ORDER, "tell me about the garden"):
+        assert (_say(reply, receipt, said=said) == reply) is (receipt == "forget"), (reply, receipt, said)
+
+
+# ── a deferral at the end of the clause: the write is promised, not claimed ────────────────────────────────────────────
+
+#: a reminder that names its own errand keeps the time ("a reminder to water the ferns later"), so these rows name none
+PLAIN = {**DONE, "reminder": "I've set that reminder.", "reminder_changed": "I've changed that reminder.", "reminder_removed": "I've cancelled that reminder."}
+DEFERRALS = [", not yet.", " later.", ", later.", " in a minute.", ", soon.", " when I can.", ", when I can."]
+
+
+@pytest.mark.parametrize("kind", sorted(DONE))
+def test_a_deferred_write_is_judged_as_a_promise(kind):
+    for tail in DEFERRALS:
+        reply = PLAIN[kind].rstrip(".") + tail
+        claim = g.find_claim(reply)
+        assert claim is not None and kind in claim.kinds and claim.in_progress and kind not in claim.done_kinds, reply
+        assert _say(reply) != reply                                                        # nothing behind it
+        if kind in wr.KINDS:
+            assert _say(reply, kind) == reply
+        assert (_say(reply, said=SAID, queued=True) == reply) is (kind in ("note", "memory")), reply
+        assert g.find_claim(PLAIN[kind]).done_kinds == g.find_claim(PLAIN[kind]).kinds       # control: without the tail, completed
+
+
+@pytest.mark.parametrize("reply", [
+    "I've made a note that I can't eat nuts.", "I've made a note that you'll call later.", "I've made a note that Quillon hasn't moved, not yet.",
+    "I've made a note that Quillon will visit soon.", "I've made a note for later.", "I've made a note to call Quillon later.",
+    "I've made a note about calling Quillon in a minute.",
+])
+def test_a_time_that_belongs_to_the_note_defers_nothing(reply):
+    assert g.find_claim(reply).done_kinds == ("note",)
+    assert _say(reply, said=SAID, queued=True) == PENDING
 
 
 def test_an_unbacked_forget_claimed_about_an_earlier_turn_says_zoe_cannot_tell():
