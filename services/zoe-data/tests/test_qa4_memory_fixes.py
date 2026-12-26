@@ -187,7 +187,7 @@ def _guard(reply, user_text):
 
 def test_forget_request_gets_the_forget_honest_line_not_the_save_one():
     out = _guard("Done, I've made a note of that.", "forget what I told you about my mum's heart")
-    assert "haven't forgotten anything yet" in out and "save" not in out
+    assert "can't confirm that anything was forgotten" in out and "save" not in out
     # negative control: the same claim on an ordinary remember turn keeps the save line
     assert "manage to save that" in _guard("Done, I've made a note of that.", "remember my mum's birthday is in May")
 

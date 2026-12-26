@@ -23,7 +23,7 @@ _EN = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))["en"]
 #: what Zoe must say, written out: an expectation read from the guard's own lexicon would follow any mistake made there
 HONEST_NOTE = "I didn't manage to save that; want me to try again?"
 HONEST_LIST = "I didn't manage to add that; want me to try again?"
-HONEST_FORGET = "I haven't forgotten anything yet. Tell me what to forget, like \"forget what I said about the holiday\", and I'll do it."
+HONEST_FORGET = "I can't confirm that anything was forgotten. Tell me what to forget and I'll do it."
 QUIET = "I'm here, and I'm listening."
 
 

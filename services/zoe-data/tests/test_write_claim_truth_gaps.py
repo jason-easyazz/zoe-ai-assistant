@@ -195,6 +195,12 @@ def test_an_unbacked_removal_is_replaced_and_a_receipted_one_is_kept(reply):
         assert _say(reply, said="tell me about the garden") == reply                          # names nothing of hers: not judged
 
 
+def test_the_forget_line_is_true_even_when_a_forget_left_no_receipt():
+    """A forget whose ledger write failed can remove rows and record nothing, so the line may not say that nothing was forgotten."""
+    assert FORGET == "I can't confirm that anything was forgotten. Tell me what to forget and I'll do it."
+    assert g.find_claim(FORGET) is None and "haven't" not in FORGET and "nothing" not in FORGET
+
+
 def test_a_save_claimed_on_a_forget_order_gets_the_forget_line():
     assert _say("Done, I've made a note of that.", said=ORDER) == FORGET
 
@@ -221,7 +227,7 @@ def test_a_removal_that_did_happen_backs_a_removal_that_only_looks_like_a_forget
 
 
 def test_an_unbacked_forget_claimed_about_an_earlier_turn_says_zoe_cannot_tell():
-    """Receipts reach back half an hour: "I haven't forgotten anything yet" could itself be false about yesterday."""
+    """Receipts reach back half an hour, so about yesterday Zoe says she cannot tell."""
     said = "did you forget what I said about Quillon"
     assert _say("Yes, I've forgotten that.", said=said) == EN.honest_recap["forget"]
     assert _say("Yes, I've forgotten that.", "forget", said=said) == "Yes, I've forgotten that."

@@ -31,7 +31,7 @@ UID = "member-test"
 SID = "session-test"
 HONEST = "I didn't manage to add that; want me to try again?"
 CANT_MOVE = "I haven't changed your calendar - I can't move or change events yet."
-FORGET = "I haven't forgotten anything yet."
+FORGET = "I can't confirm that anything was forgotten."
 DEVICE = "I didn't manage to switch that, so nothing's changed. Want me to try again?"
 
 

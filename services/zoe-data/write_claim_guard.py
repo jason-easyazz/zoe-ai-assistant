@@ -1595,7 +1595,7 @@ _FORGET_CLAIM_KINDS = frozenset({"memory", "note", "forget"})
 
 def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     """The user ASKED to forget something and the reply claimed a memory write ("Done, I've noted that"): the honest line is the FORGET
-    one ("I haven't forgotten anything yet"), never "I didn't manage to save that" - which describes a save nobody asked for and
+    one ("I can't confirm that anything was forgotten": a forget can remove rows and leave no receipt), never "I didn't manage to save that" - which describes a save nobody asked for and
     contradicts the next turn (QA round 4). Only a claim of memory / note / forget kinds, only on a forget request."""
     try:
         if not claim.kinds or not set(claim.kinds) <= _FORGET_CLAIM_KINDS or claim.kinds == ("forget",):

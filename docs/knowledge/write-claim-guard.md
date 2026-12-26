@@ -255,7 +255,8 @@ removed.
 * **A removal claim needs a `forget` receipt** (`memory_forgotten.add`, `memory_retire`). "Everything / what ... about <name>" as the
   object of a removal is a forget claim on any turn (`_about_what_is_known`, not "... from the draft"); on a turn that orders a forget
   (`turn_forget.is_forget_instruction`, or the lexicon's own reading, `_forget_ordered`) so is any removal naming no other store. A
-  removal recognised by the turn or the shape alone may also stand on another removal made that turn (`Claim.inferred`). About an earlier
+  forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
+  Zoe cannot confirm one, never that nothing was forgotten. A removal recognised by the turn or the shape alone may also stand on another removal made that turn (`Claim.inferred`). About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
 * **Paths.** Every brain turn passes `brain_streaming` / `brain_oneshot`; `expert_dispatch._run_expert` (the recall expert) calls the core
   lane itself and guards its own answer. `tests/test_write_claim_truth_gaps.py` drives them and pins who may call a raw lane.
