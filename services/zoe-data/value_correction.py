@@ -30,6 +30,7 @@ import asyncio
 import memory_actor
 import logging
 import re
+import time
 from typing import NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
@@ -1420,6 +1421,15 @@ def _uid(user_id) -> str:
         return ""
 
 
+#: ``time.monotonic()`` of the member's latest clear, whatever it dropped: "did a forget clear this memory since T?" (``_forget_ran``)
+_CLEARED: dict = {}
+
+
+def _note_clear(uid: str) -> None:
+    if uid:
+        _CLEARED[uid] = time.monotonic()
+
+
 def _drop_all(uid: str) -> int:
     try:
         return len(_REMEMBERED.pop(uid, None) or ()) if uid else 0
@@ -1429,6 +1439,7 @@ def _drop_all(uid: str) -> int:
 
 def forget_user(user_id) -> int:
     """The member erase: every remembered correction of the member. Returns the entries dropped. Never raises."""
+    _note_clear(_uid(user_id))
     return _drop_all(_uid(user_id))
 
 
@@ -1438,6 +1449,7 @@ def forget_matching(user_id, matches) -> int:
     (``subject_forms``, the one normaliser all forget paths share). An entry the matcher cannot judge is dropped, and a matcher that
     cannot be used at all drops every entry of the member (over-forget). Returns the entries dropped. Never raises."""
     uid = _uid(user_id)
+    _note_clear(uid)
     try:
         entries = list(_REMEMBERED.get(uid) or ()) if uid else []
         if not entries:
@@ -1547,6 +1559,7 @@ def forget_in_texts(user_id, texts) -> int:
     remembered correction whose SUBJECT those words name, in any form the correction machinery accepts (``_names_subject``).
     Texts that cannot be read drop every entry of the member (over-forget). Never raises."""
     uid = _uid(user_id)
+    _note_clear(uid)
     try:
         entries = list(_REMEMBERED.get(uid) or ()) if uid else []
         if not entries:
@@ -1581,6 +1594,7 @@ def forget_turns(user_id, turn_ids) -> int:
     (``Correction.turn``, the turn's content id - ``turn_id_of``). An entry with no recorded turn cannot be ruled out, so with any
     turn retracted it is dropped too (over-forget). Ids that cannot be read drop every entry of the member. Never raises."""
     uid = _uid(user_id)
+    _note_clear(uid)
     try:
         if isinstance(turn_ids, (str, bytes)):
             turn_ids = [turn_ids]
@@ -1674,6 +1688,19 @@ async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
         elif kind == "person" and eid and eid not in people:
             return "other_person"
     return ""
+
+
+def _queued_at(user_id: str) -> float:
+    """``time.monotonic()`` when this correction's work was QUEUED (as ``_registry_snapshot``); now for a direct call. Never raises."""
+    try:
+        import user_erase_gate
+
+        queued = user_erase_gate.scheduled_snapshot(user_id)
+        if queued is not None and queued[1] is not None:
+            return queued[1]
+    except Exception:  # noqa: BLE001
+        pass
+    return time.monotonic()
 
 
 def _registry_snapshot(user_id: str) -> tuple:
@@ -1810,6 +1837,22 @@ def _plain_subjects(texts: list, subject: str) -> int:
     return max(len(rels), len(surnames), len(ages), 1)
 
 
+def _forget_ran(user_id: str, snap: tuple, since: float) -> bool:
+    """Read LIVE, at the moment of the write: has any forget of the member cleared this memory since ``since``, or moved an erase epoch past
+    ``snap`` (``_registry_snapshot``), or is a whole-member erase running? ``snap`` is never compared with a second snapshot: inside a
+    post-turn task both hold the value captured when it was queued. Sync, as every clear is: a forget that has not cleared yet clears what
+    is written after this answer. Cannot tell = yes (the cost is one possible stale near-duplicate)."""
+    try:
+        import memory_value_registry as reg
+
+        uid = _uid(user_id)
+        part, gen = snap
+        return (part is None or gen is None or _CLEARED.get(uid, float("-inf")) >= since or reg.partial_epoch(uid) != part
+                or reg._member_erased_since(uid, gen))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _strict_done(user_id: str, session_id: Optional[str], corr: Correction, user_message: str, earlier: Optional[list]) -> None:
     """What a #3166 (``strict``) correction leaves behind once an edit has gone through, and never before: main's shapes' own side
     effects, each about this person's this phrase only. No registry record: that holds ages, and these are never one. Never awaits."""
@@ -1840,6 +1883,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
     if corr is None:
         return 0
     _reg_snap = _registry_snapshot(user_id)       # before the rows are read: an erase from here on drops the shadow record
+    _since = _queued_at(user_id)
     try:
         from correction_apply import SOURCE, _is_unidentified, note_correction
 
@@ -1967,7 +2011,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 source_excerpt=excerpt, anchor_text=excerpt, session_id=session_id,
                 **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting)
             if ref is not None:
-                if corr.strict and not done and _registry_snapshot(user_id) == _reg_snap:      # not after a forget that ran meanwhile
+                if corr.strict and not done and not _forget_ran(user_id, _reg_snap, _since):      # nothing awaited from here to its last write
                     _strict_done(user_id, session_id, corr, user_message, earlier)
                 done += 1
                 tied.append(getattr(ref, "id", None))

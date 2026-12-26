@@ -22,6 +22,7 @@ import own_words
 import person_extractor
 import value_correction as vc
 from routers.memories import _build_memory_prompt_packet
+from test_erase_outruns_digest import _Audit
 from test_memory_implicit_supersede import UID, _flag, _patch_llm, _svc
 
 pytestmark = pytest.mark.ci_safe
@@ -685,6 +686,125 @@ def test_a_forget_that_ran_during_the_edit_leaves_nothing_remembered(store, effe
         return ref
     monkeypatch.setattr(svc, "review", review)
     assert _apply(svc, T2) == 1 and effects == [] and not vc._REMEMBERED
+
+
+def _edit_held_while(svc, monkeypatch, forget, *, early=False):
+    """T2 captured as chat queues it (``user_erase_gate.scheduled_at_call``), its edit held where ``review`` waits after giving up the memory
+    lock; ``forget(let_go)`` runs there (``early``: between the queueing and the start). Returns the rows edited."""
+    import correction_apply as ca
+    import memory_extractor
+    import open_loop_lifecycle
+    import user_erase_gate as gate
+
+    async def recent(*_a, **_k):
+        return [T1]
+    monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
+    monkeypatch.setattr(ca, "_PENDING", {})
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    svc._audit_collection = lambda: _Audit()                             # what a real member erase needs of this fake store
+    col = svc._collection()
+    col.delete = lambda ids: [col.rows.pop(i, None) for i in ids]
+    _seed(svc, ACC)
+
+    @gate.scheduled_at_call("user_id")
+    async def capture(text, user_id):
+        return await vc.apply(text, user_id, "s2", svc=svc, own=text)
+
+    async def go():
+        reached, let_go = asyncio.Event(), asyncio.Event()
+
+        async def loops(*_a, **_k):
+            reached.set()
+            await let_go.wait()
+        monkeypatch.setattr(open_loop_lifecycle, "resolve_for_supersede", loops)
+        queued = capture(T2, UID)
+        if early:
+            let_go.set()
+            await forget(let_go, None)
+            return await queued
+        task = asyncio.ensure_future(queued)
+        await asyncio.wait_for(reached.wait(), 10)
+        await asyncio.wait_for(forget(let_go, task), 30)
+        let_go.set()
+        return await asyncio.wait_for(task, 10)
+    return asyncio.run(go())
+
+
+def _left():
+    import correction_apply as ca
+
+    return bool(vc._REMEMBERED), bool(ca._PENDING)
+
+
+@pytest.mark.parametrize("which", ["member", "member-just-begun", "member-still-running", "name", "name-before-its-registry-step", "words"])
+def test_a_real_forget_during_the_edit_of_a_queued_capture_leaves_nothing(store, monkeypatch, which):
+    import memory_forget_cascade as cascade
+
+    svc, _col = store
+
+    async def forget(let_go, task):
+        if which == "member":
+            await svc.delete_user(UID, actor="test", reason="synthetic erase")
+        elif which == "member-just-begun":                               # before its clear: that would miss the note
+            import restraint
+
+            async def begun(_uid):
+                let_go.set()
+                await task
+                assert _left() == (False, False)
+            monkeypatch.setattr(restraint, "erase_user", begun)
+            await svc.delete_user(UID, actor="test", reason="synthetic erase")
+        elif which == "member-still-running":                            # its clear is done, the erase is not
+            real = svc._run_sync
+
+            async def last(fn, *a):
+                if fn == svc._list_ids_for_user:
+                    let_go.set()
+                    await task
+                return await real(fn, *a)
+            monkeypatch.setattr(svc, "_run_sync", last)
+            await svc.delete_user(UID, actor="test", reason="synthetic erase")
+        elif which == "words":
+            vc.forget_in_texts(UID, [T2])
+        else:
+            step = cascade._step
+
+            async def held(label, *a, **k):
+                if label == "database" and which != "name":              # the name's clear is done, no erase epoch has moved yet
+                    let_go.set()
+                    await task
+                return await step(label, *a, **k)
+            monkeypatch.setattr(cascade, "_step", held)
+            await cascade.cascade_forget(UID, "Lumessa")
+    assert _edit_held_while(svc, monkeypatch, forget) == 1
+    assert _left() == (False, False)
+
+
+@pytest.mark.parametrize("which", ["registry", "words"])
+def test_a_forget_between_the_queueing_and_the_start_leaves_nothing(store, monkeypatch, which):
+    import memory_value_registry as reg
+
+    async def forget(*_a):
+        reg._partial_bump(UID) if which == "registry" else vc.forget_in_texts(UID, [T1])
+    assert _edit_held_while(store[0], monkeypatch, forget, early=True) == 1
+    assert _left() == (False, False)
+
+
+def test_control_no_forget_or_another_members_is_remembered_and_noted(store, monkeypatch):
+    async def forget(*_a):
+        vc.forget_user("somebody-else")
+    assert _edit_held_while(store[0], monkeypatch, forget) == 1
+    assert _left() == (True, True)
+
+
+def test_a_member_erase_just_after_the_edit_clears_what_was_remembered(store, monkeypatch):
+    svc, _col = store
+
+    async def nothing(*_a):
+        return None
+    assert _edit_held_while(svc, monkeypatch, nothing) == 1 and _left() == (True, True)
+    asyncio.run(svc.delete_user(UID, actor="test", reason="synthetic erase"))
+    assert _left() == (False, True)                                      # the note: no forget clears it (30 minutes, in process), as main's
 
 
 # ── every side effect an edit has, main's shapes beside the new ones (the table in the PR) ────────────────────────
