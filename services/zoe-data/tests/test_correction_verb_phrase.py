@@ -574,13 +574,14 @@ MIX = "actually I mixed that up, "
 AGE, AGE_BACK = "actually Abbot is six, not eight", "actually Abbot is eight, not nine"
 ALPACAS = MIX + "Abbot looks after six alpacas, not eight"
 UTE_ROW = "Rolf's ute is turquoise"
+AUS, TO_CAN, TO_CAN_OLD = "Rolf is Australian", MIX + "Rolf is Canadian, not Australian", "actually Rolf is Canadian, not Australian"
 
 
 def _say_all(svc, rows, said):
     """Each correction through the real ``apply``, over rows it can edit (a new shape is remembered only with an edit)."""
     _seed(svc, *rows)
     for turn in said:
-        assert _apply(svc, turn) == 1, turn
+        assert _apply(svc, turn) >= 1, turn            # an older shape may take a second row: it reads "was" as "is"
 
 
 @pytest.mark.parametrize("rows,said,stale", [
@@ -599,7 +600,19 @@ def _say_all(svc, rows, said):
     ([UTE_ROW, "Rolf's boat is purple"], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf's boat is turquoise, not purple"], UTE_ROW),
     ([UTE_ROW, "Rolf is painting the purple"], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf is painting the turquoise, not purple"], UTE_ROW),
     ([UTE_ROW, "Rolf's ute was purple"], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf's ute was turquoise, not purple"], UTE_ROW),
-], ids=["old-new", "new-new-noun", "new-new-verb", "new-new-time", "new-old", "possessive-other-thing", "possessive-verb", "possessive-past"])
+    # ... and the other way round, the older shape in the past: its reader keeps no tense, the undo still asks for it
+    ([UTE_ROW, "Rolf's ute was purple"], [CP, "actually Rolf's ute was turquoise, not purple"], UTE_ROW),
+    # "Rolf is ...", both kinds: another thing he is (a shape, an age), and the same thing in the past
+    ([AUS, "Rolf is short"], [TO_CAN, "actually Rolf is tall, not short"], AUS),
+    ([AUS, "Rolf is six"], [TO_CAN, "actually Rolf is eight, not six"], AUS),
+    ([AUS, "Rolf is short"], [TO_CAN_OLD, MIX + "Rolf is tall, not short"], AUS),
+    ([AUS, "Rolf was Canadian"], [TO_CAN, "actually Rolf was Australian, not Canadian"], AUS),
+    ([AUS, "Rolf was Canadian"], [TO_CAN_OLD, MIX + "Rolf was Australian, not Canadian"], AUS),
+    # "Rolf is ..." never answers for "Rolf's ute is ..." or for another verb
+    ([UTE_ROW, "Rolf is purple"], [CP, "actually Rolf is turquoise, not purple"], UTE_ROW),
+    ([UTE_ROW, "Rolf is painting the purple"], [MIX + "Rolf's ute is purple, not turquoise", MIX + "Rolf is painting the turquoise, not purple"], UTE_ROW),
+], ids=["old-new", "new-new-noun", "new-new-verb", "new-new-time", "new-old", "possessive-other-thing", "possessive-verb", "possessive-past",
+        "possessive-past-old", "is-other-old", "is-age-old", "is-other-new", "is-past-old", "is-past-new", "is-not-his-thing", "verb-not-his-thing"])
 def test_a_correction_of_another_phrase_never_undoes_a_remembered_one(store, rows, said, stale):
     svc, _col = store
     _say_all(svc, rows, said[:1])
@@ -616,6 +629,11 @@ def test_a_correction_of_another_phrase_never_undoes_a_remembered_one(store, row
     ([UTE_ROW], [CP, "actually Rolf's ute is turquoise, not purple"], UTE_ROW, "Rolf's ute is purple"),     # the older shape says the same phrase
     ([UTE_ROW], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf's ute is turquoise, not purple"], UTE_ROW, "Rolf's ute is purple"),
     (["Abbot is eight"], [AGE, "actually Abbot is eight, not six"], "Abbot is eight", "Abbot is six"),      # main's own keying
+    ([AUS], [TO_CAN, "actually Rolf is Australian, not Canadian"], AUS, "Rolf is Canadian"),                 # "is", new then older
+    ([AUS], [TO_CAN_OLD, MIX + "Rolf is Australian, not Canadian"], AUS, "Rolf is Canadian"),                 # ... older then new
+    # back again, then another thing he is: that one does not hide the undo
+    ([AUS, "Rolf is short"], [TO_CAN, "actually Rolf is Australian, not Canadian", MIX + "Rolf is tall, not short"], AUS, "Rolf is Canadian"),
+    ([AUS], [TO_CAN, "actually Rolf is Finnish, not Canadian", MIX + "Rolf is Australian, not Finnish"], AUS, "Rolf is Finnish"),
 ])
 def test_correcting_the_same_phrase_back_still_undoes_it(store, rows, said, now, stale):
     svc, _col = store

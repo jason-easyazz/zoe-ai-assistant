@@ -1076,13 +1076,29 @@ def _subject_key(subject: str) -> str:
 
 def _said_again(corr: Correction, later: Correction) -> bool:
     """Is ``later`` a correction of the same thing as the remembered ``corr``, so it may undo it? Two older shapes: the same subject, as
-    always. Two #3166 (``strict``) ones: the same subject AND phrase (verb phrase with its time, counted noun). One of each: only the
-    possessive both can say ("Rolf's ute is ..."), of the same person's same thing. Pure."""
+    always. With a #3166 (``strict``) one: the same subject AND phrase (verb phrase with its time, counted noun), and a value in common -
+    "Rolf is tall" says nothing about "Rolf is Canadian". One of each kind: only the "is" phrase both can say ("Rolf is ...",
+    "Rolf's ute is ..."), now and not in the past (``_said_lead``). Pure."""
     if _subject_key(corr.subject) != _subject_key(later.subject):
         return False
-    if corr.strict != later.strict:
-        return owner_noun(corr.subject) is not None and (corr if corr.strict else later).lead == _lead_key(["is"])
-    return not corr.strict or corr.lead == later.lead and _fold_noun(corr.noun or "") == _fold_noun(later.noun or "")
+    if not corr.strict and not later.strict:
+        return True
+    if corr.lead != later.lead or _fold_noun(corr.noun or "") != _fold_noun(later.noun or ""):
+        return False
+    if corr.strict != later.strict and corr.lead != _lead_key(["is"]):
+        return False
+    return any(_same_value(a, b) for a in (corr.old, corr.new) for b in (later.old, later.new))
+
+
+def _said_lead(corr: Correction, turn_text: str) -> Optional[tuple]:
+    """The verb phrase (``_lead_key``: time + stems) an older-shape correction said before its value - its own reader keeps none, and
+    reads "was" as it reads "is". None when it cannot be told. Pure; never raises."""
+    try:
+        tail = turn_text[_subject_re(corr.subject).search(turn_text).end():]
+        at = re.search(rf"(?<![A-Za-z0-9'’]){re.escape(corr.new)}(?![A-Za-z0-9'’])", tail, re.IGNORECASE)
+        return _lead_key([t.group(0).lower().replace("’", "'") for t in _TOKEN_RE.finditer(tail[:at.start()])])
+    except Exception:  # noqa: BLE001 - it only decides an undo between the two kinds
+        return None
 
 
 def _same_value(a: Optional[str], b: Optional[str]) -> bool:
@@ -1113,7 +1129,7 @@ def _remember(user_id: str, corr: Correction, turn_text: Optional[str] = None) -
     if not uid:
         return                      # a RESTATEMENT (old None) is remembered too: see superseded_by_correction
     if turn_text is not None:
-        corr = corr._replace(turn=turn_id_of(uid, turn_text))
+        corr = corr._replace(turn=turn_id_of(uid, turn_text), **({} if corr.strict else {"lead": _said_lead(corr, turn_text)}))
     now = time.time()
     keep = [(t, c) for t, c in _REMEMBERED.get(uid, []) if now - t <= REMEMBER_S]
     keep.append((now, corr))
