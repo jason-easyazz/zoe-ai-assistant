@@ -633,12 +633,21 @@ def test_no_known_relation_is_in_the_deny_set():
     assert len(known) > 20 and not {*known, *UNLISTED} & cor.NOT_A_RELATION
 
 
-def test_an_age_that_was_corrected_is_not_a_second_person(store, log):
+@pytest.mark.parametrize("was,edited", [("superseded", True), ("approved", False)])                  # two ages that both stand: two people
+def test_an_age_that_was_corrected_is_not_a_second_person(store, log, was, edited):
     svc, col = store
-    _put(col, "Kevin sells beetroot", "approved")
-    _put(col, "Kevin is 41", "approved")
-    _put(col, "Kevin is 40", "superseded")
-    assert _apply(svc, KEV) == 1 and _why(log) == []
+    for text, status in ((MARKET, "approved"), ("Kevin is 41", "approved"), ("Kevin is 40", was)):
+        _put(col, text, status)
+    assert _apply(svc, KEV) == int(edited) and (MARKET in _approved(col)) is not edited and _why(log) == ([] if edited else ["two_people"])
+
+
+def test_control_a_superseded_age_counted_as_a_person_would_stop_the_edit(monkeypatch, store, log):
+    svc, col = store
+    for text, status in ((MARKET, "approved"), ("Kevin is 41", "approved"), ("Kevin is 40", "superseded")):
+        _put(col, text, status)
+    real = cor._decision
+    monkeypatch.setattr(cor, "_decision", lambda corr, ev: real(corr, ev._replace(approved=ev.approved + ev.others)))
+    assert _apply(svc, KEV) == 0 and MARKET in _approved(col) and _why(log) == ["two_people"]
 
 
 @pytest.mark.parametrize("status", FLOOR)
@@ -730,6 +739,15 @@ def test_a_stop_of_the_new_row_leaves_value_corrections_edit_alone(store, log):
     _seed(svc, "Kevin: sells beetroot", MARKET, "User's uncle Kevin likes tea")
     assert _apply(svc, KEV) == 1 and MARKET in _approved(col) and "Kevin: sells pumpkins" in _approved(col)
     assert _why(log) == []
+
+
+@pytest.mark.parametrize("opens,edited", [("Kevin", False), ("Kevin:", False), ("User's nephew Kevin", False), ("My uncle Kevin", False), ("User's grandad Kevin", True)])
+def test_a_row_both_leave_alone_is_not_taken_without_an_unlisted_relation(store, log, opens, edited):
+    """"... beetroot - fresh": the row test here allows it, ``value_correction`` does not. Only the slot keeps such a row out."""
+    svc, col = store
+    row = f"{opens} sells beetroot - fresh"
+    _put(col, row, "approved")
+    assert _apply(svc, KEV) == int(edited) and _approved(col) == [row.replace("beetroot", "pumpkins") if edited else row] and _why(log) == []
 
 
 def test_an_earlier_turn_still_in_flight_stores_the_new_value_in_such_a_row(monkeypatch, store):
