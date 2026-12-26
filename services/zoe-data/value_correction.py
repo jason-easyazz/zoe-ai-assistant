@@ -9,7 +9,9 @@ SAME session. This is the always-on, post-turn tier of the same machinery (it re
 
 * ``statement(text)`` -> ``Correction(subject, new, old)`` for "Oliver is twenty-five, not twenty-four" / "correction: anaya is 7
   not 6" / "Anaya is 7 now" (``old`` None: an AGE restatement). A subject is a name, or "my <relation>". A bare value pair
-  ("Tea, not coffee") is never read: the subject is what keeps it from rewriting an unrelated row.
+  ("Tea, not coffee") is never read: the subject is what keeps it from rewriting an unrelated row. Also "<cue> <name> <verb phrase>
+  <new>, not <old>" ("actually I mixed that up, Lumessa is learning the oboe, not accordion", "... looks after six alpacas, not
+  eight"; ``_new_not_old``, #3166): applied only to a row that says the same phrase of that person with the old value.
 * ``apply(...)`` finds the member's approved rows that name the subject AND hold the old value as a whole word (an age: the
   subject's age number), and supersedes each through ``MemoryService.review(edit)`` under the user-class writer
   ``conversation_correction`` with the member's own words as the anchor - the new row is USER-STATED, the old one is
@@ -28,6 +30,7 @@ import asyncio
 import memory_actor
 import logging
 import re
+import time
 from typing import NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
@@ -346,6 +349,157 @@ class Correction(NamedTuple):
     cued: bool = False
     lazy: bool = False       # the subject is a bare name typed WITHOUT its possessive apostrophe ("kais 21 not 22"): the only plain-name form that may shorten
     turn: Optional[str] = None   # the content id of the user turn the correction was said in (``turn_id_of``): what a forget of that turn reaches
+    strict: bool = False          # read by ``_new_not_old`` (#3166), set only in ``read``: every gate of the new shapes asks for this mark
+    # the three below are filled by that reader only
+    lead: Optional[tuple] = None  # the verb phrase before the value, as time + stems (("present", "learn")): a row is the same fact only when both match
+    noun: Optional[str] = None    # a COUNT's noun ("six alpacas" -> "alpacas"): the row must count the same thing
+    kin: Optional[str] = None     # "my aunt Lumessa": the relation named, so another relation's row of that name is never touched
+
+
+# -- "<cue>[, preamble] <name> <verb phrase> NEW, not OLD" (#3166) ----------------------------------------------------------------------
+# "actually I mixed that up, Lumessa is learning the oboe, not accordion" was read by nothing: the pair shapes above know "<subject> is
+# <value>" only. The turn digest then dropped the new fact or stored it beside the old one, and the old value was served in every later
+# conversation. A wrong edit is worse than a miss, so all of this is required: a cue from the closed table, an explicit "not OLD", a named
+# person, and a stored row that says the SAME verb phrase of THAT person with OLD as its value (``_rewrite_strict``). Anything else: None.
+#: the closed cue table: how a member says "I am correcting what I told you". One or more may open the sentence.
+NEW_NOT_OLD_CUES = (
+    r"(?:a\s+(?:small|quick)\s+)?correction", r"actually", r"actualy", r"actully", r"acutally", r"sorry", r"my\s+(?:mistake|bad)",
+    r"i\s+(?:mixed|muddled)\s+(?:that|it|them|those)\s+up", r"i\s+got\s+(?:that|it)\s+(?:wrong|mixed\s+up)", r"i\s+was\s+wrong", r"i\s+misspoke",
+)
+_VCUE_RE = re.compile(rf"^\s*(?:(?:{'|'.join(NEW_NOT_OLD_CUES)})(?![A-Za-z'’])[\s,.;:!\-–—]*)+", re.IGNORECASE)
+_VKIN_RE = re.compile(rf"^(?:my|our)\s+(?P<kin>{_REL}|neighbou?r|colleague|flatmate|housemate|mate)\s+(?=[A-Za-z])", re.IGNORECASE)
+_VPAIR_RE = re.compile(rf"^(?P<subj>{_WORD})\s+(?P<phrase>[A-Za-z0-9'’\- ]+?)\s*,?\s+(?:and\s+)?not\s+(?P<o>[A-Za-z0-9'’\- ]+?)\s*[.!]*$", re.IGNORECASE)
+_ARTICLES = frozenset({"a", "an", "the"})
+#: words of a verb phrase that say nothing about WHICH fact it is. Never a negator, a past or a modal: "was", "used to", "never" must match
+_LEAD_LIGHT = frozenset({"now", "actually", "really", "also", "still", "currently", "just"}) | _ARTICLES
+_LEAD_AUX = frozenset({"is", "are", "was", "were", "has", "have", "had", "been"})
+#: what may follow the old value in a row; anything else makes it part of a longer thing ("the accordion teacher")
+_AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "and", "to", "of", "every", "each", "since", "now", "because", "but",
+                          "by", "near", "as", "after", "before", "while", "this", "these", "lately", "currently"})
+#: all that may follow the counted (or owned) noun in a row: its end, punctuation that closes the phrase, or one of these prepositions (also
+#: after a comma). Closed on purpose: "eight alpacas and goats", ", goats and sheep", "' owners", "farms" all count something else
+_NOUN_ENDS_RE = re.compile(r"\s*$|\s*[.!?;:)]|\s*,?\s+(?:at|in|on|for|with|from|near|by|to|of\s+the)(?![A-Za-z0-9'’\-])", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*|['’]s(?![A-Za-z])")
+
+
+def _phrase_time(words) -> Optional[str]:
+    """"present" or "past" for the verb phrase before a value, from its auxiliary and verb form; None when it cannot be told. "is
+    learning", "has been learning", "learns" and a compact row's "learning" are one present fact; "learned", "has/had learned", "was
+    learning" and "used to learn" are past. An irregular or bare form ("taught", "read") is not told apart: None. Pure."""
+    w = [x.lower().replace("’", "'") for x in words]
+    w = [x for x in w if x not in _LEAD_LIGHT or x in _ARTICLES]
+    if not w or w[0] in ("always", "sometimes", "perhaps", "nowadays"):
+        return None
+    first, rest = w[0], w[1:]
+
+    def ed(x: str) -> bool:
+        return len(x) > 4 and x.endswith("ed")
+    if first in ("was", "were", "had") or (first == "used" and rest[:1] == ["to"]):
+        return "past"
+    if first in ("is", "are"):
+        return "present"
+    if first in ("has", "have"):
+        if not rest or rest[0] in _ARTICLES or (rest[0] == "been" and len(rest) > 1 and rest[1].endswith("ing")):
+            return "present"
+        return "past" if ed(rest[0]) else None
+    if any(ed(x) or x in ("was", "were", "had") for x in rest):
+        return None
+    if ed(first):
+        return "past"
+    if (len(first) > 5 and first.endswith("ing")) or (len(first) > 3 and first.endswith("s") and not first.endswith("ss")):
+        return "present"
+    return None
+
+
+def _lead_key(words) -> Optional[tuple]:
+    """A verb phrase as compared: its time, then its words without articles, adverbs and the leading auxiliary, as stems, so every form
+    of one verb in one time is one key. ("present", "is") and ("present", "has") stay themselves: "has a plumber" is not "is a plumber",
+    and "is charged" keeps its form, it is not "charges". None when the time cannot be told, which matches nothing. Pure."""
+    from memory_authority import _stem
+
+    time = _phrase_time(words)
+    if time is None:
+        return None
+    kept = [w for w in (x.lower().replace("’", "'") for x in words) if w not in _LEAD_LIGHT]
+    n = 2 if kept[:2] == ["used", "to"] else 0
+    while not n or (n < len(kept) and kept[n] == "been"):
+        if kept[n] not in _LEAD_AUX:
+            break
+        n += 1
+    real = kept[n:]
+    if not real:
+        return (time, *kept)
+    passive = n and kept[n - 1] in ("is", "are", "was", "were", "been")
+    return (time, *(w if passive and w.endswith("ed") else _stem(w) for w in real))
+
+
+def _fold_noun(word: str) -> str:
+    from memory_authority import _stem
+
+    return _stem(word or "")
+
+
+def _plain_cue(sentence: str):
+    """The opening cue of a correction the member states plainly, as a match, else None. Pure."""
+    from memory_authority import _HEDGE_RE, _REPORT_RE
+
+    if re.search(r"[?\"“”]", sentence) or _HEDGE_RE.search(sentence) or _REPORT_RE.search(sentence):
+        return None
+    return _VCUE_RE.match(sentence)
+
+
+def _new_not_old(sentence: str) -> Optional[Correction]:
+    """The correction in one sentence of the shape above, else None. A question, a hedge ("I think"), someone else's words ("Bo said")
+    and quoted speech are never read. The one older shape a preamble may stand before is the possessive ("I mixed that up, Rolf's ute is
+    purple, not turquoise"); a preambled age or date is not read. Callers go through ``read``. Pure."""
+    from correction_apply import _CLAUSE_WORDS, same_shape
+
+    cue = _plain_cue(sentence)
+    if cue is None:
+        return None
+    rest = sentence[cue.end():].strip()
+    kin = _VKIN_RE.match(rest)
+    said = rest[kin.end():] if kin else rest
+    kin_word = kin.group("kin").lower() if kin else None
+    known = statement(f"actually {said}")
+    if known is not None and explicit_possessive(known.subject) and said.lower().startswith(known.subject.lower()):
+        if known.old is None or any(value_of(v) is not None or quantity_value(v) is not None for v in (known.new, known.old)):
+            return None
+        between = said[len(known.subject):]
+        at = re.search(rf"(?<![A-Za-z0-9]){re.escape(known.new)}(?![A-Za-z0-9])", between, re.IGNORECASE)
+        lead = _lead_key(between[:at.start()].split()) if at else None
+        return known._replace(lead=lead, kin=kin_word) if lead else None
+    m = _VPAIR_RE.match(said)
+    if not m:
+        return None
+    subj, phrase = m.group("subj"), m.group("phrase").split()
+    if (subj.lower() in _NOT_SUBJECT | _CLAUSE_WORDS | _BARE_NOT_NAME or re.search(r"['’]s$", subj)
+            or any(w.lower() == "not" or re.search(r"n['’]t$", w.lower()) for w in phrase)):
+        return None
+    old = [w for w in m.group("o").split()]
+    while old and old[0].lower() in _ARTICLES:
+        old = old[1:]
+    if not old or old[-1].lower() in ("one", "ones") and len(old) > 1:
+        return None                         # "not a silver one": the value is an adjective, and which noun it had is not said
+    numbers = [i for i, w in enumerate(phrase) if number_of(w) is not None]
+    if number_of(old[0]) is not None:
+        # a COUNT: "looks after six alpacas, not eight [alpacas]". The noun is what tells it from an age or a clock time
+        if len(numbers) != 1 or number_of(phrase[numbers[0]]) == number_of(old[0]) or len(old) > 2:
+            return None
+        i = numbers[0]
+        noun = phrase[i + 1] if i + 1 < len(phrase) else ""
+        if (not noun or len(phrase) > i + 2 or noun.lower() in _AFTER_VALUE | _CLAUSE_WORDS or re.match(r"(?i)(?:years?|yrs?|yo|am|pm|o['’]clock)\b", noun)
+                or (len(old) == 2 and _fold_noun(old[1]) != _fold_noun(noun))):
+            return None
+        lead = _lead_key(phrase[:i])
+        return Correction(subj, phrase[i], old[0], True, lead=lead, noun=noun, kin=kin_word) if lead else None
+    k = len(old)
+    new, before = phrase[-k:], phrase[:-k]
+    if (numbers or any(number_of(w) is not None for w in old) or any(w.lower() in _ARTICLES for w in new + old)
+            or " ".join(new).lower() == " ".join(old).lower() or not same_shape(" ".join(new), " ".join(old))):
+        return None
+    lead = _lead_key(before)
+    return Correction(subj, " ".join(new), " ".join(old), True, lead=lead, kin=kin_word) if lead else None
 
 
 def statement(text: str) -> Optional[Correction]:
@@ -429,6 +583,31 @@ def statement(text: str) -> Optional[Correction]:
             if old is not None and (quantity_value(old) is None or _same_value(new, old)):
                 continue
             return Correction(subj, new, old, True)
+    return None
+
+
+def read(text: str, own: Optional[str] = None) -> Optional[Correction]:
+    """What ``apply`` acts on: ``statement`` (the older shapes, untouched), else the #3166 shapes, marked ``strict`` HERE and nowhere else.
+    Everything that must hold for a new shape (the row match in ``_rewrite_row``, the no-side-effect stop in ``apply``) asks for that
+    mark, so a shape added to ``_new_not_old`` gets the same gates. Other callers of ``statement`` never see one. Pure.
+
+    ``own``: the member's OWN words of the turn (``own_words.analyze(text).masked``, the text the fact miner reads). A new shape is read
+    from nothing else, so pasted or quoted text never edits a row; without it no new shape is read. The older shapes read ``text``."""
+    from own_words import MASK
+
+    corr = statement(text)
+    if corr is not None:
+        return corr
+    parts = (own or "").split(MASK)
+    for i, part in enumerate(parts):
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Za-z])", " ".join(part.split()))
+        if i + 1 < len(parts) and not re.search(r"(?:[.!?]|\n)[ \t]*$", part):
+            sentences.pop()                 # it runs into a removed region: how it went on is not known
+        for sentence in sentences:
+            if sentence and len(sentence.split()) <= MAX_WORDS:
+                corr = _new_not_old(sentence)
+                if corr is not None:
+                    return corr._replace(strict=True)
     return None
 
 
@@ -715,6 +894,8 @@ def _rewrite_row(row_text: str, corr: Correction, lazy_s: bool = False) -> Optio
     value is the subject's, not an earlier name's) and not already hold the new one; an age restatement rewrites the one age
     number that follows the subject ("Anaya is six", "Oliver, aged 24"). A row that mentions another number first is left alone."""
     text = row_text or ""
+    if corr.strict:
+        return _rewrite_strict(text, corr)
     sm = _subject_re(corr.subject, lazy_s).search(text)
     if not sm:
         return None
@@ -750,6 +931,82 @@ def _rewrite_row(row_text: str, corr: Correction, lazy_s: bool = False) -> Optio
         return None
     return (text[:sm.end()] + tail[:am.start("num")] + _render_value(new_n, am.group("num"))
             + tail[(am.end("half") if am.group("half") else am.end("num")):])
+
+
+#: how a row says someone has a thing: "Rolf drives a turquoise ute" is about Rolf's ute ("wants a", "painted a" is not)
+_POSSESSION = ("has", "owns", "drives", "rides", "keeps")
+_ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:[a-z\-]+\s+)?(?P<kin>[a-z\-]+)\s+$", re.IGNORECASE)
+
+
+def _row_kin(row_text: str, name: str) -> Optional[str]:
+    """The relation a row gives ``name``: "User's aunt Lumessa ..." / "Lumessa is the user's aunt" -> "aunt", else None. Pure."""
+    from memory_gate import _EVT_REL
+
+    m = _subject_re(name).search(row_text or "")
+    if not m:
+        return None
+    rel = rf"(?P<kin>{_REL}|{_EVT_REL}|colleague)"
+    got = (re.search(rf"(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}\s+$", row_text[:m.start()], re.IGNORECASE)
+           or re.match(rf"\s+is\s+(?:the\s+)?(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}\b", row_text[m.end():], re.IGNORECASE))
+    return got.group("kin").lower() if got else None
+
+
+def _rewrite_strict(text: str, corr: Correction) -> Optional[str]:
+    """``text`` with the value of a ``strict`` correction replaced, or None: the one row test of every #3166 shape. "Rolf's ute is purple"
+    is tried on a row about "Rolf's ute", then on one that says Rolf HAS a ute now ("Rolf drives a turquoise ute"). Pure."""
+    if not corr.strict or not corr.lead or not corr.old:
+        return None
+    out = _swap_in_row(text, corr, corr.subject, corr.noun, {corr.lead})
+    on = owner_noun(corr.subject)
+    if out is None and on and corr.lead == ("present", "is"):
+        out = _swap_in_row(text, corr, on[0], on[1], {_lead_key([w]) for w in _POSSESSION})
+    return out
+
+
+def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], leads: set) -> Optional[str]:
+    """The row must OPEN on ``name`` (bare, or after "User's <relation>", the same one when the correction names it), say one of ``leads``
+    (verb phrase and time, ``_lead_key``) and nothing else before the old value, hold no negation, hold the old value once and end the
+    thing there (with ``noun``: that noun follows): "Lumessa dropped the accordion", "Lumessa's son is learning the accordion" and
+    "Lumessa is learning the accordion teacher's name" are other facts. Pure."""
+    sm = _subject_re(name).search(text)
+    if not sm:
+        return None
+    head, tail = text[:sm.start()], text[sm.end():]
+    kin = _row_kin(text, name)
+    if (head.strip() and not (kin and _ROW_KIN_RE.match(head))) or (corr.kin and kin and corr.kin != kin):
+        return None
+    old_n = number_of(corr.old)
+    old_words = [w.lower() for w in corr.old.split()]
+    toks = list(_TOKEN_RE.finditer(tail))
+    low = [t.group(0).lower().replace("’", "'") for t in toks]
+    if any(w in ("not", "no", "never", "without", "anymore") or w.endswith("n't") for w in low):
+        return None
+    k = len(old_words)
+    at = [i for i in range(len(low) - k + 1)
+          if (number_of(low[i]) == old_n if old_n is not None else low[i:i + k] == old_words)]
+    if len(at) != 1 or re.search(rf"(?<![A-Za-z0-9'’]){re.escape(corr.new)}(?![A-Za-z0-9'’])", text, re.IGNORECASE):
+        return None
+    i, after = at[0], low[at[0] + k:]
+    gap = tail[:toks[i].start()]
+    if re.search(r"[^A-Za-z0-9'’\-\s:]", gap) or ":" in gap.lstrip()[1:]:
+        return None                         # other punctuation: another clause (a compact "Name: ..." row has its colon first)
+    if _lead_key(low[:i]) not in leads:
+        return None
+    end = toks[i + k - 1].end()
+    if noun:
+        if not after or _fold_noun(after[0]) != _fold_noun(noun):
+            return None
+        if after[0].endswith("'s") or not _NOUN_ENDS_RE.match(tail[toks[i + k].end():]):
+            return None
+    elif re.match(r"['’]", tail[end:]) or (after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[end:])):
+        return None
+    was = tail[toks[i].start():end]
+    new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
+    before = tail[:toks[i].start()]
+    if i and low[i - 1] in ("a", "an"):     # "an electrician" -> "a plumber"
+        art = "an" if new[:1].lower() in "aeiou" else "a"
+        before = before[:toks[i - 1].start()] + (art.capitalize() if toks[i - 1].group(0)[:1].isupper() else art) + before[toks[i - 1].end():]
+    return text[:sm.end()] + before + new + tail[end:]
 
 
 _FILLER = frozenset({"the", "a", "an", "is", "are", "was", "were", "be", "to", "of", "for", "in", "on", "at", "and", "or", "user", "users",
@@ -818,6 +1075,33 @@ def _subject_key(subject: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"(?i)^(?:the|my|our)\s+", "", (subject or "").strip())).lower().replace("\u2019", "'")
 
 
+def _said_again(corr: Correction, later: Correction) -> bool:
+    """Is ``later`` a correction of the same thing as the remembered ``corr``, so it may undo it? Two older shapes: the same subject, as
+    always. With a #3166 (``strict``) one: the same subject AND phrase (verb phrase with its time, counted noun), and a value in common -
+    "Rolf is tall" says nothing about "Rolf is Canadian". One of each kind: only the "is" phrase both can say ("Rolf is ...",
+    "Rolf's ute is ..."), now and not in the past (``_said_lead``). Pure."""
+    if _subject_key(corr.subject) != _subject_key(later.subject):
+        return False
+    if not corr.strict and not later.strict:
+        return True
+    if corr.lead != later.lead or _fold_noun(corr.noun or "") != _fold_noun(later.noun or ""):
+        return False
+    if corr.strict != later.strict and corr.lead != _lead_key(["is"]):
+        return False
+    return any(_same_value(a, b) for a in (corr.old, corr.new) for b in (later.old, later.new))
+
+
+def _said_lead(corr: Correction, turn_text: str) -> Optional[tuple]:
+    """The verb phrase (``_lead_key``: time + stems) an older-shape correction said before its value - its own reader keeps none, and
+    reads "was" as it reads "is". None when it cannot be told. Pure; never raises."""
+    try:
+        tail = turn_text[_subject_re(corr.subject).search(turn_text).end():]
+        at = re.search(rf"(?<![A-Za-z0-9'’]){re.escape(corr.new)}(?![A-Za-z0-9'’])", tail, re.IGNORECASE)
+        return _lead_key([t.group(0).lower().replace("’", "'") for t in _TOKEN_RE.finditer(tail[:at.start()])])
+    except Exception:  # noqa: BLE001 - it only decides an undo between the two kinds
+        return None
+
+
 def _same_value(a: Optional[str], b: Optional[str]) -> bool:
     if not a or not b:
         return False
@@ -846,11 +1130,13 @@ def _remember(user_id: str, corr: Correction, turn_text: Optional[str] = None) -
     if not uid:
         return                      # a RESTATEMENT (old None) is remembered too: see superseded_by_correction
     if turn_text is not None:
-        corr = corr._replace(turn=turn_id_of(uid, turn_text))
+        corr = corr._replace(turn=turn_id_of(uid, turn_text), **({} if corr.strict else {"lead": _said_lead(corr, turn_text)}))
     now = time.time()
     keep = [(t, c) for t, c in _REMEMBERED.get(uid, []) if now - t <= REMEMBER_S]
     keep.append((now, corr))
-    _REMEMBERED[uid] = keep[-16:]
+    while len(keep) > 16:           # the oldest goes; a #3166 one first, so those never push an older shape out
+        del keep[next((i for i, (_t, c) in enumerate(keep) if c.strict), 0)]
+    _REMEMBERED[uid] = keep
     while len(_REMEMBERED) > _REMEMBER_MAX_USERS:
         _REMEMBERED.pop(next(iter(_REMEMBERED)))
 
@@ -867,13 +1153,10 @@ def superseded_by_correction(user_id: str, fact: str, said_at: Optional[float] =
         uid = (user_id or "").strip().lower()
         now = time.time()
         live = [(t, c) for t, c in _REMEMBERED.get(uid, []) if now - t <= REMEMBER_S and (said_at is None or t > said_at)]
-        latest: dict = {}
-        for t, c in live:                               # in order said: the last one per subject is where the value stands now
-            latest[_subject_key(c.subject)] = c
         for t, corr in live:
             # EVERY value a subject was corrected away from stays stale (20 -> 27 -> 28: both 20 and 27), except the one the member
             # corrected BACK to (27 not 20, then 20 not 27: the 20 is the latest fact, only the 27 is stale)
-            last = latest[_subject_key(corr.subject)]
+            last = [c for _t, c in live if c is corr or _said_again(corr, c)][-1]       # in order said: where the value stands now
             if corr is not last and _same_value(corr.old, last.new):
                 continue
             if corr.old is None and corr is not last:
@@ -1138,6 +1421,15 @@ def _uid(user_id) -> str:
         return ""
 
 
+#: ``time.monotonic()`` of the member's latest clear, whatever it dropped: "did a forget clear this memory since T?" (``_forget_ran``)
+_CLEARED: dict = {}
+
+
+def _note_clear(uid: str) -> None:
+    if uid:
+        _CLEARED[uid] = time.monotonic()
+
+
 def _drop_all(uid: str) -> int:
     try:
         return len(_REMEMBERED.pop(uid, None) or ()) if uid else 0
@@ -1147,6 +1439,7 @@ def _drop_all(uid: str) -> int:
 
 def forget_user(user_id) -> int:
     """The member erase: every remembered correction of the member. Returns the entries dropped. Never raises."""
+    _note_clear(_uid(user_id))
     return _drop_all(_uid(user_id))
 
 
@@ -1156,6 +1449,7 @@ def forget_matching(user_id, matches) -> int:
     (``subject_forms``, the one normaliser all forget paths share). An entry the matcher cannot judge is dropped, and a matcher that
     cannot be used at all drops every entry of the member (over-forget). Returns the entries dropped. Never raises."""
     uid = _uid(user_id)
+    _note_clear(uid)
     try:
         entries = list(_REMEMBERED.get(uid) or ()) if uid else []
         if not entries:
@@ -1265,6 +1559,7 @@ def forget_in_texts(user_id, texts) -> int:
     remembered correction whose SUBJECT those words name, in any form the correction machinery accepts (``_names_subject``).
     Texts that cannot be read drop every entry of the member (over-forget). Never raises."""
     uid = _uid(user_id)
+    _note_clear(uid)
     try:
         entries = list(_REMEMBERED.get(uid) or ()) if uid else []
         if not entries:
@@ -1299,6 +1594,7 @@ def forget_turns(user_id, turn_ids) -> int:
     (``Correction.turn``, the turn's content id - ``turn_id_of``). An entry with no recorded turn cannot be ruled out, so with any
     turn retracted it is dropped too (over-forget). Ids that cannot be read drop every entry of the member. Never raises."""
     uid = _uid(user_id)
+    _note_clear(uid)
     try:
         if isinstance(turn_ids, (str, bytes)):
             turn_ids = [turn_ids]
@@ -1352,6 +1648,59 @@ async def _distinct_people(rows: list, subject: str, user_id: str) -> int:
     except Exception:  # noqa: BLE001
         pass
     return max(len(ids), 1)
+
+
+async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
+    """Why a ``strict`` correction (#3166) about ``name`` must not edit ``rows``, or "" when it may. The member's people graph is ALWAYS
+    asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
+    name: "namesake". One person, or nobody, and a row is linked to somebody else: "other_person". The graph cannot be read:
+    "unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
+    second person on file nothing suggests one. A PENDING link (``person_pending`` / ``slug:<name>``, filed before the person is on file)
+    is a link too: it must be exactly the slug its writers make of ``name``. "Lumessa Finch" may be her or a namesake, and an id of any
+    other form names nobody: "other_person". "my aunt" is no name to look up: "". Never raises."""
+    if re.match(r"(?i)^(?:the|my|our|a|an)\s", name or ""):
+        return ""
+    try:
+        import people_graph
+        import person_extractor as pe
+        from memory_extractor import _slug_body
+
+        pending = "slug:" + _slug_body(name)
+        db, opened = await pe._ensure_db(None)
+        if db is None:
+            return "unreadable"
+        try:
+            people = set(await people_graph.people_named(db, user_id, name))
+        finally:
+            if opened:
+                await db.close()
+    except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
+        return "unreadable"
+    if len(people) > 1:
+        return "namesake"
+    for r in rows:
+        meta = getattr(r, "metadata", None) or {}
+        eid = str(meta.get("entity_id") or "").strip()
+        kind = str(meta.get("entity_type") or "").strip().lower()
+        if eid.startswith("slug:") or (eid and kind == "person_pending"):
+            if eid != pending:
+                return "other_person"
+        elif kind == "person" and eid and eid not in people:
+            return "other_person"
+    return ""
+
+
+def _queued_at(user_id: str) -> float:
+    """``time.monotonic()`` when this correction's work was QUEUED (as ``_registry_snapshot``); now for a direct call. Never raises."""
+    try:
+        import user_erase_gate
+
+        queued = user_erase_gate.scheduled_snapshot(user_id)
+        if queued is not None and queued[1] is not None:
+            return queued[1]
+    except Exception:  # noqa: BLE001
+        pass
+    return time.monotonic()
 
 
 def _registry_snapshot(user_id: str) -> tuple:
@@ -1488,21 +1837,53 @@ def _plain_subjects(texts: list, subject: str) -> int:
     return max(len(rels), len(surnames), len(ages), 1)
 
 
+def _forget_ran(user_id: str, snap: tuple, since: float) -> bool:
+    """Read LIVE, at the moment of the write: has any forget of the member cleared this memory since ``since``, or moved an erase epoch past
+    ``snap`` (``_registry_snapshot``), or is a whole-member erase running? ``snap`` is never compared with a second snapshot: inside a
+    post-turn task both hold the value captured when it was queued. Sync, as every clear is: a forget that has not cleared yet clears what
+    is written after this answer. Cannot tell = yes (the cost is one possible stale near-duplicate)."""
+    try:
+        import memory_value_registry as reg
+
+        uid = _uid(user_id)
+        part, gen = snap
+        return (part is None or gen is None or _CLEARED.get(uid, float("-inf")) >= since or reg.partial_epoch(uid) != part
+                or reg._member_erased_since(uid, gen))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _strict_done(user_id: str, session_id: Optional[str], corr: Correction, user_message: str, earlier: Optional[list]) -> None:
+    """What a #3166 (``strict``) correction leaves behind once an edit has gone through, and never before: main's shapes' own side
+    effects, each about this person's this phrase only. No registry record: that holds ages, and these are never one. Never awaits."""
+    import correction_marker
+    from correction_apply import note_correction
+
+    _remember(user_id, corr, user_message)
+    if earlier is not None:         # a digest of an earlier turn still in flight stores the new value, not the old one again
+        note_correction(user_id, session_id, corr.new, corr.old, user_message, earlier, fix=lambda fact: rewrite(fact, corr))
+    if owner_noun(corr.subject) and corr.lead == _lead_key(["is"]):         # the one phrase an older shape's marker can be about too
+        correction_marker.retire_subject(user_id, (correction_marker.subject_key(corr.subject),))
+
+
 async def apply(user_message: str, user_id: str, session_id: Optional[str], *, svc=None,
-                speaker_verified: Optional[bool] = None, acting: "Optional[memory_actor.Acting]" = None) -> int:
+                speaker_verified: Optional[bool] = None, acting: "Optional[memory_actor.Acting]" = None, own: Optional[str] = None) -> int:
     """Supersede the member's stored rows the correction in ``user_message`` is about. Returns the rows rewritten (0 = nothing
     changed). An unverified speaker, an unidentified member or an opted-out member changes nothing. Never raises.
 
     ``acting``: the snapshot of the request when its entry point took one (the teach lane); the post-turn background task
-    passes none and gets one built here, first, as its own request."""
+    passes none and gets one built here, first, as its own request.
+
+    ``own``: the member's own words of the turn (see ``read``); without them the #3166 shapes are not read."""
     if acting is None:
         acting = memory_actor.member(user_id)
     if speaker_verified is False:
         return 0
-    corr = statement(user_message)
+    corr = read(user_message, own)
     if corr is None:
         return 0
     _reg_snap = _registry_snapshot(user_id)       # before the rows are read: an erase from here on drops the shadow record
+    _since = _queued_at(user_id)
     try:
         from correction_apply import SOURCE, _is_unidentified, note_correction
 
@@ -1525,6 +1906,9 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         plain_texts = []
         linked_first = {}
         exact_re = _subject_re(corr.subject, False)
+        # the #3166 shapes also stop on two RELATIONS of one name, whatever the relation word
+        strict_name = (owner_noun(corr.subject) or (corr.subject,))[0] if corr.strict else None
+        kins: set = {corr.kin} if corr.kin else set()
         _on = owner_noun(corr.subject)
         # the exact OWNER, whatever attribute the row is about: "Carlos is 22" means Carlos exists, so "carlos swimming" is never Carlo's
         owner_re = re.compile(rf"(?<![A-Za-z0-9'’-]){re.escape(_on[0])}(?![A-Za-z0-9-])", re.IGNORECASE) if _on else None
@@ -1532,6 +1916,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             meta = r.metadata or {}
             if str(meta.get("user_id") or meta.get("wing") or "").strip().lower() != uid:
                 continue
+            if strict_name and (named := _row_kin(r.text or "", strict_name)):
+                kins.add(named)
             if exact_re.search(r.text or "") or (owner_re and owner_re.search(r.text or "")):
                 exact_subject_row = True
                 _eid = str(meta.get("entity_id") or "").strip()
@@ -1542,7 +1928,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             new_text = rewrite(r.text or "", corr)
             if new_text and new_text != r.text:
                 hits.append((r, new_text))
-        if not hits and may_shorten(corr, exact_subject_row):
+        if not hits and not corr.strict and may_shorten(corr, exact_subject_row):
             # the memory rows alone cannot say whether the typed name is a real person: Carlos may be in the people graph with no row naming him
             # yet. Ask the SAME resolver apply_person_fact uses; only a positive "no such person" lets the shortening through.
             _typed = (owner_noun(corr.subject) or (corr.subject,))[0]
@@ -1559,6 +1945,13 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 new_text = rewrite(r.text or "", corr, lazy_s=True)
                 if new_text and new_text != r.text:
                     hits.append((r, new_text))
+        if corr.strict:
+            if not 0 < len(hits) <= MAX_ROWS:
+                return 0    # no row of this person says the old value (#3166): nothing is changed, registered or remembered
+            why = "relations" if len(kins) > 1 else await _strict_person_stop([r for r, _t in hits], strict_name, user_id)
+            if why:
+                logger.info("VALUE_CORRECTION_STRICT_STOP user=%s rows=%d why=%s", user_id, len(hits), why)
+                return 0
         if len(hits) > 1:
             people = await _distinct_people([r for r, _t in hits], corr.subject, user_id)
             if people > 1:
@@ -1571,18 +1964,21 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             # ("45 not 41") then points at just one of them. Positive evidence of two (different relation / surname / current age)
             # abstains even when the old value matches a single row: the value may be the speaker's slip about the OTHER person.
             # linked people and plain rows are counted TOGETHER (one linked person + one plain row with a different cue = two)
-            plain = max(len(linked_first), _plain_subjects(plain_texts + list(linked_first.values()), corr.subject))
+            plain = max(len(linked_first), _plain_subjects(plain_texts + list(linked_first.values()), strict_name or corr.subject))
             if plain > 1:
                 logger.info("VALUE_CORRECTION_AMBIGUOUS_SUBJECT user=%s rows=%d people=%d", user_id, len(hits), plain)
                 return 0
-        if corr.old is not None and session_id and not _is_unidentified(user_id):
+        if not corr.strict and corr.old is not None and session_id and not _is_unidentified(user_id):
             # the misheard / misspoken fact may not be stored yet (the post-turn digest of an earlier turn lands minutes later):
             # that digest rewrites the old value before it writes (correction_apply.correct_fact)
             try:
                 from memory_extractor import _load_recent_user_messages
 
                 earlier = await _load_recent_user_messages(user_id, session_id, user_message)
-                note_correction(user_id, session_id, corr.new, corr.old, user_message, list(earlier or []))
+                # ... and a value a new shape (#3166) put in is followed through this one: the same phrase, matched as those are
+                as_new = corr._replace(strict=True, lead=_said_lead(corr, user_message))
+                note_correction(user_id, session_id, corr.new, corr.old, user_message, list(earlier or []),
+                                link=lambda fact: rewrite(fact, as_new))
             except Exception:  # noqa: BLE001
                 pass
         # Remembered whether or not a row was rewritten: the corrected-away fact may still be waiting in an earlier session's idle
@@ -1592,12 +1988,21 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         # (any OTHER value of it, mined from turns older than this, is stale).
         displaced = ([_displaced_value(r.text or "", t, corr) for r, t in hits]
                      if corr.old is None and 0 < len(hits) <= MAX_ROWS else [])
-        for old in [d for d in displaced if d] or [None]:
+        # A #3166 shape is remembered below, once an edit has gone through: a refused one must not look as if it had.
+        for old in ([d for d in displaced if d] or [None]) if not corr.strict else ():
             _remember(user_id, corr._replace(old=old) if old else corr, user_message)
         if not hits or len(hits) > MAX_ROWS:
             await _shadow_record(user_id, user_message, corr, displaced, (), *_reg_snap)
             return 0
         excerpt = " ".join(user_message.split())
+        earlier = None
+        if corr.strict and session_id:
+            try:        # read before the edit, so that nothing is awaited between a successful edit and its note
+                from memory_extractor import _load_recent_user_messages
+
+                earlier = list(await _load_recent_user_messages(user_id, session_id, user_message) or [])
+            except Exception:  # noqa: BLE001
+                pass
         done = 0
         tied = [r.id for r, _t in hits]
         for r, new_text in hits:
@@ -1606,9 +2011,12 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 source_excerpt=excerpt, anchor_text=excerpt, session_id=session_id,
                 **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting)
             if ref is not None:
+                if corr.strict and not done and not _forget_ran(user_id, _reg_snap, _since):      # nothing awaited from here to its last write
+                    _strict_done(user_id, session_id, corr, user_message, earlier)
                 done += 1
                 tied.append(getattr(ref, "id", None))
-        await _shadow_record(user_id, user_message, corr, displaced, tied, *_reg_snap)
+        if not corr.strict:         # a count ("six alpacas") is no age: the registry's one kind is not this
+            await _shadow_record(user_id, user_message, corr, displaced, tied, *_reg_snap)
         if done:
             logger.info("VALUE_CORRECTION_APPLIED user=%s rows=%d", user_id, done)
         return done

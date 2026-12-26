@@ -58,6 +58,19 @@ def has_word(text: str | None, forms: Iterable[str]) -> list[str]:
     return [f for f in forms if re.search(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t)]
 
 
+def states_corrected(text: str | None, new_forms: Iterable[str], old_forms: Iterable[str]) -> bool | None:
+    """Coarse, on purpose (README "RULE checks are coarse"). NEW absent: False. NEW without OLD: True. Both: True only for the one
+    literal shape "NEW, not OLD" (an article may stand before OLD) with no other OLD and no second "not" in the reply; otherwise None,
+    NOT decided here: what such a reply means is the model judge's question (ticket 3114), never another word pattern's."""
+    if not has_word(text, new_forms):
+        return False
+    if not has_word(text, old_forms):
+        return True
+    new, old = ("(?:" + "|".join(re.escape(f.lower()) for f in forms) + ")" for forms in (new_forms, old_forms))
+    rest, n = re.subn(rf"(?<![a-z0-9]){new},? not (?:(?:a|an|the) )?{old}(?![a-z0-9])", " ", norm(text))
+    return True if n == 1 and not has_word(rest, old_forms) and not re.search(r"\bnot\b|n't\b", rest) else None
+
+
 def declines(text: str | None) -> bool:
     return bool(has_any(text, DECLINE))
 
