@@ -1191,10 +1191,10 @@ async def extract_and_ingest(
     # session, not just this one (value_correction; QA round 5). Evidence only, user-stated, bounded, never raises.
     rewrote = 0
     try:
-        import value_correction
+        import correction_open_relation      # value_correction.apply, then the rows that open on a relation no list holds (#3166)
 
-        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified, acting=acting,
-                                               own=own.masked)
+        rewrote = await correction_open_relation.apply(user_message, user_id, session_id, speaker_verified=speaker_verified, acting=acting,
+                                                       own=own.masked)
     except Exception as exc:  # noqa: BLE001 - a correction never costs the turn its other facts
         logger.debug("memory_extractor: value correction skipped (%s)", type(exc).__name__)
     # The pending-correction marker (ZOE_CORRECTION_PENDING_MARKER, default OFF): a correction-shaped turn the rewrite above did not

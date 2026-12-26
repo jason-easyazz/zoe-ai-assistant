@@ -248,6 +248,13 @@ async def people_named(db, user_id: str, name: str) -> list:
     return [str(r[0]) for r in rows if q <= set(name_tokens(str(r[1] or "")))]
 
 
+async def people_on_file(db, user_id: str) -> dict:
+    """``{id: (name, relationship to the member, "" when none is stored)}`` of ALL this user's live people. For a caller that must not touch
+    the wrong one: a failed read RAISES, it is never "nobody"."""
+    rows = await _all(db, "SELECT id, name, relationship FROM people WHERE user_id = ? AND deleted = 0", (user_id,))
+    return {str(r[0]): (str(r[1] or ""), str(r[2] or "").strip()) for r in rows}
+
+
 async def resolve_person_id(db, user_id: str, name: str, *, allow_prefix: bool = True) -> Optional[str]:
     """The id when the name is UNIQUE, else ``None`` (nobody, or more than one: never a guess)."""
     return (await resolve_person(db, user_id, name, allow_prefix=allow_prefix)).person_id
