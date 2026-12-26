@@ -94,6 +94,26 @@ _UNREAD = "?"       # a relation is said and cannot be read: it is the same as n
 _INTRO_RE = re.compile(r"(?i)^\s*(?:the\s+)?user['’]?s\s+(?P<words>[^\W\d_]+(?:[\s-]+[^\W\d_]+)*?)(?:\s+is\s+(?:named|called)|['’]s\s+name\s+is)\s+$")
 
 
+#: the words that end "the user's <relation>" after a name ("Kevin is the user's grandad who / from / is ..."). Not "and" / "or" ("the user's ex and
+#: boss") and not "of" ("friend of my uncle"): what follows those may be part of who he is
+_PHRASE_ENDS = (frozenset(w for kind in ("conjunction", "preposition", "auxiliary", "adverb") for w in NOT_A_RELATION_BY_CLASS[kind])
+                | {"who", "whom", "whose", "which", "that"}) - {"and", "or", "nor", "of", "plus"}
+
+
+def _phrase(words: str) -> Optional[list]:
+    """The relation at the start of ``words`` ("best friend from work" -> best, friend), to the END of the phrase: the end of the text or a word of
+    ``_PHRASE_ENDS``. None when it cannot be read whole: a possessive, "and" / "of", or anything but spaces between the words. It is never
+    cut at its first relation word: "ex wife's brother" is no "ex". Pure."""
+    out: list = []
+    for part in words.lower().split():
+        if part in _PHRASE_ENDS:
+            break
+        if not re.fullmatch(_KIN_WORD, part) or part in ("and", "or", "nor", "of", "plus"):
+            return None
+        out.append(part)
+    return out
+
+
 def _open_kin(word: str) -> Optional[str]:
     """``word`` when it can stand in the open relation slot: in lower case (a capital may start a name), not one of ``NOT_A_RELATION``. Pure."""
     return word if word == word.lower() and word not in NOT_A_RELATION else None
@@ -109,7 +129,7 @@ def _same_relation(a: str, b: str) -> bool:
 def _stop_kin(row_text: str, name: str) -> set:
     """Every relation a row MAY give ``name``, as a WHOLE phrase, read widely because each can only stop an edit (two that are not the same do,
     ``_same_relation``). All the words between a possessive and the name, however many ("User's very old workmate Kevin" -> "very old
-    workmate"); after the name, the words up to the first that is no describing word ("Kevin is the user's best friend"). A row that only says
+    workmate"); after the name, the words to the end of the phrase (``_phrase``: "Kevin is the user's best friend"). A row that only says
     who he is gives exactly that relation (``_INTRO_RE``). Somebody else's possessive ("Quenda's uncle Kevin", "Kevin is the user's nephew's
     boss"), or only describing words ("User's old Kevin"), is ``_UNREAD``. So "User's sister knows Kevin" and "User's dear grandad Kevin" beside
     "User's grandad Kevin" stop too: a miss, never a wrong edit. Pure."""
@@ -130,13 +150,7 @@ def _stop_kin(row_text: str, name: str) -> set:
                 out.add(said(words, bool(before[-1].group("own"))))
         after = _AFTER_NAME_RE.match(text, m.end())
         if after:
-            words, theirs = [], False
-            for w in re.finditer(r"[^\W_]+(?:-[^\W_]+)*", after.group("words").lower()):
-                words.append(w.group(0))
-                if words[-1] not in NOT_A_RELATION:
-                    theirs = after.group("words")[w.end():w.end() + 1] in ("'", "’") and w.end() < len(after.group("words"))
-                    break
-            out.add(said(words, not theirs))
+            out.add(said(_phrase(after.group("words")) or []))
     return out
 
 

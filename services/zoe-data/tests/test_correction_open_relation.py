@@ -927,9 +927,54 @@ def test_a_row_that_says_who_he_is(store, log, other, stops):
     ("User's grandad is named Kevin", "Kevin", {"grandad"}), ("User's best friend's name is Kevin", "Kevin", {"best friend"}), ("User's best friend is called Kevin", "Kevin", {"best friend"}),
     ("Kevin is the user's grandad", "Kevin", {"grandad"}), ("Kevin is the user's grandad's boss", "Kevin", {"?"}), ("Kevin is the user's best friend", "Kevin", {"best friend"}),
     ("Kevin likes tea", "Kevin", set()), ("User's old is named Kevin", "Kevin", {"?"}),
+    # after the name: the whole phrase, or unreadable; never its first word
+    ("Kevin is the user's ex wife's brother", "Kevin", {"?"}), ("Kevin is the user's ex wife", "Kevin", {"ex wife"}), ("Kevin is the user's ex-wife's brother", "Kevin", {"?"}),
+    ("Kevin is the user's ex wife’s brother", "Kevin", {"?"}), ("Kevin, my ex wife's brother, likes tea", "Kevin", {"?"}), ("Kevin (the user's ex boss) likes tea", "Kevin", {"ex boss"}),
+    ("Kevin is the user's ex and boss", "Kevin", {"?"}), ("Kevin is the user's friend of an uncle", "Kevin", {"?"}), ("Kevin is the user's ex/boss", "Kevin", {"?"}),
+    ("Kevin is the user's parents' friend", "Kevin", {"?"}), ("Kevin is the user's grandad who sells Quenda's tea", "Kevin", {"grandad"}),
+    ("Kevin is the user's grandad from Perth", "Kevin", {"grandad"}), ("Kevin is the user's nephew", "Kevin", {"nephew"}),
+    # is named / is called / name is: everything between "user's" and the verb
+    ("User's ex wife is named Kevin", "Kevin", {"ex wife"}), ("User's ex wife is called Kevin", "Kevin", {"ex wife"}), ("User's ex wife's name is Kevin", "Kevin", {"ex wife"}),
+    ("User's ex wife's brother is named Kevin", "Kevin", {"?"}), ("User's ex wife's brother is called Kevin", "Kevin", {"?"}), ("User's ex wife's brother's name is Kevin", "Kevin", {"?"}),
+    # before the name: everything between the last possessive and it
+    ("User's ex wife Kevin likes tea", "Kevin", {"ex wife"}), ("User's ex wife's brother Kevin likes tea", "Kevin", {"?"}),
 ])
 def test_the_relation_a_row_gives(row, name, want):
     assert cor._stop_kin(row, name) == want
+
+
+@pytest.mark.parametrize("other,stops", [
+    ("Kevin is the user's ex wife's brother", True), ("Kevin, my ex wife's brother, likes tea", True), ("Kevin is the user's ex and boss", True),
+    ("User's ex wife is named Kevin", True), ("User's ex wife's brother is named Kevin", True), ("User's ex wife's brother is called Kevin", True),
+    ("User's ex wife's name is Kevin", True), ("User's ex wife's brother's name is Kevin", True), ("User's ex wife's brother Kevin likes tea", True),
+    ("Kevin is the user's ex", False), ("Kevin is the user's ex who lives in Perth", False), ("User's ex is named Kevin", False), ("User's ex is called Kevin", False),
+    ("User's ex's name is Kevin", False), ("User's ex Kevin likes tea", False),
+])
+def test_a_longer_relation_is_never_read_as_its_first_word(store, log, other, stops):
+    """The review's case: "ex wife's brother" was read as "ex", so the ex's row was corrected for somebody else."""
+    svc, col = store
+    row = SELLS.format("ex")
+    _put(col, row, "approved")
+    _put(col, other, "approved")
+    assert _apply(svc, KEV) == int(not stops) and (row in _approved(col)) is stops and _why(log) == (["two_relations"] if stops else [])
+
+
+@pytest.mark.parametrize("other,edits", [("Kevin is the user's nephew", 1), ("Kevin is the user's nephew's boss", 0)])
+def test_the_relation_on_a_row_of_its_own_beside_a_listed_ones(store, log, other, edits):
+    """"nephew" is read as nephew; the edit is asked about the grandad, because a nephew's row is ``value_correction``'s."""
+    assert cor._same_relation("nephew", next(iter(cor._stop_kin(other, "Kevin")))) is bool(edits)
+    svc, col = store
+    _put(col, MARKET, "approved")
+    _put(col, other.replace("nephew", "grandad"), "approved")
+    assert _apply(svc, KEV) == edits and _why(log) == ([] if edits else ["two_relations"])
+
+
+def test_control_the_first_word_alone_edits_the_exs_row(monkeypatch, store):
+    monkeypatch.setattr(cor, "_phrase", lambda words: words.lower().replace("'s", "").split()[:1])
+    svc, col = store
+    _put(col, SELLS.format("ex"), "approved")
+    _put(col, "Kevin is the user's ex wife's brother", "approved")
+    assert _apply(svc, KEV) == 1
 
 
 @pytest.mark.parametrize("people", [[], ONE, [("p-kev", "Kevin Moss")]], ids=["nobody", "kevin", "moss"])
