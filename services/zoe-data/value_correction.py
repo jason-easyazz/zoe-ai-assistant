@@ -372,14 +372,46 @@ _VCUE_RE = re.compile(rf"^\s*(?:(?:{'|'.join(NEW_NOT_OLD_CUES)})(?![A-Za-z'’])
 _VKIN_RE = re.compile(rf"^(?:my|our)\s+(?P<kin>{_REL}|neighbou?r|colleague|flatmate|housemate|mate)\s+(?=[A-Za-z])", re.IGNORECASE)
 #: ONE relation word, whatever it is ("grandad", "workmate", "mother-in-law"): letters, inner hyphens. ``_open_kin`` judges it
 _KIN_WORD = r"[^\W\d_]+(?:-[^\W\d_]+)*"
-#: words that are never a relation in that place ("User's old Rolf"). A DENY list: what it misses is read as a relation, and the other gates
-#: still decide. The match itself has no list - a closed one missed "grandad" twice (#3166)
-NOT_A_RELATION = frozenset({
-    "the", "a", "an", "my", "our", "your", "his", "her", "their", "its", "this", "that", "these", "those", "some", "any", "every", "each", "no",
-    "not", "and", "or", "of", "in", "on", "at", "to", "for", "from", "with", "by", "about", "is", "are", "was", "were", "has", "had", "have",
-    "old", "older", "oldest", "elder", "eldest", "new", "young", "younger", "youngest", "dear", "dearest", "late", "former", "other", "another",
-    "own", "little", "big", "small", "tall", "good", "best", "great", "nice", "lovely", "favourite", "favorite", "closest", "only", "same",
-    "actual", "real", "first", "second", "last", "next", "current", "previous"})
+#: words that are never a relation in that place ("User's old Rolf", "User's will Kevin"): the whole CLOSED CLASS of English, by category, and the
+#: describing words seen before a name. A DENY set, one for every reader of a relation (``_open_kin``, ``_stop_kin``): what it misses is read as
+#: a relation, and the other gates still decide. The match itself has no list - a closed one missed "grandad" twice (#3166)
+NOT_A_RELATION_BY_CLASS = {
+    "determiner": tuple((
+        "the a an this that these those such what whatever which whichever some any every each either neither no all both half several "
+        "many more most much few fewer fewest less least enough another other others same own only certain various one two three four "
+        "five six seven eight nine ten eleven twelve dozen hundred zero first second third next last couple lot lots plenty").split()),
+    "pronoun": tuple((
+        "i me my mine myself we us our ours ourselves ourself you your yours yourself yourselves he him his himself she her hers herself "
+        "it its itself they them their theirs themselves themself thou thee thy thine who whom whose whoever whomever someone somebody "
+        "something anyone anybody anything everyone everybody everything nobody nothing none ones oneself there ye yous").split()),
+    "auxiliary": tuple((
+        "am is are was were be been being do does did done doing have has had having will would shall should can could may might must "
+        "ought need needs dare used cannot gonna gotta wanna isn aren wasn weren don doesn didn haven hasn hadn won wouldn shan shouldn "
+        "couldn mayn mightn mustn oughtn needn daren ain let lets t s m d re ve ll").split()),
+    "preposition": tuple((
+        "of in on at to for from with by about above across after against along alongside amid amidst among amongst around as astride "
+        "atop before behind below beneath beside besides between beyond but concerning considering despite down during except excepting "
+        "excluding following given inside including into like minus near nearby notwithstanding off onto opposite out outside over past "
+        "pending per plus regarding round save since through throughout till toward towards under underneath unlike until unto up upon "
+        "versus via vs within without worth aboard barring circa ere failing sans thru").split()),
+    "conjunction": tuple((
+        "and or nor yet so because although though if unless whether while whilst whereas when whenever where wherever why how than once "
+        "lest provided providing albeit whereby wherein whereupon").split()),
+    "adverb": tuple((
+        "not never ever always often sometimes seldom rarely hardly barely scarcely usually normally generally occasionally now then "
+        "today tomorrow yesterday tonight soon later earlier early already still just recently lately currently formerly previously again "
+        "anymore very too quite rather really truly so almost nearly fairly pretty somewhat even also only merely simply mostly mainly "
+        "partly perhaps maybe probably possibly certainly definitely actually apparently clearly obviously here there away back else "
+        "instead together apart however therefore anyway ago twice hence thus indeed nevertheless nonetheless moreover meanwhile further far "
+        "everywhere somewhere anywhere nowhere eventually finally suddenly immediately presently afterwards beforehand sometime someday").split()),
+    "filler": tuple((
+        "oh ah um uh er erm hmm well yes yeah yep no nope nah ok okay please sorry hey hi hello wow gosh right sure basically literally "
+        "thanks").split()),
+    "describing": tuple((
+        "old older oldest elder eldest new young younger youngest dear dearest late former little big small tall good best great nice "
+        "lovely favourite favorite closest actual real current previous").split()),
+}
+NOT_A_RELATION = frozenset(w for words in NOT_A_RELATION_BY_CLASS.values() for w in words)
 _VOPEN_KIN_RE = re.compile(rf"^(?i:my|our)\s+(?P<kin>{_KIN_WORD})\s+(?=[A-Za-z])")
 _VPAIR_RE = re.compile(rf"^(?P<subj>{_WORD})\s+(?P<phrase>[A-Za-z0-9'’\- ]+?)\s*,?\s+(?:and\s+)?not\s+(?P<o>[A-Za-z0-9'’\- ]+?)\s*[.!]*$", re.IGNORECASE)
 _ARTICLES = frozenset({"a", "an", "the"})
@@ -387,7 +419,7 @@ _ARTICLES = frozenset({"a", "an", "the"})
 _LEAD_LIGHT = frozenset({"now", "actually", "really", "also", "still", "currently", "just"}) | _ARTICLES
 _LEAD_AUX = frozenset({"is", "are", "was", "were", "has", "have", "had", "been"})
 #: what may follow the old value in a row; anything else makes it part of a longer thing ("the accordion teacher")
-_AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "and", "to", "of", "every", "each", "since", "now", "because", "but",
+_AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "to", "of", "every", "each", "since", "now", "because", "but",
                           "by", "near", "as", "after", "before", "while", "this", "these", "lately", "currently"})
 #: all that may follow the counted (or owned) noun in a row: its end, punctuation that closes the phrase, or one of these prepositions (also
 #: after a comma). Closed on purpose: "eight alpacas and goats", ", goats and sheep", "' owners", "farms" all count something else
@@ -1160,8 +1192,8 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
             return None, "follower"
         if after[0].endswith("'s") or not _NOUN_ENDS_RE.match(tail[toks[i + k].end():]):
             return None, "follower"
-    elif re.match(r"['’]", tail[end:]) or (after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[end:])):
-        return None, "follower"
+    elif re.match(r"['’]", tail[end:]) or (after and after[0] not in _AFTER_VALUE and re.match(r"\s+(?!-+\s|[–—])", tail[end:])):
+        return None, "follower"         # a WORD straight after the value; punctuation (a dash too) ends it, and what follows is another clause
     was = tail[toks[i].start():end]
     new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
     before = tail[:toks[i].start()]

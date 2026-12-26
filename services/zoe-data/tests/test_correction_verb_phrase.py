@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import aiosqlite
@@ -1832,6 +1833,76 @@ def test_a_relation_is_compared_whole_everywhere(store, graph, log, rows, said, 
     ("old friend", "best friend", False), ("friend of a boss", "boss", False), ("?", "?", False), ("", "", False)])
 def test_the_one_comparison_of_relations(a, b, same):
     assert vc._same_relation(a, b) is same
+
+
+@pytest.mark.parametrize("tail,edited", [
+    # punctuation straight after the old value ends it: the next clause is its own, and stays as it is
+    (", and goats", True), (". Goats too", True), ("; goats too", True), (" - and goats", True), (" – and goats", True), (" — and goats", True), ("—and goats", True),
+    (", goats", True), ("!", True), (" at the market", True),
+    # a word straight after it: only the closed list
+    (" and goats", False), (" and sells goats", False), (" goats", False), (" & goats", False), (" / goats", False), ("-based soap", False), (" -based soap", False),
+])
+def test_what_follows_the_old_value(store, log, tail, edited):
+    svc, col = store
+    _seed(svc, "User's grandad Kevin sells beetroot" + tail)
+    before = _approved(col)[0]
+    assert "beetroot" + tail.rstrip(".") in before                              # the store kept the punctuation
+    assert _apply(svc, KEV) == int(edited)
+    assert _approved(col) == [before.replace("beetroot", "pumpkins") if edited else before]
+    assert edited or _why(log)[0] in ("follower", "no_row")
+
+
+CLOSED_CLASS = {
+    "determiner": "the a an this that these those which what some any no every each either neither all both half several many much more most few fewer little less enough "
+                  "another other such one two three ten first last same own only",
+    "pronoun": "i me my mine myself we us our ours ourselves you your yours yourself yourselves he him his himself she her hers herself it its itself they them their "
+               "theirs themselves who whom whose whoever someone anybody everything nobody none there",
+    "auxiliary": "am is are was were be been being do does did done doing have has had having will would shall should can could may might must ought need dare used "
+                 "won don isn doesn hasn wouldn cannot t s m d re ve ll",
+    "preposition": "of in on at to for from with by about above across after against along among around before behind below beneath beside between beyond despite down during "
+                   "except inside into like near off onto opposite out outside over past per round since through throughout till toward towards under underneath until up upon "
+                   "via with within without",
+    "conjunction": "and or nor but yet so because although though if unless whether while whilst whereas when where why how than once lest",
+    "adverb": "not never ever always often sometimes seldom rarely hardly now then today yesterday tonight soon later already still just again very too quite rather really "
+              "so almost nearly even also only maybe perhaps probably actually here away",
+    "filler": "oh ah um uh er erm hmm well yes yeah no nope ok okay please sorry hey",
+    "describing": "old older eldest new young youngest dear late former little big good best great favourite real current previous",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(CLOSED_CLASS))
+def test_no_closed_class_word_is_a_relation(kind):
+    """Each category, for both readers: the slot of a row or a correction, and what may count against an edit."""
+    assert set(CLOSED_CLASS) == set(vc.NOT_A_RELATION_BY_CLASS)
+    for word in {*CLOSED_CLASS[kind].split(), *vc.NOT_A_RELATION_BY_CLASS[kind]}:
+        row = f"User's {word} Kevin sells beetroot"
+        assert word in vc.NOT_A_RELATION and vc._open_kin(word) is None, word
+        assert not vc._opens_on(f"User's {word} ", vc._listed_kin(row, "Kevin")) and vc._allow_kin(row, "Kevin") is None, word
+        own, theirs = word in ("my", "our"), word in ("your", "his", "her", "their", "its")                         # a possessive of its own
+        assert vc._stop_kin(row, "Kevin") == (set() if own else {vc._UNREAD}), word                                  # nothing left to read: it stops
+        left = "grandad" if own else vc._UNREAD if theirs else f"{word} grandad"
+        assert vc._stop_kin(f"User's {word} grandad Kevin likes tea", "Kevin") == {left}, word                       # control: a relation is left
+        corr = vc.read(f"correction: my {word} Kevin sells pumpkins, not beetroot")
+        assert corr is None or corr.kin is None, word
+
+
+@pytest.mark.parametrize("word,edited", [*[(w, False) for w in ("will", "can", "could", "under", "through", "hers", "because", "please", "won't", "tomorrow")],
+                                         *[(w, True) for w in ("grandad", "workmate", "landlord", "ex")]])
+def test_a_closed_class_word_never_opens_a_row(store, log, word, edited):
+    svc, col = store
+    _seed(svc, f"User's {word} Kevin sells beetroot")
+    assert _apply(svc, KEV) == int(edited) and _why(log) == ([] if edited else ["opener"])
+    if not edited:
+        _seed(svc, "Kevin sells beetroot")                                       # a row that would be edited, beside the one that cannot be read
+        assert _apply(svc, KEV) == 0 and _why(log)[1:] == ["two_relations"]
+
+
+def test_no_known_relation_is_in_the_deny_set():
+    from memory_gate import _EVT_REL
+
+    known = [w for w in "sister brother mum mom mother dad father wife husband partner son daughter boyfriend girlfriend nan nana grandma aunt uncle cousin nephew niece "
+             "friend boss colleague neighbour mate".split() if re.fullmatch(rf"{vc._REL}|{_EVT_REL}|colleague|neighbour|mate", w)]
+    assert len(known) > 20 and not {*known, *UNLISTED} & vc.NOT_A_RELATION
 
 
 def test_an_age_that_was_corrected_is_not_a_second_person(store, log):
