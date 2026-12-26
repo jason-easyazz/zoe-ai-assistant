@@ -527,24 +527,23 @@ async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory
     the request when its entry point took one (``execute_intent``); a direct call gets one built HERE, before anything is awaited."""
     if acting is None:
         acting = memory_actor.member(user_id)
-    walled: list = []      # the turns ``_forget`` walled to look for their rows; empty again once it goes on to retract them for good
-    try:
-        return await _forget(svc, user_id, topic, acting=acting, also=also, walled=walled)
-    finally:   # any forget drops the member's pending corrections - AFTER their transcript turns went off the record
-        if walled:
-            import turn_forget
+    import turn_forget
 
-            turn_forget.release(user_id, walled)
-        try:   # never raises: a failing clear must not replace the forget's own result or exception
-            import correction_marker
+    with turn_forget.held_walls(user_id) as walls:
+        try:
+            return await _forget(svc, user_id, topic, acting=acting, also=also, walls=walls)
+        finally:   # any forget drops the member's pending corrections - AFTER their transcript turns went off the record
+            if not walls.checking:       # ... but one that ended in the rows-left check changed nothing: they stay too
+                try:   # never raises: a failing clear must not replace the forget's own result or exception
+                    import correction_marker
 
-            correction_marker.forget_user(user_id, reason="forget_topic")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
+                    correction_marker.forget_user(user_id, reason="forget_topic")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
 
 
 async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None,
-                  walled: Optional[list] = None) -> Result:
+                  walls: Any = None) -> Result:
     res = Result()
     groups = topic_groups(topic)
     if not groups:
@@ -691,10 +690,11 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if not rows and not resumed:       # only the member's WORDS match: "it won't be kept" must be true before any of them goes
         try:
             # the turns' own wall FIRST, then the rows: a capture still in flight is refused from here on, so none can land between
-            # this check and the retraction (``forget`` takes the wall down again if nothing is retracted). One that passed the wall
+            # this check and the retraction (``turn_forget.held_walls``: ``forget`` takes them down on every way out). One that passed it
             # just before it went up holds, or waits for, the member's memory lock: let it finish, and the check sees its row
-            if walled is not None:
-                walled += turn_forget.wall(user_id, turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text)))
+            if walls is not None:
+                walls.checking = True
+                walls.put(turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text)))
             async with getattr(svc, "_user_locks", {}).setdefault(user_id, asyncio.Lock()):
                 pass
             left = await _rows_left_from_words(svc, user_id, groups)
@@ -706,6 +706,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             logger.info("forget_topic: user=%s turns match but rows from them do not - nothing changed", user_id)
             res.rows_left = left       # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
             return res
+        if walls is not None:
+            walls.checking = False     # from here on the forget proceeds
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the
     # pending offers, the value registry, the words, the rows): fail closed whenever shadow state exists (a no-op with none),
     # retried by the marker. Nothing was erased, so the member's repeat finds the same turns and rows.
@@ -829,8 +831,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     await memory_forget_cascade.owe_derived(user_id)
     try:
         # the words before the rows, like every forget: the in-flight capture of those turns cannot land
-        if walled:
-            walled.clear()       # from here on they are retracted for good
         res.turns_retracted, res.words_erased = await _erase_words(user_id, groups)
     except Exception as exc:  # noqa: BLE001
         plan.failed()

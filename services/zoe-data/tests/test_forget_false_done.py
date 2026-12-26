@@ -6,12 +6,16 @@ about that, so it won't be kept" while the fact stayed stored and served. Every 
 request the way chat does."""
 from __future__ import annotations
 
+import ast
 import asyncio
+import importlib
+import inspect
 import threading
 import time
 
 import pytest
 
+import correction_marker
 import exact_words
 import forget_topic
 import memory_forgotten
@@ -324,6 +328,190 @@ def test_a_forget_that_changes_nothing_takes_only_its_own_wall_down(svc):
     _seed(svc, "r-row", ROW, dist=NEAR, **LINK)
     assert chat_says(MONEY, A).startswith(forget_topic.CANT_TELL_REPLY)
     assert [e.h for e in turn_forget._live(A, turn_forget._now(None))] == [turn_forget.turn_hash("a remark about the hedge")]
+
+
+# ── the temporary walls: only walls, and down again however the forget ends ───────────────────────────────────────────────────────
+
+SAID = [TEACH, "Corlessa moved her money to the blue tin"]
+AUNT = "please forget the thing about my aunt's money"      # the topic route alone ("X's money" asks the entity forget first)
+INDEXED = "Corlessa hid the money behind the teapots"
+# every await of ``_forget`` between the walls going up and the words being erased, then those of ``_erase_words``: (module, name, which
+# call of it since the walls went up); True: cut there, the forget is still checking and has changed nothing
+AWAITS = [("forget_topic", "_rows_left_from_words", 1, True), ("forget_topic", "_index_hits", 1, True), ("forget_topic", "_floor_rows", 1, True),
+          ("provenance_answers", "any_unforgotten", 1, True), ("os_shadow", "erase_topic", 1, False), ("os_shadow", "plan_erase", 1, False),
+          ("forget_topic", "_index_hits", 2, False), ("forget_topic", "_withdraw_offers", 1, False),
+          ("memory_value_registry", "erase_topic", 1, False), ("memory_forget_cascade", "owe_derived", 1, False),
+          ("forget_topic", "_erase_words", 1, False), ("exact_words", "forget_transcript", 1, False),
+          ("exact_words", "forget_transcript", 2, False), ("forget_topic", "_index_hits", 3, False),
+          ("exact_words", "forget_transcript", 3, False), ("backend", "delete", 1, False)]
+
+
+def _two_turns_and_a_marker(svc, monkeypatch) -> list:
+    """Two noted turns and an index entry about the topic, an unrelated row, a pending correction; returns the ids ``retract`` is given."""
+    for text in SAID:
+        turn_forget.note_user_turn(A, text)
+    asyncio.run(exact_words.get_backend().add(A, "t-1", 1.0, INDEXED, exact_words.tokens_column(INDEXED), "chat"))
+    _seed(svc, "r-other", "User likes teapots", dist=FAR)
+    correction_marker.reset()
+    correction_marker.put(A, "t-fix")
+    given, real = [], turn_forget.retract
+    monkeypatch.setattr(turn_forget, "retract", lambda user, turn, **k: (given.append(turn.tid), real(user, turn, **k))[1])
+    return given
+
+
+def _walls_are_only_the_retracted(given: list, kept: bool) -> None:
+    assert turn_forget._held == {}
+    assert {e.tid for e in turn_forget._live(A, turn_forget._now(None))} == set(given)
+    assert all(t.text or t.tid in given for t in turn_forget._turns[A])
+    assert bool(correction_marker.pending(A)) is kept
+    assert not kept or (given == [] and _turns() == SAID)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("module,name,call,checking", AWAITS, ids=[f"{n}-{c}" if m != "os_shadow" else f"shadow-{n}" for m, n, c, _ in AWAITS])
+def test_no_temporary_wall_outlives_a_forget_cut_short(svc, monkeypatch, module, name, call, checking, error):
+    given = _two_turns_and_a_marker(svc, monkeypatch)
+    owner = exact_words.get_backend() if module == "backend" else importlib.import_module(module)
+    real, calls = getattr(owner, name), []
+
+    async def cut(*a, **k):
+        if turn_forget._held:
+            calls.append(1)
+            if len(calls) == call:
+                raise error("cut")
+        return await real(*a, **k)
+    monkeypatch.setattr(owner, name, cut)
+    try:
+        res = asyncio.run(forget_topic.forget(svc, A, "Corlessa's money"))
+    except (RuntimeError, asyncio.CancelledError):
+        res = None
+    assert len(calls) >= call, "never reached: this case proves nothing"
+    assert res is None or res.store_down or (name, call) == ("forget_transcript", 3)      # that one only backs the index delete up
+    _walls_are_only_the_retracted(given, checking)
+
+
+def test_the_awaits_above_are_all_of_them():
+    def awaited(fn) -> list:
+        out = []
+
+        def walk(node):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.AsyncFunctionDef, ast.Lambda, ast.ExceptHandler)):
+                    continue                                              # its own call / only on the way out
+                walk(child)
+                if isinstance(child, ast.Await):
+                    f = getattr(child.value, "func", None)                # None: "await (a() if x else b())", after the words are erased
+                    out.append((child.lineno, getattr(f, "attr", None) or getattr(f, "id", "")))
+                elif isinstance(child, ast.Call) and getattr(child.func, "attr", "") == "put":
+                    out.append((child.lineno, "put"))
+        walk(ast.parse(inspect.getsource(fn)).body[0])
+        return [n for _line, n in sorted(out)]
+    body = awaited(forget_topic._forget)
+    between = body[body.index("put") + 1:body.index("_erase_words") + 1]
+    assert between and set(between + awaited(forget_topic._erase_words) + awaited(forget_topic._rows_left_from_words)) == {n for _, n, _, _ in AWAITS}
+
+
+class _CutAt:
+    """Await ``coro`` and cancel it at its ``k``-th real suspension while a temporary wall is up."""
+
+    def __init__(self, coro, k: int) -> None:
+        self.coro, self.k, self.n = coro, k, 0
+
+    def __await__(self):
+        it = self.coro.__await__()
+        step, val = it.send, None
+        while True:
+            try:
+                fut = step(val)
+            except StopIteration as done:
+                return done.value
+            step, val = it.send, None
+            if turn_forget._held:
+                self.n += 1
+                if self.n == self.k:
+                    step, val = it.throw, asyncio.CancelledError()
+                    continue
+            yield fut
+
+
+def test_a_cancel_at_any_real_suspension_leaves_no_temporary_wall(svc, monkeypatch):
+    k, cut = 0, 0
+    while True:
+        k += 1
+        turn_forget.reset()
+        with monkeypatch.context() as mp:
+            given = _two_turns_and_a_marker(svc, mp)
+
+            async def go():
+                at = _CutAt(forget_topic.forget(svc, A, "Corlessa's money"), k)
+                try:
+                    await at
+                except asyncio.CancelledError:
+                    pass
+                return at.n
+            reached = asyncio.run(go())
+            assert turn_forget._held == {}
+            assert {e.tid for e in turn_forget._live(A, turn_forget._now(None))} == set(given)
+        if reached < k:
+            break                                                        # it ran to its end: every suspension was cut once
+        cut += 1
+    assert cut >= 2 and len(given) == 2 and [t for t in _turns()] == ["", ""]
+
+
+def test_a_cancel_while_waiting_for_a_write_leaves_nothing(svc, monkeypatch):
+    given = _two_turns_and_a_marker(svc, monkeypatch)
+
+    async def go():
+        async with svc._user_locks.setdefault(A, asyncio.Lock()):         # a write is under way
+            task = asyncio.create_task(forget_topic.forget(svc, A, "Corlessa's money"))
+            while not turn_forget._held:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    asyncio.run(go())
+    _walls_are_only_the_retracted(given, True)
+
+
+def test_a_forget_that_changes_nothing_has_no_effect_but_the_wall(svc, monkeypatch, caplog):
+    turn_forget.note_user_turn(A, TEACH)
+    _seed(svc, "r-row", ROW, dist=NEAR, **LINK)
+    correction_marker.reset()
+    correction_marker.put(A, "t-fix")
+    for n in range(turn_forget._MAX_RETRACTED):                          # as many standing walls as a member may have: none is pushed out
+        turn_forget.retract("other-member", turn_forget.Turn("x", 1.0, f"h{n}", 9000 + n))
+        with turn_forget._LOCK:
+            turn_forget._retracted[A] = list(turn_forget._retracted["other-member"])
+    seen, real = [], forget_topic._floor_rows
+
+    async def during(*a, **k):
+        seen.append(turn_forget._live(A, turn_forget._now(None)))
+        return await real(*a, **k)
+    monkeypatch.setattr(forget_topic, "_floor_rows", during)
+
+    def state():
+        return (list(turn_forget._retracted.items()), correction_marker.pending(A), correction_marker.generation(A), _turns()[0],
+                {k: (t, dict(m)) for k, (t, m) in svc._col.rows.items()})
+    before = state()
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        assert chat_says(AUNT, A).startswith(forget_topic.CANT_TELL_REPLY)
+    assert state() == before and len(correction_marker.pending(A)) == 1
+    assert "retracted=1" not in caplog.text and "PENDING_CORRECTION" not in caplog.text
+    assert [e.h for e in seen[0]][-1] == turn_forget.turn_hash(TEACH)    # control: the wall was up during the check
+    assert len(seen[0]) == turn_forget._MAX_RETRACTED + 1
+
+
+def test_a_forget_that_proceeds_clears_the_corrections_as_on_main(svc, monkeypatch):
+    turn_forget.note_user_turn(A, TEACH)
+    correction_marker.reset()
+    correction_marker.put(A, "t-fix")
+    clears, real = [], correction_marker.forget_user
+    monkeypatch.setattr(correction_marker, "forget_user", lambda user, reason="forget": (clears.append(reason), real(user, reason))[1])
+    assert chat_says(AUNT, A).startswith("Done")
+    assert clears == ["forget_turn", "forget_turn", "forget_topic"] and correction_marker.pending(A) == []
 
 
 # ── real forgets still work with the request noted ───────────────────────────────────────────────────────────────────────────────

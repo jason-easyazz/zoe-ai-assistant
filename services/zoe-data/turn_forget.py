@@ -78,6 +78,7 @@ class _Retracted:
 
 _turns: "OrderedDict[str, deque]" = OrderedDict()
 _retracted: "OrderedDict[str, list]" = OrderedDict()
+_held: dict = {}      # {id(held_walls): (user_id, its walls)} - up only while that forget runs
 # (user_id, turn instance id or 0 when the turn was never noted, turn hash) of the capture running in this context
 _CAPTURE: contextvars.ContextVar = contextvars.ContextVar("zoe_turn_forget_capture", default=None)
 
@@ -268,21 +269,27 @@ def retract(user_id: str, turn: Turn, *, now: Optional[float] = None) -> None:
         logger.warning("turn_forget.retract failed", exc_info=True)
 
 
-def wall(user_id: str, turns: list) -> list:
-    """``retract`` each of ``turns`` while a forget looks for the rows they left; the ones THIS call walled, for ``release``."""
-    up = {e.tid for e in _live(user_id, _now(None))}
-    fresh = [t for t in turns if t.tid not in up]
-    for t in fresh:
-        retract(user_id, t)
-    return fresh
+class held_walls:
+    """``with held_walls(user_id) as walls:`` the TEMPORARY walls of one forget that is still finding out whether it can say "done".
+    ``walls.put(turns)`` refuses those turns' late writes exactly as ``retract`` does and does nothing else (no marker cleared, no
+    standing wall replaced or pushed out, nothing logged as retracted); leaving the block, on any path, takes every one down. What the
+    forget really retracted has its own wall (``retract``) by then. ``checking``: the forget has changed nothing yet."""
 
+    def __init__(self, user_id: str) -> None:
+        self._user, self._mine, self.checking = user_id, [], False
 
-def release(user_id: str, turns: list) -> None:
-    """Take down the walls ``wall`` put up: the forget changed nothing, so those turns are not retracted after all."""
-    gone = {t.tid for t in turns}
-    with _LOCK:
-        if gone and user_id in _retracted:
-            _retracted[user_id] = [e for e in _retracted[user_id] if e.tid not in gone]
+    def __enter__(self) -> "held_walls":
+        return self
+
+    def put(self, turns: list) -> None:
+        until = _now(None) + RETRACT_TTL_S
+        self._mine += [_Retracted(t.tid, t.h, until) for t in turns]
+        with _LOCK:
+            _held[id(self)] = (self._user, tuple(self._mine))
+
+    def __exit__(self, *exc: Any) -> None:
+        with _LOCK:
+            _held.pop(id(self), None)
 
 
 def mark_forgotten(user_id: str, turn: Turn) -> None:
@@ -301,7 +308,8 @@ def mark_forgotten(user_id: str, turn: Turn) -> None:
 
 def _live(user_id: str, t: float) -> list:
     with _LOCK:
-        return [e for e in (_retracted.get(user_id) or []) if e.until >= t]
+        held = [e for owner, walls in _held.values() if owner == user_id for e in walls]
+        return [e for e in (_retracted.get(user_id) or []) + held if e.until >= t]
 
 
 class capture_scope:
@@ -536,6 +544,7 @@ def reset() -> None:  # tests
     with _LOCK:
         _turns.clear()
         _retracted.clear()
+        _held.clear()
         _unerased.clear()
 
 
