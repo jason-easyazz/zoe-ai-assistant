@@ -842,7 +842,8 @@ async def resolve(
     `phase` splits the run in two for a caller whose own stages sit between them (the voice lane's confirmation gate, Skybridge cards
     and keyword intents): ``"conversation"`` runs only the tiers about WHAT THE PERSON JUST SAID (correction, pull, the person half,
     identity, "remember that") and returns; ``"domain"`` runs only what is left (Tier-0, the router, the domain experts). ``None`` is
-    both, in the documented order - what chat does.
+    both, in the documented order - what chat does. ``"forget"`` answers only a forget instruction (``_forget_turn``, in the wrapper
+    below): what a ``forget_after_scope`` lane asks once it knows the member.
 
     Returns a `DispatchResult` (`.reply`, `.domain`, `.intent`, `.ui`, `.tier`) or
     `None` when nothing confident matches (caller should fall to its brain lane).
@@ -866,7 +867,7 @@ async def resolve(
         import expert_dispatch as _xd
 
         if not _xd.is_enabled():
-            return await _forget_tier(text, user_id, prof, channel, extra_ctx, dry=dry, phase=phase)
+            return None
 
         if phase != "domain":
             cq = await _conversation_quality_tier(
@@ -900,14 +901,8 @@ async def resolve(
             if atr is not None:
                 return atr
 
-            # A forget instruction is the forget route's, never a domain expert's or the brain's (forget_route).
-            fgt = await _forget_tier(text, user_id, prof, channel, extra_ctx, dry=dry, phase=phase)
-            if fgt is not None:
-                return fgt
             if phase == "conversation":
                 return None
-        if prof.get("forget_after_scope") and not dry and _is_forget(text):
-            return None                 # no router, no expert: the lane's own scope gate, then the forget route
 
         # Tier-0 — deterministic regex read shortcut (opt-in per channel).
         # `tier0_defer_intents` (from the channel profile) names read intents this
@@ -986,8 +981,7 @@ async def resolve(
         return res
     except Exception as exc:  # never let the fast path break a turn
         logger.warning("fast_tiers.resolve failed (non-fatal): %s", exc)
-        # an earlier tier broke: a forget is still answered by the forget route, never left to the brain
-        return await _forget_tier(text, user_id, prof, channel, extra_ctx, dry=dry, phase=phase)
+        return None
 
 
 def _is_forget(text: str) -> bool:
@@ -1000,19 +994,38 @@ def _is_forget(text: str) -> bool:
         return False
 
 
-async def _forget_tier(text: str, user_id: str, prof: dict, channel: Optional[str], extra_ctx: Optional[dict], *, dry: bool,
-                       phase: Optional[str] = None):
-    """``forget_route.answer`` for this turn, or None. Dry runs (the replay harness) erase nothing; a channel whose profile says
-    ``forget_after_scope`` calls the route itself once it knows the member; ``phase="domain"`` already had its turn. NEVER raises."""
-    if dry or phase == "domain" or prof.get("forget_after_scope"):
+async def _forget_turn(text: str, user_id: str, session_id: str, kwargs: dict):
+    """The answer to a turn the forget route owns. It runs before every tier that can take a turn as the answer to something Zoe asked,
+    showed or said (``_resolve_tiers``), so no open question, card or router ever sees the words. In order:
+
+    1. "forget that" right after an answer NAMED a row (or the row the member tapped) means that row: ``_provenance_tier``.
+    2. What Zoe had asked before is over: the member moved on, and a later "yes" must not answer it.
+    3. ``forget_route.answer``.
+
+    A channel whose profile says ``forget_after_scope`` gets None unless it asks with ``phase="forget"``, once it knows the member.
+    NEVER raises."""
+    channel, ctx = kwargs.get("channel"), kwargs.get("extra_ctx") or {}
+    if profile_for(channel).get("forget_after_scope") and kwargs.get("phase") != "forget":
         return None
+    res = await _provenance_tier(text, user_id, session_id, kwargs, forget=True)
     try:
         import forget_route
 
-        return await forget_route.answer(text, user_id, speaker_verified=(extra_ctx or {}).get("speaker_verified"), lane=channel or "")
+        forget_route.end_open_questions(user_id, session_id, str(ctx.get("panel_id") or ""))
+        if res is not None:
+            return res
+        res = await forget_route.answer(text, user_id, speaker_verified=ctx.get("speaker_verified"), lane=channel or "")
     except Exception as exc:  # never let the tier break a turn
-        logger.warning("fast_tiers forget tier failed (non-fatal): %s", type(exc).__name__)
-        return None
+        logger.warning("fast_tiers forget turn failed (non-fatal): %s", type(exc).__name__)
+        return res
+    if res is not None:
+        try:
+            import memory_provenance as _mp
+
+            _mp.note_direct_reply(user_id, res.tier, session_id, domain=res.domain)
+        except Exception:  # noqa: BLE001
+            pass
+    return res
 
 
 async def _hop_owns_turn(text: str, user_id: str) -> bool:
@@ -1050,9 +1063,10 @@ import functools as _functools
 _resolve_core = resolve
 
 
-async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dict):
+async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dict, *, forget: bool = False):
     """The provenance / memory-control tier, or None. Numbers the turn and claims an off-the-record turn FIRST (every turn, so the
-    ledger stays aligned), then answers a recognised shape. NEVER raises."""
+    ledger stays aligned), then answers a recognised shape. ``forget``: the forget route owns this turn, so only "forget that" said of
+    a row Zoe just named is answered here; any other forget is never read as the correction of that row. NEVER raises."""
     try:
         import memory_provenance as _mp
 
@@ -1063,6 +1077,10 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
             return None
         _mp.note_user_turn(uid, text, session_id)
         _mp.claim_turn(uid, text)
+        import provenance_answers as _pa
+
+        if forget and not _pa.is_forget_it(text):
+            return None
         # memories by voice (ZOE_MEMORIES_VOICE, default OFF = returns before any work): on a panel, "what do you know about me?"
         # answers for the TURN's member (voice session / fresh PIN) with a private card; "forget that I ..." and the tapped-row
         # correction go through the existing audited forget / correction paths. Inside this tier so the turn is numbered first.
@@ -1073,8 +1091,6 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
         if answered is not None:
             _mp.note_direct_reply(uid, "memories", session_id, domain="memory")
             return answered
-        import provenance_answers as _pa
-
         reply = await _pa.handle(
             text, uid, session_id, channel=kwargs.get("channel"),
             speaker_verified=(kwargs.get("extra_ctx") or {}).get("speaker_verified"),
@@ -1124,6 +1140,12 @@ async def _feedback_tier(text: str, user_id: str, session_id: str, kwargs: dict)
     except Exception as exc:  # never let the tier break a turn
         logger.warning("fast_tiers feedback tier failed (non-fatal): %s", exc)
         return None
+
+
+async def distress(text: str, user_id: str):
+    """The distress hand-off alone, for a lane that answers a forget itself (``phase="forget"``): it comes before everything, the identity
+    gate included. NEVER raises."""
+    return await _distress_tier(text, user_id, {})
 
 
 def _qa7_conversation_tier(text: str, user_id: str):
@@ -1304,6 +1326,11 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
         except Exception:  # noqa: BLE001 - the binding never breaks a turn
             return False
 
+    # A forget instruction is the forget route's: no tier below may take it as an answer, a correction or a command (a dry replay
+    # erases nothing and runs as any other turn).
+    claimed = kwargs.get("allow_writes") is not False and _is_forget(text)
+    if kwargs.get("phase") == ("domain" if claimed else "forget"):
+        return None
     if kwargs.get("phase") == "domain" and await _offer_reply_deferred():
         return None
     # `phase="domain"` is the second half of a split run (the caller ran `phase="conversation"` already): the wrapper tiers
@@ -1311,9 +1338,12 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
     if kwargs.get("phase") != "domain":
         _routines_turn_begins(session_id)
         calendar_memo = _take_calendar_read(user_id, session_id, kwargs)
-        answered = await _distress_tier(text, user_id, kwargs)
-        if answered is not None:
-            return answered
+        if kwargs.get("phase") != "forget":          # that caller ran ``distress`` itself, before its identity gate
+            answered = await _distress_tier(text, user_id, kwargs)
+            if answered is not None:
+                return answered
+        if claimed:
+            return await _forget_turn(text, user_id, session_id, kwargs)
         # "No, Friday" right after a typed calendar answer: the read for Friday, before the feedback / correction / hold-the-fact
         # tiers can take it for a dispute of a stored fact. Only when the previous turn left a calendar memo.
         if calendar_memo is not None:

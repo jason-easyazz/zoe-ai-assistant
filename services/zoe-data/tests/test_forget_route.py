@@ -97,10 +97,7 @@ def _says(rig, lane, text):
 
 def _by_route(out, reply) -> None:
     assert out.reply == reply and not out.brain_reached, out
-    if out.lane != "voice":                                  # the spoken lane answers after its scope gate, outside fast_tiers.resolve
-        assert out.stage.startswith("tier:forget_route:"), out.stage
-    else:
-        assert out.stage.startswith("voice:expert:memory:memory_forget_"), out.stage
+    assert out.stage.startswith("tier:forget_route:"), out.stage
 
 
 @pytest.mark.parametrize("lane", LANES)

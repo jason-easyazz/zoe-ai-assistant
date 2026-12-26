@@ -10,8 +10,10 @@ The contract:
   ``turn_forget.is_forget_instruction`` and the reading is ``intent_router.detect_intent`` / ``forget_topic.parse``.
 * ``answer`` runs the EXISTING handlers (``execute_intent``) and always returns a reply for a turn ``decide`` claimed: a handler
   that fails or says nothing becomes the honest unfinished line, a target nobody can name is asked for. Never the brain.
-* Callers: ``fast_tiers.resolve`` (every channel), and the voice lane after its identity gate (``forget_after_scope``), before any
-  card, keyword or public answer of its own.
+* Caller: ``fast_tiers.resolve`` (``_forget_turn``), first of every tier but the distress hand-off. The voice lane asks for it itself
+  (``phase="forget"``) after its identity steps and before everything that could take the words as an answer: the item card, the open
+  form, a waiting confirmation, any other question of Zoe's. Those questions are then over (``end_open_questions``).
+* "forget that" right after an answer named a note means THAT note (``provenance_answers`` / the tapped row), before anything here.
 * A turn claimed here is never picked as what a forget points at: ``turn_forget.never_a_target`` asks the same detector.
 
 Not claimed, so routed exactly as before: a dismissal ("forget it", "forget about my day"), a bare "forget about Dana" (the router
@@ -22,7 +24,8 @@ questions and reported speech about forgetting, and "forget the milk".
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+import sys
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,34 @@ EVERYTHING_REPLY = ("I can't forget everything at once, so nothing was changed. 
                     "Tell me one person or thing to forget and I'll do that.")
 GUEST_REPLY = "I don't keep memories in guest sessions, so there's nothing for me to forget."
 _FORGET_INTENTS = ("memory_forget_entity", "memory_forget_last")
+
+
+def _drop(store: str, key: Callable) -> Callable:
+    return lambda mod, user, session, panel: getattr(mod, store).pop(key(user, session, panel), None)
+
+
+#: module -> how the question it left open for this member, conversation or panel is ended. Looked up, never imported: a module that is
+#: not loaded has asked nothing. (The routines walk and a named note end by themselves: ``fast_tiers._routines_turn_begins`` / the turn count.)
+_OPEN_QUESTIONS = (
+    ("ask_when_ambiguous", _drop("_PENDING", lambda u, s, p: (u, s))),       # "Which Marisol do you mean?"
+    ("voice_enrollment", _drop("_PENDING", lambda u, s, p: u)),              # "Shall I learn your voice?"
+    ("transcript_check", _drop("_PENDING", lambda u, s, p: s)),              # the morning "want to look at them?"
+    ("transcript_check", _drop("_LISTEN", lambda u, s, p: u)),               # "say it": the next words are the missing word
+    ("notification_tail", _drop("_PENDING", lambda u, s, p: s)),             # "you also have 3 notifications"
+    ("memories_voice", _drop("_TAPS", lambda u, s, p: p)),                   # a tapped memory waiting for its correction
+)
+
+
+def end_open_questions(user_id: str, session_id: str, panel_id: str = "") -> None:
+    """The member said a forget instead of answering: whatever Zoe had asked is over, so a later "yes" or name never answers it. Never raises."""
+    for module, end in _OPEN_QUESTIONS:
+        mod = sys.modules.get(module)
+        if mod is None:
+            continue
+        try:
+            end(mod, (user_id or "").strip(), (session_id or "").strip(), (panel_id or "").strip())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("forget_route could not end an open question (%s): %s", module, type(exc).__name__)
 
 
 def decide(text: str) -> Optional[Any]:
