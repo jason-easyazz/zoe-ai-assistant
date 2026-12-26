@@ -69,7 +69,7 @@ def test_two_plain_same_name_people_abstain_even_when_old_value_matches_one(a, b
     assert svc.edits == []
     line = next(r.getMessage() for r in caplog.records if "VALUE_CORRECTION_AMBIGUOUS_SUBJECT" in r.getMessage())
     assert line == f"VALUE_CORRECTION_AMBIGUOUS_SUBJECT user={UID} rows=1 people=2"
-    assert "quorbel" not in caplog.text.lower() and "41" not in caplog.text    # counts only
+    assert "quorbel" not in caplog.text.lower() and not [m for m in caplog.messages if "41" in m]    # counts only (the text also holds line numbers)
 
 
 def test_negative_control_old_guard_alone_applies_silently(monkeypatch):

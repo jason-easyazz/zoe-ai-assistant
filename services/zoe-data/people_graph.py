@@ -237,26 +237,11 @@ async def resolve_person(db, user_id: str, name: str, *, allow_prefix: bool = Tr
     return Resolution("ambiguous", tier, handle, matches)
 
 
-async def people_named(db, user_id: str, name: str) -> list:
-    """The ids of ALL this user's live people who carry ``name`` as whole words of their name ("Ann": Ann and Ann Park, never Annabel).
-    For a caller that must not touch the wrong one: unlike ``resolve_person`` a whole-name hit does not hide the others, and a failed
-    read RAISES, it is never "nobody"."""
-    q = set(name_tokens(name))
-    if not q or not user_id:
-        raise ValueError("a name and a member are needed")
-    rows = await _all(db, "SELECT id, name FROM people WHERE user_id = ? AND deleted = 0", (user_id,))
-    return [str(r[0]) for r in rows if q <= set(name_tokens(str(r[1] or "")))]
-
-
-async def names_on_file(db, user_id: str) -> dict:
-    """``{id: name}`` of ALL this user's live people. A failed read RAISES, it is never "nobody"."""
-    return {str(r[0]): str(r[1] or "") for r in await _all(db, "SELECT id, name FROM people WHERE user_id = ? AND deleted = 0", (user_id,))}
-
-
-async def role_on_file(db, user_id: str, person_id: str) -> str:
-    """What this person is to the member (``people.relationship``), "" when none is stored. A failed read RAISES, it is never "none"."""
-    rows = await _all(db, "SELECT relationship FROM people WHERE id = ? AND user_id = ? AND deleted = 0", (person_id, user_id))
-    return str(rows[0][0] or "").strip() if rows else ""
+async def people_on_file(db, user_id: str) -> dict:
+    """``{id: (name, relationship to the member, "" when none is stored)}`` of ALL this user's live people. For a caller that must not touch
+    the wrong one: a failed read RAISES, it is never "nobody"."""
+    rows = await _all(db, "SELECT id, name, relationship FROM people WHERE user_id = ? AND deleted = 0", (user_id,))
+    return {str(r[0]): (str(r[1] or ""), str(r[2] or "").strip()) for r in rows}
 
 
 async def resolve_person_id(db, user_id: str, name: str, *, allow_prefix: bool = True) -> Optional[str]:

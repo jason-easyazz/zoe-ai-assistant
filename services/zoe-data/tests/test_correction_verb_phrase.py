@@ -1367,44 +1367,179 @@ def test_an_unconfirmed_row_proves_no_relation(store, log):
     assert _apply(svc, MATE_SAID) == 0 and _why(log) == ["relation_unproven"]
 
 
-@pytest.mark.parametrize("theirs,mine,said,want", [
-    ("User's uncle Kevin sells beetroot", MARKET, KEV, 1),                      # their other word does not stop mine
-    ("User's workmate Kevin sells beetroot", "Kevin sells beetroot", MATE_SAID, 0),    # their word proves nothing of mine
-])
-def test_another_members_rows_never_count(monkeypatch, store, log, theirs, mine, said, want):
-    """Even if the store handed them over (its own wall is not what is tested here)."""
-    svc, col = store
-    _seed(svc, theirs, mine)
-    real = svc.list_by_status
-    next(m for d, m in col.rows.values() if d == theirs).update(user_id="member-b", wing="member-b")
-
-    async def leaky(**kw):
-        got = list(await real(**kw))
-        other = list(await real(**{**kw, "user_id": "member-b"}))
-        assert kw.get("status") == "pending" or [r.text for r in other] == [theirs]
-        return got + other
-    monkeypatch.setattr(svc, "list_by_status", leaky)
-    assert _apply(svc, said) == want and _why(log) == ([] if want else ["relation_unproven"])
-    assert theirs in _approved(col) and (mine in _approved(col)) is (want == 0)
-
-
-def test_more_rows_than_were_read_prove_nothing(monkeypatch, store, log):
-    svc, col = store
-    _seed(svc, MARKET)
-    monkeypatch.setattr(vc, "SCAN_LIMIT", 1)
-    assert _apply(svc, KEV) == 0 and _approved(col) == [MARKET] and _why(log) == ["unknown_person"]
-
-
-def test_control_a_turn_that_does_put_him_on_file_lets_the_correction_through(monkeypatch, store, people_db, log):
-    monkeypatch.setenv("ZOE_PERSON_BIRTHDAY_CAPTURE_ENABLED", "true")
-    svc, col = store
-    assert asyncio.run(people_db("Kevin's birthday is 7 August 1950", "birthday", "7 August 1950"))[1] == ["Kevin"]
-    _seed(svc, SELLS.format("grandad"))
-    assert _apply(svc, KEV) == 1 and SELLS.format("grandad").replace("beetroot", "pumpkins") in _approved(col) and _why(log) == []
-
+# ── one evidence read, one decision: every stop holds in every branch (review of 0e2de683c) ─────────────────────────────────────
 
 KEV_LINK = {"entity_type": "person", "entity_id": "p-kev"}
 ELSEWHERE = {"entity_type": "person", "entity_id": "p-2"}
+BRANCHES = {        # rows, correction, people on file, rows edited when nothing stops it
+    "listed-nobody": ([SELLS.format("nephew")], KEV, [], 1), "listed-filed": ([SELLS.format("nephew")], KEV, ONE, 1),
+    "unlisted-own-rows": ([MARKET], KEV, [], 1), "unlisted-filed": ([MARKET], KEV, ONE, 1),
+    "said-own-rows": (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, [], 1),
+    "said-filed": (["Kevin sells beetroot"], MATE_SAID, ONE, 1),
+    "bare-nobody": (["Kevin sells beetroot"], KEV, [], 1), "bare-filed": (["Kevin sells beetroot"], KEV, ONE, 1),
+}
+
+
+def _put(col, text, status, **meta):
+    """A row straight into the store, whatever its writer would have done with it."""
+    base = {"user_id": UID, "wing": UID, "memory_type": "fact", "added_at": "2026-12-01T00:00:00Z"}
+    col.rows[f"put-{len(col.rows)}"] = (text, {**base, "status": status, **meta})
+
+
+def _fill(status):
+    def go(_mp, _svc, col):
+        for i in range(vc.SCAN_LIMIT):
+            _put(col, f"Quenda likes tea number {i}", status)
+    return go
+
+
+def _down(status):
+    def go(monkeypatch, svc, _col):
+        real = svc.list_own_by_status_strict
+
+        async def read(**kw):
+            if kw["status"] == status:
+                raise RuntimeError("store down")
+            return await real(**kw)
+        monkeypatch.setattr(svc, "list_own_by_status_strict", read)
+    return go
+
+
+def _row(text, status, **meta):
+    return lambda _mp, _svc, col: _put(col, text, status, **meta)
+
+
+TROUBLES = {
+    "pending-linked-elsewhere": (_row("Kevin likes tea", "pending", **ELSEWHERE), "linked_elsewhere"),
+    "pending-longer-name": (_row("Kevin likes tea", "pending", **_pending("slug:kevin_moss")), "linked_elsewhere"),
+    "approved-linked-elsewhere": (_row("Kevin likes tea", "approved", **ELSEWHERE), "linked_elsewhere"),
+    "pending-two-relations": (lambda _mp, _svc, col: [_put(col, f"User's {w} Kevin likes tea", "pending") for w in ("uncle", "tailor")], "two_relations"),
+    "approved-two-relations": (lambda _mp, _svc, col: [_put(col, f"User's {w} Kevin likes tea", "approved") for w in ("uncle", "tailor")], "two_relations"),
+    "pending-of-another": (_row("Quenda's uncle Kevin likes tea", "pending"), "two_relations"),
+    "approved-of-another": (_row("Quenda's uncle Kevin likes tea", "approved"), "two_relations"),
+    "approved-full-page": (_fill("approved"), "scan_incomplete"), "pending-full-page": (_fill("pending"), "scan_incomplete"),
+    "approved-unreadable": (_down("approved"), "scan_incomplete"), "pending-unreadable": (_down("pending"), "scan_incomplete"),
+}
+
+
+def _branch(monkeypatch, store, graph, branch):
+    svc, col = store
+    rows, said, people, n = BRANCHES[branch]
+    monkeypatch.setattr(vc, "SCAN_LIMIT", 6)
+    for text in rows:
+        _put(col, text, "approved")
+    graph(people + [("p-2", "Corvin")])
+    return svc, col, sorted(rows), said, n
+
+
+@pytest.mark.parametrize("trouble", sorted(TROUBLES))
+@pytest.mark.parametrize("branch", sorted(BRANCHES))
+def test_every_stop_holds_in_every_branch(monkeypatch, store, graph, effects, log, branch, trouble):
+    svc, col, rows, said, _n = _branch(monkeypatch, store, graph, branch)
+    make, why = TROUBLES[trouble]
+    make(monkeypatch, svc, col)
+    before = dict(col.rows)
+    assert _apply(svc, said) == 0 and col.rows == before
+    assert _why(log) == [why] and effects == [] and not vc._REMEMBERED
+
+
+@pytest.mark.parametrize("calm", ["nothing", "pending-own-link", "pending-no-link", "one-row-short-of-a-page"])
+@pytest.mark.parametrize("branch", sorted(BRANCHES))
+def test_control_every_branch_edits_when_nothing_stops_it(monkeypatch, store, graph, log, branch, calm):
+    svc, col, rows, said, n = _branch(monkeypatch, store, graph, branch)
+    if calm.startswith("pending"):
+        _put(col, "Kevin likes tea", "pending", **(_pending("slug:kevin") if calm == "pending-own-link" else {}))
+    if calm == "one-row-short-of-a-page":
+        for i in range(vc.SCAN_LIMIT - 1):
+            _put(col, f"Quenda likes tea number {i}", "pending")
+    assert _apply(svc, said) == n and _why(log) == [] and sum("pumpkins" in d for d in _approved(col)) == n
+
+
+@pytest.mark.parametrize("branch", sorted(BRANCHES))
+def test_an_unreadable_people_file_stops_every_branch(monkeypatch, store, graph, log, branch):
+    svc, col, rows, said, _n = _branch(monkeypatch, store, graph, branch)
+    graph("no table")
+    assert _apply(svc, said) == 0 and _approved(col) == rows and _why(log) == ["graph_unreadable"]
+
+
+@pytest.mark.parametrize("branch", sorted(BRANCHES))
+def test_every_branch_decides_from_the_same_one_read(monkeypatch, store, graph, branch):
+    """The same three reads whatever the branch, all made before anything is decided, and none by what decides."""
+    import people_graph
+
+    svc, col, _rows, said, n = _branch(monkeypatch, store, graph, branch)
+    seen = []
+
+    def spy(owner, attr, tag):
+        real = getattr(owner, attr)
+
+        async def call(*a, **k):
+            seen.append(tag + (":" + k["status"] if "status" in k else ""))
+            return await real(*a, **k)
+        monkeypatch.setattr(owner, attr, call)
+    for attr in [a for a in dir(svc) if a.startswith("list_") and asyncio.iscoroutinefunction(getattr(svc, a))]:
+        spy(svc, attr, attr)
+    spy(people_graph, "people_on_file", "people")
+    decide = vc._strict_decision
+
+    def decided(corr, ev):
+        seen.append("decide")
+        try:
+            return decide(corr, ev)
+        finally:
+            seen.append("decided")
+    monkeypatch.setattr(vc, "_strict_decision", decided)
+    assert _apply(svc, said) == n
+    assert seen[:5] == ["list_own_by_status_strict:approved", "list_own_by_status_strict:pending", "people", "decide", "decided"]
+    assert "list_by_status:approved" not in seen and "list_by_status:pending" not in seen
+
+
+def test_nothing_that_decides_can_read():
+    """Structural: the decision and all it calls in the module are plain functions of the evidence: no await, no store, no database."""
+    import ast
+
+    tree = ast.parse(Path(vc.__file__).read_text(encoding="utf-8"))
+    defs = {f.name: f for f in tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    todo, seen = ["_strict_decision"], set()
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        assert isinstance(defs[name], ast.FunctionDef), name
+        names = {n.id for n in ast.walk(defs[name]) if isinstance(n, ast.Name)} | {a.arg for a in ast.walk(defs[name]) if isinstance(a, ast.arg)}
+        assert not names & {"svc", "db", "user_id", "get_memory_service", "get_db_ctx"}, name
+        todo += [n for n in names if n in defs]
+    assert {"_own_rows_stop", "_link_stop", "_plain_subjects", "_strict_row"} <= seen
+    ev = next(n for n in ast.walk(defs["apply"]) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_strict_decision")
+    assert "_name_evidence" in ast.dump(ev)
+    assert "list_" in ast.dump(defs["_name_evidence"]) and "list_" not in ast.dump(defs["apply"])
+
+
+@pytest.mark.parametrize("status", ["approved", "pending"])
+@pytest.mark.parametrize("theirs", ["User's uncle Kevin sells beetroot", "User's workmate Kevin likes tea"])
+@pytest.mark.parametrize("branch", sorted(BRANCHES))
+def test_another_members_row_is_never_fetched(monkeypatch, store, graph, log, branch, theirs, status):
+    """Their row sits in this member's wing, where ``list_by_status`` finds it: the query itself must leave it out, and it counts neither way."""
+    svc, col, _rows, said, n = _branch(monkeypatch, store, graph, branch)
+    _put(col, theirs, status, user_id="member-b", **ELSEWHERE)
+    assert theirs in [r.text for r in asyncio.run(svc.list_by_status(user_id=UID, status=status))]       # the leak is real
+    fetched, real = [], col.get
+
+    def get(**kw):
+        got = real(**kw)
+        fetched.extend(got["documents"])
+        return got
+    monkeypatch.setattr(col, "get", get)
+    assert _apply(svc, said) == n and _why(log) == [] and fetched and theirs not in fetched
+    assert theirs in [d for d, _m in col.rows.values()]
+
+
+def test_another_members_row_proves_nothing(store, graph, log):
+    svc, col = store
+    _put(col, "Kevin sells beetroot", "approved")
+    _put(col, "User's workmate Kevin sells beetroot", "approved", user_id="member-b")
+    assert _apply(svc, MATE_SAID) == 0 and _why(log) == ["relation_unproven"]
 
 
 @pytest.mark.parametrize("rel,people", [("workmate", ONE), ("nephew", ONE), ("nephew", []), ("workmate", []), (None, ONE), (None, [])],
@@ -1452,7 +1587,7 @@ STOPS = {
     "too_many": ["Kevin sells beetroot", "Kevin sells beetroot at the market", "Kevin: sells beetroot", "User's grandad Kevin sells beetroot"],
     "two_relations": [SELLS.format("grandad"), "User's workmate Kevin likes tea"], "two_people": ["Kevin sells beetroot", "Kevin Tandry is 41", "Kevin Moss is 40"],
     "unknown_person": [SELLS.format("grandad")], "relation_unproven": ["Kevin sells beetroot"],
-    "namesake": [SELLS.format("nephew")], "linked_elsewhere": [SELLS.format("grandad")], "graph_unreadable": [SELLS.format("grandad")],
+    "namesake": [SELLS.format("nephew")], "linked_elsewhere": [SELLS.format("grandad")], "graph_unreadable": [SELLS.format("grandad")], "scan_incomplete": [SELLS.format("grandad")],
     "unverified": [SELLS.format("grandad")], "unidentified": [SELLS.format("grandad")],
     "not_own_words": [SELLS.format("grandad")], "opted_out": [SELLS.format("grandad")], "refused": [SELLS.format("grandad")], "error": [SELLS.format("grandad")],
 }
@@ -1478,6 +1613,8 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
         async def out(_uid):
             return True
         monkeypatch.setattr(user_prefs, "is_memory_opted_out", out)
+    if why == "scan_incomplete":
+        _down("pending")(monkeypatch, svc, col)
     if why in ("refused", "error"):
         _refuse(svc, monkeypatch, why)
     if why == "linked_elsewhere":
@@ -1487,7 +1624,7 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
     assert asyncio.run(vc.apply(said, who, "s2", svc=svc, own=own, speaker_verified=False if why == "unverified" else None)) == 0
     assert _approved(col) == sorted(STOPS[why]) and _why(caplog) == [why] and effects == [] and not vc._REMEMBERED
     lines = [r.getMessage() for r in caplog.records if r.name == vc.logger.name]
-    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "unknown_person": 1, "relation_unproven": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "refused": 1}.get(why, 0)
+    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "unknown_person": 1, "relation_unproven": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "scan_incomplete": 1, "refused": 1}.get(why, 0)
     assert lines[-1] == f"VALUE_CORRECTION_STRICT_STOP user={who} rows={rows} why={why}"
     assert not [w for line in lines for w in ("kevin", "beetroot", "pumpkin", "grandad", "workmate") if w in line.lower()]
 
