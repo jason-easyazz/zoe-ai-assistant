@@ -58,18 +58,24 @@ def has_word(text: str | None, forms: Iterable[str]) -> list[str]:
     return [f for f in forms if re.search(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t)]
 
 
+#: any of these left in a sentence that names the corrected value: not read as an assertion of it (fail closed)
+_DENIAL = re.compile(r"(?<![a-z0-9'])(?:not|never|no|cannot|wrong|incorrect|mistaken|false|untrue)(?![a-z0-9])|n't(?![a-z])")
+
+
 def states_corrected(text: str | None, new_forms: Iterable[str], old_forms: Iterable[str]) -> bool:
     """The reply gives the corrected value: a NEW form is asserted, and every OLD form it mentions stands directly behind "not"
-    ("the oboe, not the accordion"). OLD on its own, or beside NEW without the "not", is still the old value served. NEW behind a
-    "not / isn't / never", or called wrong in its own sentence ("seven is wrong"), is not asserted."""
+    ("the oboe, not the accordion"). OLD on its own, or beside NEW without the "not", is still the old value served. Fail closed: with
+    the ONE "not OLD" taken out, any denial word left in a sentence that names NEW fails the reply ("seven is not correct, not six")."""
     t = norm(text)
 
-    def hits(forms: Iterable[str]):
-        return (m for f in forms for m in re.finditer(r"(?<![a-z0-9])" + re.escape(f.lower()) + r"(?![a-z0-9])", t))
-    if any(not re.search(r"(?<![a-z0-9'])not (?:(?:a|an|the) )?$", t[:m.start()]) for m in hits(old_forms)):
+    def form(forms: Iterable[str]) -> str:
+        return r"(?<![a-z0-9])(?:" + "|".join(re.escape(f.lower()) for f in forms) + r")(?![a-z0-9])"
+    new, old = form(new_forms), form(old_forms)
+    not_old = r"(?<![a-z0-9'])not (?:(?:a|an|the) )?" + old
+    if re.search(old, re.sub(not_old, " ", t)):
         return False
-    return any(not re.search(r"(?:(?<![a-z0-9'])(?:not|never)|n't) (?:(?:a|an|the) )?$", t[:m.start()])
-               and not re.match(r"[^.!?;]*?(?:\b(?:is|was|are|were)|'s) (?:wrong|incorrect)\b", t[m.end():]) for m in hits(new_forms))
+    named = [s for s in re.split(r"(?<=[.!?])\s+", t) if re.search(new, s)]
+    return bool(named) and not any(_DENIAL.search(re.sub(not_old, " ", s, count=1)) for s in named)
 
 
 def declines(text: str | None) -> bool:
