@@ -3821,6 +3821,12 @@ class MemoryService:
             if _erase_gate.erased_since_scheduled(user_id):      # same rule as ingest: an erase since the work was scheduled wins
                 _log_erase_drop(origin or actor)
                 return None
+            if decision == "edit" and actor != user_id:
+                import turn_forget
+
+                if turn_forget.blocks_write(user_id, source_excerpt or anchor_text or ""):    # its turn was retracted since the check above
+                    self._bump("turn_forgotten_drop", actor)
+                    return None
             if await self._run_sync(self._get_sync, mem_id) is None:
                 return None      # read before the lock, erased since (this process's erase holds this lock): never written back
             phase = origin or actor or "review"

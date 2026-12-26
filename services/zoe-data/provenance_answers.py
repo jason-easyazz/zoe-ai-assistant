@@ -691,11 +691,12 @@ async def _drop_forgotten(user_id: str, items: list, text_of: Any) -> list:
 _ANY_CHUNK = 20
 
 
-async def any_unforgotten(user_id: str, items: list, text_of: Any) -> bool:
+async def any_unforgotten(user_id: str, items: list, text_of: Any, *, only: Any = None) -> bool:
     """``bool(await _drop_forgotten(user_id, items, text_of))`` for a caller that needs only the yes / no: the matching (hashing every
     word run of every row) runs OFF the event loop, a chunk at a time, and stops at the first survivor. What lives on the loop is read
     there first - the ledger's hashes (an outage RAISES, as there) and the tombstoned names, both immutable snapshots - so a thread sees
-    plain data only; ``text_of`` runs in the thread and must be pure. An error in the thread raises here."""
+    plain data only; ``text_of`` runs in the thread and must be pure. An error in the thread raises here. ``only``: a pure test
+    of an item, run in the thread before the matching: an item it refuses never counts."""
     import memory_forgotten
     from memory_tombstones import live_names, name_in
 
@@ -707,6 +708,8 @@ async def any_unforgotten(user_id: str, items: list, text_of: Any) -> bool:
     names = live_names(user_id)
 
     def survives(item: Any) -> bool:
+        if only is not None and not only(item):
+            return False
         text = text_of(item) or ""
         if wanted and memory_forgotten.spans_in(user_id, text, wanted, near=False)[0]:
             return False

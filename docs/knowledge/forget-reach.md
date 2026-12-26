@@ -183,6 +183,15 @@ nothing removed, the Memories page), never "nothing saved"; a read that fails sa
 alone: the reach is unchanged, a reworded description is still not forgotten by those words (the one-row forget follows in its own
 pull request). Pinned by `tests/test_forget_nothing_saved_floor.py`.
 
+A topic forget retracts only turns that said the fact, never a forget request (chat notes the request before the forget runs), and
+when only turns match while a row written from one of them is stored in words the topic lacks, nothing is changed and the same
+"couldn't tell" sentence is the reply: "it won't be kept" is said only when no such row is left. A row with no link to its turn (no
+turn id, no excerpt) cannot be told apart. With no stored rows at all the check answers at once and
+the forget ledger is not read: nothing is stored, so nothing is kept. The ledger is read only when rows exist, and one that cannot be
+read means nothing is changed. The turns are walled (`turn_forget.held_walls`) before those rows are read and until the forget ends,
+and a write already past the wall is waited for, so a capture in flight cannot land in between. Such a wall refuses late writes and
+does nothing else, and it is down again however the forget ends; when nothing is changed, pending corrections stay too. Pinned by `tests/test_forget_false_done.py`.
+
 ## Calendar events (2026-12-13)
 
 - **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and
