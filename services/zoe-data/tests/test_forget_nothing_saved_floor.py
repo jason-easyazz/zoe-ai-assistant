@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import os
 import pathlib
 import re
 
@@ -220,6 +221,33 @@ def test_another_members_row_in_the_requesters_wing_is_never_read_by_the_floor(s
 
 # ── an older row with a blank owner: nothing is ruled out until the owner backfill is done (review of 50af4d69f) ─────────────────
 
+@pytest.fixture(autouse=True)
+def palace(tmp_path, monkeypatch) -> pathlib.Path:
+    """The data directory the backfill's marker helpers read: this test's own, empty (never the box's). v1 ran long ago."""
+    import zoe_agent
+
+    monkeypatch.setattr(zoe_agent, "_MEMPALACE_DATA", str(tmp_path))
+    (tmp_path / os.path.basename(zoe_agent._MIGRATION_DONE_FLAG)).write_text("v1")
+    return tmp_path
+
+
+def _completed_pass(palace: pathlib.Path) -> pathlib.Path:
+    """An earlier start's REAL v2 pass over an empty store: it writes the marker itself. Then a restart with the provenance answers off:
+    the chain is registered only, so the in-process bool stays False."""
+    import zoe_agent
+
+    class Empty:
+        def get(self, **_k):
+            return {"ids": [], "metadatas": []}
+    assert zoe_agent.backfill_owner_user_id(data_dir=str(palace), col=Empty(), member_ids=[A, B]) == 0
+    memory_service.mark_owner_backfill_done(False)
+
+    async def runner():
+        raise AssertionError("the floor started the backfill")
+    memory_service.set_owner_backfill_runner(runner)
+    return palace / zoe_agent._OWNER_BACKFILL_DONE
+
+
 def _backfill(monkeypatch, state: str) -> None:
     """The one-time owner backfill in ``state``, through ``memory_service``'s own functions."""
     async def running():
@@ -289,21 +317,63 @@ def test_the_floor_never_starts_or_waits_for_the_backfill(svc, ask):
     assert asyncio.run(memory_service.await_owner_backfill()) and called == [1]     # the control: that runner was there to be started
 
 
+@pytest.mark.parametrize("ask,nothing", list(zip(_ASKS, [ENTITY_NOTHING, TOPIC_NOTHING])), ids=["entity", "topic"])
+def test_flag_off_with_a_current_marker_says_nothing_saved_as_on_main(svc, palace, ask, nothing):
+    _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
+    assert _completed_pass(palace).is_file()
+    assert _say(ask).startswith(nothing)
+    assert not memory_service.owner_backfill_done() and memory_service._OWNER_BACKFILL_TASK is None      # read, never started
+
+
+def test_flag_off_with_a_current_marker_still_cannot_tell_when_a_row_names_it(svc, palace):
+    _seed(svc, "r-bees", BEES, dist=FAR)
+    _completed_pass(palace)
+    assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
+
+
+@pytest.mark.parametrize("ask", _ASKS, ids=["entity", "topic"])
+@pytest.mark.parametrize("how", ["missing", "v1-ran-since", "v1-flag-gone", "no-member-ids", "check-raises", "unreadable"])
+def test_flag_off_without_a_marker_it_can_trust_says_it_could_not_check(svc, palace, monkeypatch, how, ask):
+    import zoe_agent
+
+    _seed_legacy(svc)
+    marker = _completed_pass(palace)
+    v1 = palace / os.path.basename(zoe_agent._MIGRATION_DONE_FLAG)
+    if how == "missing":
+        marker.unlink()
+    elif how == "v1-ran-since":                 # v1 re-tagged rows after the pass: they may have no owner
+        v1.write_text("v1 ran again")
+    elif how == "v1-flag-gone":
+        v1.unlink()
+    elif how == "no-member-ids":                # a marker from before the pass knew the member ids: the chain would run again
+        marker.write_text("".join(ln for ln in marker.read_text().splitlines(True) if ln.strip() != zoe_agent._OWNER_CANON_LINE))
+    elif how == "check-raises":
+        def broken(*_a, **_k):
+            raise RuntimeError("no answer")
+        monkeypatch.setattr(zoe_agent, "owner_backfill_marker_stale", broken)
+    else:
+        marker.unlink()
+        marker.mkdir()                          # opening it fails
+    assert _say(ask).startswith(forget_topic.RECALL_UNREADABLE)
+    assert _status(svc, "r-legacy") == "approved" and memory_service._OWNER_BACKFILL_TASK is None
+
+
 def _backfill_refs(source: str) -> set:
-    """Every ``*owner_backfill*`` name the module uses in any way (a name, an attribute, an import, a ``getattr`` string). Pure."""
+    """Every ``*owner_backfill*`` / ``*backfill_owner*`` name the module uses in any way (a name, an attribute, an import, a ``getattr`` string). Pure."""
     tree = ast.parse(source)
     docs = _docstrings(tree)
     used = {getattr(n, "id", None) or getattr(n, "attr", None) or (n.name if isinstance(n, ast.alias) else None)
             or (n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.isidentifier() and id(n) not in docs else None)
             for n in ast.walk(tree)}
-    return {u for u in used if u and "owner_backfill" in u.lower()}
+    return {u for u in used if u and ("owner_backfill" in u.lower() or "backfill_owner" in u.lower())}
 
 
 def test_the_forget_module_only_reads_the_backfill_state():
     src = (_HERE / "forget_topic.py").read_text()
-    assert _backfill_refs(src) == {"owner_backfill_done"}
-    for planted in ("_ms.start_owner_backfill()", "from memory_service import await_owner_backfill", "getattr(_ms, 'start_owner_backfill')()"):
-        assert len(_backfill_refs(src + "\n" + planted)) == 2, planted
+    assert _backfill_refs(src) == {"owner_backfill_done", "owner_backfill_marker_current"}
+    for planted in ("_ms.start_owner_backfill()", "from memory_service import await_owner_backfill", "getattr(_ms, 'start_owner_backfill')()",
+                    "zoe_agent.backfill_owner_user_id()"):
+        assert len(_backfill_refs(src + "\n" + planted)) == 3, planted
 
 
 def test_the_check_itself_reads_no_row(svc, monkeypatch):

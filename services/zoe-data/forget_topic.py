@@ -1053,13 +1053,19 @@ async def _floor_rows(svc: Any, user_id: str) -> list:
     """Every row OWNED by the member (``user_id`` in the query: ``MemoryService.list_own_by_status_strict``, never another member's
     row in their wing) in each of ``_FLOOR_STATUSES``: ONE store read per status. RAISES when any of them cannot be read.
 
-    An OLDER row may still have a blank owner, which that query cannot see, until the one-time owner backfill has given it one. So
-    the backfill's own done-bool (``memory_service.owner_backfill_done``: set only after a full scan found no such row; False while it
-    runs, after a failure, and when unknown) is asked first, and not done RAISES. This only READS: the backfill writes rows, so it is
-    never started or waited for from here (start-up decides that, by flag)."""
+    An OLDER row may still have a blank owner, which that query cannot see, until the one-time owner backfill has given it one. So it
+    must be known to have completed (a full scan found no such row): this process saw it (``memory_service.owner_backfill_done``), or
+    its done-marker on disk is current (``zoe_agent.owner_backfill_marker_current``: with the provenance answers off no process looks).
+    Neither - running, failed, stale, unknown - RAISES. This only READS: the backfill writes rows, so it is never started or waited
+    for from here (start-up decides that, by flag)."""
     import memory_service as _ms
 
-    if not _ms.owner_backfill_done():
+    def marker_current() -> bool:       # a file read (and maybe a first import): off the loop
+        import zoe_agent
+
+        return zoe_agent.owner_backfill_marker_current()
+
+    if not _ms.owner_backfill_done() and not await asyncio.to_thread(marker_current):
         raise RuntimeError("the one-time owner backfill has not finished, so an older row could be missed")
     out: list = []
     for status in _FLOOR_STATUSES:
