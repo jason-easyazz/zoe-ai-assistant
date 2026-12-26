@@ -421,9 +421,13 @@ _LEAD_AUX = frozenset({"is", "are", "was", "were", "has", "have", "had", "been"}
 #: what may follow the old value in a row; anything else makes it part of a longer thing ("the accordion teacher")
 _AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "to", "of", "every", "each", "since", "now", "because", "but",
                           "by", "near", "as", "after", "before", "while", "this", "these", "lately", "currently"})
-#: all that may follow the counted (or owned) noun in a row: its end, punctuation that closes the phrase, or one of these prepositions (also
-#: after a comma). Closed on purpose: "eight alpacas and goats", ", goats and sheep", "' owners", "farms" all count something else
-_NOUN_ENDS_RE = re.compile(r"\s*$|\s*[.!?;:)]|\s*,?\s+(?:at|in|on|for|with|from|near|by|to|of\s+the)(?![A-Za-z0-9'’\-])", re.IGNORECASE)
+#: the words that may follow the counted (or owned) noun, also after a comma. A comma alone does not end it: "eight alpacas and goats",
+#: ", goats and sheep", "' owners", "farms" all count something else
+_AFTER_NOUN = r"at|in|on|for|with|from|near|by|to|of\s+the"
+#: punctuation that ends a value: never inside a number or a word ("8.5", "8,500", "8:30", "beetroot.com"), and a dash is no range ("8 - 10")
+_END_MARK = r"[.;:!?)](?![^\W_]|_)|(?:-(?=\s)|[–—])(?!\s*\d)"
+_NOUN_ENDS_RE = re.compile(rf"\s*(?:$|{_END_MARK})|\s*,?\s+(?:{_AFTER_NOUN})(?![\w'’\-])", re.IGNORECASE)
+_VALUE_ENDS_RE = re.compile(rf"\s*(?:$|{_END_MARK}|,(?![^\W_]|_))|\s+(?:{'|'.join(sorted(_AFTER_VALUE))})(?![\w'’\-])", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*|['’]s(?![A-Za-z])")
 
 
@@ -540,7 +544,7 @@ def _new_not_old(sentence: str) -> Optional[Correction]:
             return None
         i = numbers[0]
         noun = phrase[i + 1] if i + 1 < len(phrase) else ""
-        if (not noun or len(phrase) > i + 2 or noun.lower() in _AFTER_VALUE | _CLAUSE_WORDS or re.match(r"(?i)(?:years?|yrs?|yo|am|pm|o['’]clock)\b", noun)
+        if (not noun or len(phrase) > i + 2 or noun.lower() in _AFTER_VALUE | _CLAUSE_WORDS | {"and"} or re.match(r"(?i)(?:years?|yrs?|yo|am|pm|o['’]clock)\b", noun)
                 or (len(old) == 2 and _fold_noun(old[1]) != _fold_noun(noun))):
             return None
         lead = _lead_key(phrase[:i])
@@ -1131,6 +1135,13 @@ def _strict_stop(user_id: str, why: str, rows: int = 0) -> int:
     return 0
 
 
+def _ends(rest: str, noun: bool = False) -> bool:
+    """Does the old value (or, with ``noun``, the thing counted or owned) END where ``rest`` starts? The one test of that: the end of the row, a
+    closing mark (``_END_MARK``; for a value a comma too), or a space and one of a closed list of words. Anything else ("beetroot seedlings",
+    "beetroot/seedlings", "beetroot&goats", "beetroot-based") goes on with the thing. Pure."""
+    return bool((_NOUN_ENDS_RE if noun else _VALUE_ENDS_RE).match(rest))
+
+
 def _strict_row(text: str, corr: Correction) -> tuple:
     """``(new text or None, code of _ROW_STOPS)``: the one row test of every #3166 shape. "Rolf's ute is purple" is tried on a row about
     "Rolf's ute", then on one that says Rolf HAS a ute now ("Rolf drives a turquoise ute"). Pure."""
@@ -1190,10 +1201,10 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
     if noun:
         if not after or _fold_noun(after[0]) != _fold_noun(noun):
             return None, "follower"
-        if after[0].endswith("'s") or not _NOUN_ENDS_RE.match(tail[toks[i + k].end():]):
+        if after[0].endswith("'s") or not _ends(tail[toks[i + k].end():], noun=True):
             return None, "follower"
-    elif re.match(r"['’]", tail[end:]) or (after and after[0] not in _AFTER_VALUE and re.match(r"\s+(?!-+\s|[–—])", tail[end:])):
-        return None, "follower"         # a WORD straight after the value; punctuation (a dash too) ends it, and what follows is another clause
+    elif not _ends(tail[end:]):
+        return None, "follower"
     was = tail[toks[i].start():end]
     new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
     before = tail[:toks[i].start()]

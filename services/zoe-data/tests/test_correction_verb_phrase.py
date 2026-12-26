@@ -1841,6 +1841,8 @@ def test_the_one_comparison_of_relations(a, b, same):
     (", goats", True), ("!", True), (" at the market", True),
     # a word straight after it: only the closed list
     (" and goats", False), (" and sells goats", False), (" goats", False), (" & goats", False), (" / goats", False), ("-based soap", False), (" -based soap", False),
+    ("/seedlings", False), ("&goats", False), ("+goats", False), (" + goats", False), ("_seedlings", False), ("-seedlings", False), ("*", False), (" (golden)", False),
+    (" - fresh", True), (" – fresh", True), (" on-site", False), (".com", False), (",goats", False), (")", True), (": fresh", True), ("? Yes", True),
 ])
 def test_what_follows_the_old_value(store, log, tail, edited):
     svc, col = store
@@ -1850,6 +1852,29 @@ def test_what_follows_the_old_value(store, log, tail, edited):
     assert _apply(svc, KEV) == int(edited)
     assert _approved(col) == [before.replace("beetroot", "pumpkins") if edited else before]
     assert edited or _why(log)[0] in ("follower", "no_row")
+
+
+@pytest.mark.parametrize("rest,value,noun", [
+    # the one test of a value's end, for both of its callers
+    ("", True, True), (".", True, True), (" !", True, True), ("; it is", True, True), (" - fresh", True, True), ("—fresh", True, True), (" at the farm", True, True),
+    (", near", True, True), (", and goats", True, False), (" because", True, False), (" of hers", True, False),
+    ("/x", False, False), ("&x", False, False), ("+x", False, False), ("2", False, False), ("_x", False, False), ("-x", False, False), ("'s", False, False),
+    (" and x", False, False), (" x", False, False), (" 2", False, False), ("é", False, False), (" at-home", False, False),
+    (".5", False, False), (",500", False, False), (":30", False, False), (" - 10", False, False), ("–10", False, False)])
+def test_where_a_value_ends(rest, value, noun):
+    assert (vc._ends(rest), vc._ends(rest, noun=True)) == (value, noun)
+
+
+@pytest.mark.parametrize("tail,edited", [("", True), (" - fresh ones", True), (", at the farm", True), ("/goats", False), ("&goats", False), ("+goats", False), ("_x", False), ("-goats", False)])
+def test_the_end_of_a_counted_noun(store, log, tail, edited):
+    svc, col = store
+    _seed(svc, "Abbot looks after eight alpacas" + tail)
+    assert _apply(svc, C2) == int(edited) and _why(log) == ([] if edited else ["follower"])
+
+
+def test_and_is_never_the_counted_noun():
+    other = C2.replace("alpacas", "and")
+    assert vc.read(C2, C2).noun == "alpacas" and vc.read(other, other) is None
 
 
 CLOSED_CLASS = {
@@ -1882,8 +1907,10 @@ def test_no_closed_class_word_is_a_relation(kind):
         assert vc._stop_kin(row, "Kevin") == (set() if own else {vc._UNREAD}), word                                  # nothing left to read: it stops
         left = "grandad" if own else vc._UNREAD if theirs else f"{word} grandad"
         assert vc._stop_kin(f"User's {word} grandad Kevin likes tea", "Kevin") == {left}, word                       # control: a relation is left
-        corr = vc.read(f"correction: my {word} Kevin sells pumpkins, not beetroot")
+        said = f"correction: my {word} Kevin sells pumpkins, not beetroot"
+        corr = vc.read(said, said)
         assert corr is None or corr.kin is None, word
+    assert vc.read(MATE_SAID, MATE_SAID).kin == "workmate"                                                            # control
 
 
 @pytest.mark.parametrize("word,edited", [*[(w, False) for w in ("will", "can", "could", "under", "through", "hers", "because", "please", "won't", "tomorrow")],
