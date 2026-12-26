@@ -1055,12 +1055,11 @@ async def _floor_rows(svc: Any, user_id: str) -> list:
 
     An OLDER row may still have a blank owner, which that query cannot see, until the one-time owner backfill has given it one. So
     the backfill's own done-bool (``memory_service.owner_backfill_done``: set only after a full scan found no such row; False while it
-    runs, after a failure, and when unknown) is asked first, and not done RAISES. The backfill is started here if nothing has (its own
-    single flight and back-off), never waited for: asking again later can then succeed."""
+    runs, after a failure, and when unknown) is asked first, and not done RAISES. This only READS: the backfill writes rows, so it is
+    never started or waited for from here (start-up decides that, by flag)."""
     import memory_service as _ms
 
     if not _ms.owner_backfill_done():
-        _ms.start_owner_backfill()
         raise RuntimeError("the one-time owner backfill has not finished, so an older row could be missed")
     out: list = []
     for status in _FLOOR_STATUSES:

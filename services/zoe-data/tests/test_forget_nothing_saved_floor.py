@@ -273,23 +273,37 @@ def test_once_it_is_done_nothing_saved_is_said_as_before(svc, monkeypatch, ask, 
     assert _say(ask).startswith(nothing)
 
 
-def test_a_backfill_nothing_started_is_started_so_a_later_ask_can_be_answered(svc):
-    """With the provenance answers off, start-up only registers it: the floor must not answer "could not check" for ever."""
-    starts = []
+@pytest.mark.parametrize("ask", _ASKS, ids=["entity", "topic"])
+def test_the_floor_never_starts_or_waits_for_the_backfill(svc, ask):
+    """The backfill is a WRITER that start-up only registers while the provenance answers are off: a reply must not switch it on."""
+    called = []
 
     async def runner():
-        starts.append(1)
-        svc._col.rows["r-legacy"][1]["user_id"] = A                             # what the real pass does: the wing becomes the owner
+        called.append(1)
         return True
-
-    async def ask_twice():
-        first = await forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")
-        await memory_service._OWNER_BACKFILL_TASK
-        return first, await forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")
     _seed_legacy(svc)
     memory_service.mark_owner_backfill_done(False)
     memory_service.set_owner_backfill_runner(runner)
-    assert asyncio.run(ask_twice()) == (forget_topic.RECALL_UNREADABLE, forget_topic.CANT_TELL_REPLY) and starts == [1]
+    assert _say(ask).startswith(forget_topic.RECALL_UNREADABLE)
+    assert called == [] and memory_service._OWNER_BACKFILL_TASK is None and not memory_service.owner_backfill_done()
+    assert asyncio.run(memory_service.await_owner_backfill()) and called == [1]     # the control: that runner was there to be started
+
+
+def _backfill_refs(source: str) -> set:
+    """Every ``*owner_backfill*`` name the module uses in any way (a name, an attribute, an import, a ``getattr`` string). Pure."""
+    tree = ast.parse(source)
+    docs = _docstrings(tree)
+    used = {getattr(n, "id", None) or getattr(n, "attr", None) or (n.name if isinstance(n, ast.alias) else None)
+            or (n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.isidentifier() and id(n) not in docs else None)
+            for n in ast.walk(tree)}
+    return {u for u in used if u and "owner_backfill" in u.lower()}
+
+
+def test_the_forget_module_only_reads_the_backfill_state():
+    src = (_HERE / "forget_topic.py").read_text()
+    assert _backfill_refs(src) == {"owner_backfill_done"}
+    for planted in ("_ms.start_owner_backfill()", "from memory_service import await_owner_backfill", "getattr(_ms, 'start_owner_backfill')()"):
+        assert len(_backfill_refs(src + "\n" + planted)) == 2, planted
 
 
 def test_the_check_itself_reads_no_row(svc, monkeypatch):
