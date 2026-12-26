@@ -378,17 +378,20 @@ async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, in
     return out
 
 
-async def _index_hits(user_id: str, groups: list) -> dict:
+def _holding(groups: list, entries: list) -> dict:
+    return {tid: text for tid, text in entries if row_matches(groups, text or "")}
+
+
+async def _index_hits(user_id: str, groups: list, *, off_loop: bool = False) -> dict:
     """``{turn_id: text}``: the member's PERSISTED exact-words entries that hold the whole topic (the index outlives a restart
-    and the in-process recent turns). RAISES when the index cannot be read."""
+    and the in-process recent turns). RAISES when the index cannot be read. ``off_loop``: the match runs in a worker thread."""
     import exact_words
 
     backend = exact_words.get_backend()
     hits: dict = {}
     for needle in sorted(min(groups, key=len)):     # the narrowest group: "heart", not the eight spellings of "mum"
-        for tid, text in await backend.rows_matching(user_id, needle):
-            if row_matches(groups, text or ""):
-                hits[tid] = text
+        entries = await backend.rows_matching(user_id, needle)
+        hits.update(await asyncio.to_thread(_holding, groups, entries) if off_loop else _holding(groups, entries))
     return hits
 
 
@@ -397,17 +400,19 @@ async def _rows_left_from_words(svc: Any, user_id: str, groups: list) -> bool:
     exact-words entry; ``turn_forget.row_is_from_turn``) - asked when no row matched the topic itself. Such a row says the fact in
     words the topic lacks: retracting only the turn would leave it stored behind a "won't be kept" (#3156). A row carrying no link
     to its turn (no turn id, no excerpt) cannot be told. RAISES when the index, the store or the ledger cannot be read. The
-    forgotten-row check runs off the event loop and stops at the first row left (``provenance_answers.any_unforgotten``)."""
+    whole decision (every row against every turn, then the forgotten-row check) is ONE ``provenance_answers.any_unforgotten`` call:
+    off the event loop, on rows and turns read first, stopping at the first row left."""
     import provenance_answers as pa
     import turn_forget
 
     said = [(t.text, t.ts) for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
-    said += [(text, None) for text in (await _index_hits(user_id, groups)).values()]
+    said += [(text, None) for text in (await _index_hits(user_id, groups, off_loop=True)).values()]
     if not said:
         return False
-    left = [r for r in await _floor_rows(svc, user_id)
-            if any(turn_forget.row_is_from_turn(getattr(r, "metadata", {}) or {}, text, ts) for text, ts in said)]
-    return await pa.any_unforgotten(user_id, left, pa._row_words)
+
+    def from_said(r: Any) -> bool:
+        return any(turn_forget.row_is_from_turn(getattr(r, "metadata", {}) or {}, text, ts) for text, ts in said)
+    return await pa.any_unforgotten(user_id, await _floor_rows(svc, user_id), pa._row_words, only=from_said)
 
 
 async def _erase_words(user_id: str, groups: list) -> tuple:

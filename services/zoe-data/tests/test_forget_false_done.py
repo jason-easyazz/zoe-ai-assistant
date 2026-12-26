@@ -17,7 +17,7 @@ import forget_topic
 import memory_forgotten
 import memory_service
 import turn_forget
-from forget_chat_support import chat_says
+from forget_chat_support import chat_forgets, chat_says
 from test_forget_reworded_entity import A, B, FAR, NEAR, _packet, _seed, _status, svc  # noqa: F401  (svc: fixture)
 from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
 
@@ -118,13 +118,33 @@ def _seed_from_the_turn(svc, texts) -> None:
     asyncio.run(memory_forgotten.add(A, "Marlo"))
 
 
-def test_five_hundred_rows_from_the_turn_never_hold_the_event_loop(svc, monkeypatch):
-    """The voice path shares the loop. Every row comes from the turn and none is left, so all 500 are checked. The 0.3 s bound is the one of
-    ``test_forget_nothing_saved_floor``: well under the second and more the on-loop filter took there, with room for a loaded CI box."""
+TURNS = [f"{TEACH}, note {n}: I put money in jar {n}" for n in range(100)]             # the member's indexed turns: all hold the topic
+
+
+def test_the_whole_forget_reply_never_holds_the_event_loop(svc, monkeypatch):
+    """The voice path shares the loop, so the loop is timed from the entry chat calls to the reply. 500 long rows are each written from
+    the LAST of 100 matching turns (every row meets every turn) and none is left, so all are matched and checked. The 0.3 s bound is the
+    one of ``test_forget_nothing_saved_floor``: well under what the on-loop work took, with room for a loaded CI box."""
     monkeypatch.setenv(memory_forgotten.SALT_ENV, "x" * 40)
-    _seed_from_the_turn(svc, [GONE] * 500)
-    where, real = [], memory_forgotten.spans_in
-    monkeypatch.setattr(memory_forgotten, "spans_in", lambda *a, **k: (where.append(threading.get_ident()), real(*a, **k))[1])
+    _seed_from_the_turn(svc, [])
+    for n, text in enumerate(TURNS):
+        asyncio.run(exact_words.get_backend().add(A, f"t-{n}", 1.0, text, exact_words.tokens_column(text), "chat"))
+    link = {"user_turn_id": sorted(turn_forget.extractor_turn_ids(TURNS[-1]))[0]}
+    for i in range(500):
+        _seed(svc, f"r-{i:03d}", GONE, dist=FAR, **link)
+
+    async def in_a_thread(fn, *args):          # as the real ``MemoryService._run_sync``: the store is read off the loop
+        return await asyncio.to_thread(fn, *args)
+    monkeypatch.setattr(svc, "_run_sync", in_a_thread)
+    turn_forget.note_user_turn(B, TEACH)
+    assert chat_says(MONEY, B).startswith("Done")          # another member's forget first: the modules this path imports lazily are loaded
+    where = {"turn": [], "ledger": []}
+
+    def spy(module, name, key):
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda *a, **k: (where[key].append(threading.get_ident()), real(*a, **k))[1])
+    spy(turn_forget, "row_is_from_turn", "turn")
+    spy(memory_forgotten, "spans_in", "ledger")
 
     async def go():
         gaps, stop = [], False
@@ -138,14 +158,17 @@ def test_five_hundred_rows_from_the_turn_never_hold_the_event_loop(svc, monkeypa
                 last = now
         probe = asyncio.create_task(tick())
         await asyncio.sleep(0.02)
-        left = await _check(svc)
+        began = time.perf_counter()
+        reply = await chat_forgets(MONEY, A)
+        took = time.perf_counter() - began
         stop = True
         await probe
-        return left, max(gaps), threading.get_ident()
-    left, lag, loop_thread = asyncio.run(go())
-    print(f"loop lag {lag * 1000:.0f} ms")
-    assert left is False and len(where) == 500
-    assert loop_thread not in where
+        return reply, max(gaps), took, threading.get_ident()
+    reply, lag, took, loop_thread = asyncio.run(go())
+    print(f"loop lag {lag * 1000:.0f} ms, reply {took * 1000:.0f} ms, {len(where['turn'])} row x turn, {len(where['ledger'])} ledger")
+    assert reply.startswith("Done — I've forgotten what you told me about that, so it won't be kept."), reply
+    assert len(where["turn"]) >= 500 * len(TURNS) and len(where["ledger"]) >= 500
+    assert loop_thread not in where["turn"] + where["ledger"]
     assert lag < 0.3, lag
 
 
@@ -161,6 +184,16 @@ def test_the_answer_equals_the_full_filter(svc, monkeypatch, texts, looked):
     monkeypatch.setattr(memory_forgotten, "spans_in", lambda *a, **k: (asked.append(1), real(*a, **k))[1])
     assert asyncio.run(_check(svc)) is bool(full)
     assert len(full) == texts.count(KEPT) and len(asked) <= looked
+
+
+def test_a_kept_row_from_another_turn_does_not_count(svc, monkeypatch):
+    """The control of the turn half: the row is the member's own and not forgotten, but nobody said it in the turn being forgotten."""
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, "x" * 40)
+    _seed_from_the_turn(svc, [GONE])
+    _seed(svc, "r-other", KEPT, dist=FAR, user_turn_id=sorted(turn_forget.extractor_turn_ids("another remark"))[0])
+    assert asyncio.run(_check(svc)) is False
+    _seed(svc, "r-same", KEPT, dist=FAR, **LINK)
+    assert asyncio.run(_check(svc)) is True
 
 
 def test_an_error_in_the_thread_is_never_done(svc, monkeypatch):
