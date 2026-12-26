@@ -218,6 +218,89 @@ def test_another_members_row_in_the_requesters_wing_is_never_read_by_the_floor(s
     assert [m.get("user_id") for m in seen] == [A], seen                      # A's row, and never B's
 
 
+# ── an older row with a blank owner: nothing is ruled out until the owner backfill is done (review of 50af4d69f) ─────────────────
+
+def _backfill(monkeypatch, state: str) -> None:
+    """The one-time owner backfill in ``state``, through ``memory_service``'s own functions."""
+    async def running():
+        await asyncio.sleep(3600)
+
+    async def failing():
+        raise RuntimeError("the store went away")
+
+    def broken():
+        raise RuntimeError("no state")
+    memory_service.mark_owner_backfill_done(state == "done")
+    if state in ("running", "failed"):
+        memory_service.set_owner_backfill_runner(running if state == "running" else failing)
+    if state == "failed":
+        assert asyncio.run(memory_service.await_owner_backfill()) is False      # it ran and failed: now backing off
+    if state == "error":
+        monkeypatch.setattr(memory_service, "owner_backfill_done", broken)
+
+
+def _seed_legacy(svc) -> None:
+    """A row from before owners were stored: A's by its wing alone, naming the lead, and far from the asked words in recall."""
+    _seed(svc, "r-legacy", BEES, dist=FAR)
+    svc._col.rows["r-legacy"][1]["user_id"] = ""
+
+
+_ASKS = [ASK, "forget what I told you about the kayak fund"]
+
+
+@pytest.mark.parametrize("ask", _ASKS, ids=["entity", "topic"])
+@pytest.mark.parametrize("state", ["running", "failed", "unknown", "error"])
+def test_until_the_owner_backfill_is_done_it_says_it_could_not_check(svc, monkeypatch, state, ask):
+    _seed_legacy(svc)
+    _backfill(monkeypatch, state)
+    reply = _say(ask)
+    assert reply.startswith(forget_topic.RECALL_UNREADABLE) and "anything saved" not in reply, reply
+    assert _quotes_nothing(reply) and _status(svc, "r-legacy") == "approved"
+
+
+def test_not_done_also_comes_before_cannot_tell(svc, monkeypatch):
+    _seed(svc, "r-bees", BEES, dist=FAR)                                       # A's own, owned row names the lead
+    _backfill(monkeypatch, "unknown")
+    assert _say(ASK).startswith(forget_topic.RECALL_UNREADABLE)
+    _backfill(monkeypatch, "done")
+    assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
+
+
+@pytest.mark.parametrize("ask,nothing", list(zip(_ASKS, [ENTITY_NOTHING, TOPIC_NOTHING])), ids=["entity", "topic"])
+def test_once_it_is_done_nothing_saved_is_said_as_before(svc, monkeypatch, ask, nothing):
+    _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
+    _backfill(monkeypatch, "done")
+    assert _say(ask).startswith(nothing)
+
+
+def test_a_backfill_nothing_started_is_started_so_a_later_ask_can_be_answered(svc):
+    """With the provenance answers off, start-up only registers it: the floor must not answer "could not check" for ever."""
+    starts = []
+
+    async def runner():
+        starts.append(1)
+        svc._col.rows["r-legacy"][1]["user_id"] = A                             # what the real pass does: the wing becomes the owner
+        return True
+
+    async def ask_twice():
+        first = await forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")
+        await memory_service._OWNER_BACKFILL_TASK
+        return first, await forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")
+    _seed_legacy(svc)
+    memory_service.mark_owner_backfill_done(False)
+    memory_service.set_owner_backfill_runner(runner)
+    assert asyncio.run(ask_twice()) == (forget_topic.RECALL_UNREADABLE, forget_topic.CANT_TELL_REPLY) and starts == [1]
+
+
+def test_the_check_itself_reads_no_row(svc, monkeypatch):
+    """Not done: the floor reads nothing at all, by owner or by wing, so no other member's row can be seen by the check."""
+    _seed(svc, "r-b-in-a-wing", BEES, owner=B, wing=A, dist=FAR)
+    _backfill(monkeypatch, "unknown")
+    seen = _spy_reads(svc, monkeypatch)
+    assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.RECALL_UNREADABLE
+    assert seen == []
+
+
 # ── the forget ledger is read whether or not anything matches (review of 40054556b) ───────────────────────────────────────────────
 
 @pytest.mark.parametrize("topic", ["all of the things", "the kayak fund"], ids=["empty-lead", "unmatched-lead"])

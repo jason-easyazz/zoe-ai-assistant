@@ -149,6 +149,7 @@ async def test_no_match_forget_still_tombstones(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "memory_service", types.SimpleNamespace(
         get_memory_service=lambda: _EmptySvc(),
+        owner_backfill_done=lambda: True,                   # the steady state: no row is still without an owner (#3156)
         is_guest_memory_user=lambda u: u in ("guest", ""),
     ))
     reply = await intent_router.execute_intent(
