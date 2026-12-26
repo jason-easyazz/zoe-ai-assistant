@@ -530,6 +530,63 @@ def test_with_no_own_words_to_read_a_new_shape_is_not_read(store, effects, own):
     assert asyncio.run(vc.apply(SAID, UID, "s2", svc=svc, own=own)) == 0 and _approved(col) == [ACC] and effects == []
 
 
+# ── a remembered correction of a new shape is about one person AND one phrase ─────────────────────────────────────
+
+MIX = "actually I mixed that up, "
+AGE, AGE_BACK = "actually Abbot is six, not eight", "actually Abbot is eight, not nine"
+ALPACAS = MIX + "Abbot looks after six alpacas, not eight"
+UTE_ROW = "Rolf's ute is turquoise"
+
+
+def _say_all(svc, rows, said):
+    """Each correction through the real ``apply``, over rows it can edit (a new shape is remembered only with an edit)."""
+    _seed(svc, *rows)
+    for turn in said:
+        assert _apply(svc, turn) == 1, turn
+
+
+@pytest.mark.parametrize("rows,said,stale", [
+    # older shape, then a new one
+    (["Abbot is eight", "Abbot looks after nine alpacas"], [AGE, MIX + "Abbot looks after eight alpacas, not nine"], "Abbot is eight"),
+    # new, then new, on another phrase of the same person: another noun, another verb, another time
+    (["Abbot looks after eight alpacas", "Abbot looks after nine goats"], [ALPACAS, MIX + "Abbot looks after eight goats, not nine"],
+     "Abbot looks after eight alpacas"),
+    ([BARE + "accordion", "Lumessa is teaching the cello"], [MIX + "Lumessa is learning the oboe, not accordion", MIX + "Lumessa is teaching the accordion, not cello"],
+     BARE + "accordion"),
+    ([BARE + "accordion", "Lumessa was learning the cello"], [MIX + "Lumessa is learning the oboe, not accordion", MIX + "Lumessa was learning the accordion, not cello"],
+     BARE + "accordion"),
+    # new, then an older shape
+    (["Abbot looks after eight alpacas", "Abbot is nine"], [ALPACAS, AGE_BACK], "Abbot looks after eight alpacas"),
+], ids=["old-new", "new-new-noun", "new-new-verb", "new-new-time", "new-old"])
+def test_a_correction_of_another_phrase_never_undoes_a_remembered_one(store, rows, said, stale):
+    svc, _col = store
+    _say_all(svc, rows, said[:1])
+    assert vc.superseded_by_correction(UID, stale)                              # the control: remembered by the first alone
+    _say_all(svc, [], said[1:])
+    assert vc.superseded_by_correction(UID, stale)
+
+
+@pytest.mark.parametrize("rows,said,now,stale", [
+    (["Abbot looks after eight alpacas"], [ALPACAS, MIX + "Abbot looks after eight alpacas, not six"],
+     "Abbot looks after eight alpacas", "Abbot looks after six alpacas"),
+    ([BARE + "accordion"], [MIX + "Lumessa is learning the oboe, not accordion", MIX + "Lumessa is learning the accordion, not oboe"],
+     BARE + "accordion", BARE + "oboe"),
+    ([UTE_ROW], [CP, "actually Rolf's ute is turquoise, not purple"], UTE_ROW, "Rolf's ute is purple"),     # the older shape says the same phrase
+    (["Abbot is eight"], [AGE, "actually Abbot is eight, not six"], "Abbot is eight", "Abbot is six"),      # main's own keying
+])
+def test_correcting_the_same_phrase_back_still_undoes_it(store, rows, said, now, stale):
+    svc, _col = store
+    _say_all(svc, rows, said)
+    assert not vc.superseded_by_correction(UID, now) and vc.superseded_by_correction(UID, stale)
+
+
+def test_new_shapes_never_push_an_older_one_out_of_the_bounded_memory(store):
+    svc, _col = store
+    _say_all(svc, ["Abbot is eight", "Abbot looks after eight alpacas"], [AGE])
+    _say_all(svc, [], [ALPACAS, MIX + "Abbot looks after eight alpacas, not six"] * 10)
+    assert len(vc._live(UID)) == 16 and vc.superseded_by_correction(UID, "Abbot is eight")
+
+
 # ── known limits: read by nothing, exactly as before ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("row,said", [

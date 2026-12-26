@@ -1074,6 +1074,19 @@ def _subject_key(subject: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"(?i)^(?:the|my|our)\s+", "", (subject or "").strip())).lower().replace("\u2019", "'")
 
 
+def _said_again(corr: Correction, later: Correction) -> bool:
+    """Is ``later`` a correction of the same thing as the remembered ``corr``, so it may undo it? Older shapes: the same subject, as
+    always, and never a #3166 (``strict``) one. A strict one: the same subject AND phrase (verb phrase with its time, counted noun);
+    of the older shapes only the possessive says a phrase it can share ("Rolf's ute is ..."). Pure."""
+    if _subject_key(corr.subject) != _subject_key(later.subject):
+        return False
+    if not corr.strict:
+        return not later.strict
+    if not later.strict:
+        return owner_noun(corr.subject) is not None
+    return corr.lead == later.lead and _fold_noun(corr.noun or "") == _fold_noun(later.noun or "")
+
+
 def _same_value(a: Optional[str], b: Optional[str]) -> bool:
     if not a or not b:
         return False
@@ -1106,7 +1119,9 @@ def _remember(user_id: str, corr: Correction, turn_text: Optional[str] = None) -
     now = time.time()
     keep = [(t, c) for t, c in _REMEMBERED.get(uid, []) if now - t <= REMEMBER_S]
     keep.append((now, corr))
-    _REMEMBERED[uid] = keep[-16:]
+    while len(keep) > 16:           # the oldest goes; a #3166 one first, so those never push an older shape out
+        del keep[next((i for i, (_t, c) in enumerate(keep) if c.strict), 0)]
+    _REMEMBERED[uid] = keep
     while len(_REMEMBERED) > _REMEMBER_MAX_USERS:
         _REMEMBERED.pop(next(iter(_REMEMBERED)))
 
@@ -1123,13 +1138,10 @@ def superseded_by_correction(user_id: str, fact: str, said_at: Optional[float] =
         uid = (user_id or "").strip().lower()
         now = time.time()
         live = [(t, c) for t, c in _REMEMBERED.get(uid, []) if now - t <= REMEMBER_S and (said_at is None or t > said_at)]
-        latest: dict = {}
-        for t, c in live:                               # in order said: the last one per subject is where the value stands now
-            latest[_subject_key(c.subject)] = c
         for t, corr in live:
             # EVERY value a subject was corrected away from stays stale (20 -> 27 -> 28: both 20 and 27), except the one the member
             # corrected BACK to (27 not 20, then 20 not 27: the 20 is the latest fact, only the 27 is stale)
-            last = latest[_subject_key(corr.subject)]
+            last = [c for _t, c in live if c is corr or _said_again(corr, c)][-1]       # in order said: where the value stands now
             if corr is not last and _same_value(corr.old, last.new):
                 continue
             if corr.old is None and corr is not last:
