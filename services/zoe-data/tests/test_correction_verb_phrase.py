@@ -14,6 +14,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import aiosqlite
 import pytest
 
 import memory_digest
@@ -32,18 +33,33 @@ KIN, BARE, COMPACT = "User's aunt Lumessa is learning the ", "Lumessa is learnin
 
 
 @pytest.fixture
-def store(monkeypatch):
+def graph(monkeypatch):
+    """The member's people table (empty until a test calls it with ``[(id, name[, member[, deleted]])]``): real SQLite, opened per lookup as the
+    service borrows a pooled connection. ``None``: no connection to be had. "no table": the read itself fails."""
+    now = {"people": []}
+
+    async def ensure(_db):
+        if now["people"] is None:
+            return None, False
+        db = await aiosqlite.connect(":memory:")
+        if now["people"] != "no table":
+            await db.execute("CREATE TABLE people (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, deleted INTEGER NOT NULL)")
+            for pid, name, *rest in now["people"]:
+                await db.execute("INSERT INTO people VALUES (?, ?, ?, ?)", (pid, (rest + [UID])[0], name, rest[1] if len(rest) > 1 else 0))
+        return db, True
+    monkeypatch.setattr(person_extractor, "_ensure_db", ensure)
+    return lambda people: now.update(people=people)
+
+
+@pytest.fixture
+def store(monkeypatch, graph):
     _flag(monkeypatch, True)
     svc, col = _svc(monkeypatch)
 
     async def search(_q, user_id=None, limit=3, **_k):
         return (await svc.list_by_status(user_id=user_id, status="approved"))[:limit]
-
-    async def no_db(_db):
-        return None, False
     svc.search = search
     monkeypatch.setattr(vc, "_REMEMBERED", {})
-    monkeypatch.setattr(person_extractor, "_ensure_db", no_db)
     return svc, col
 
 
@@ -240,14 +256,58 @@ def test_two_people_sharing_the_name_stop_the_possessive_edit(store):
     assert _apply(svc, CP) == 0 and _approved(col) == sorted(rows)
 
 
-def test_a_name_the_people_graph_finds_twice_stops_the_edit(monkeypatch, store):
-    svc, col = store
-    _seed(svc, ACC)
+# the people graph is always asked, whatever the row is linked to (review of f486cf73a). A real in-memory people table, the real lookup
 
-    async def two(*_a, **_k):
-        return 2
-    monkeypatch.setattr(vc, "_distinct_people", two)
+LINKED = {"entity_type": "person", "entity_id": "p-aunt"}
+
+
+def _seed_linked(svc, col, row, **meta):
+    _seed(svc, row)
+    next(m for d, m in col.rows.values() if d == row).update(meta)
+
+
+@pytest.mark.parametrize("people,link,why", [
+    ([("p-aunt", "Lumessa"), ("p-two", "Lumessa")], LINKED, "namesake"),              # the namesake has no row of her own
+    ([("p-aunt", "Lumessa"), ("p-two", "Lumessa Finch")], LINKED, "namesake"),        # a whole-name hit does not hide her
+    ([("p-aunt", "Lumessa"), ("p-two", "lumessa")], {}, "namesake"),                  # an unlinked row
+    ([("p-two", "Lumessa")], LINKED, "other_person"),                                 # the one Lumessa on file is not the row's person
+    ([], LINKED, "other_person"),
+    (None, LINKED, "unreadable"), (None, {}, "unreadable"), ("no table", {}, "unreadable"),
+])
+def test_the_people_graph_stops_the_edit(store, graph, effects, caplog, people, link, why):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    svc, col = store
+    _seed_linked(svc, col, ACC, **link)
+    graph(people)
     assert _apply(svc, T2) == 0 and _approved(col) == [ACC]
+    assert effects == [] and not vc._REMEMBERED
+    assert f"rows=1 why={why}" in caplog.text
+
+
+@pytest.mark.parametrize("people,link", [
+    ([("p-aunt", "Lumessa")], LINKED), ([("p-aunt", "Lumessa Finch")], LINKED),       # one person, and the row is hers
+    ([("p-aunt", "Lumessa")], {}), ([("p-aunt", "Lumessa")], {"entity_type": "person", "entity_id": "slug:lumessa"}),
+    ([], {}),                                                                         # taught before anyone of that name is on file
+    ([("p-aunt", "Lumessa"), ("p-x", "Lumessana"), ("p-y", "Corvin")], LINKED),       # a longer name is not hers
+    ([("p-aunt", "Lumessa"), ("p-b", "Lumessa", "member-b")], LINKED),                # another member's contact
+    ([("p-aunt", "Lumessa"), ("p-gone", "Lumessa", UID, 1)], LINKED),                 # a deleted one
+])
+def test_one_person_or_nobody_on_file_lets_the_edit_through(store, graph, people, link):
+    svc, col = store
+    _seed_linked(svc, col, ACC, **link)
+    graph(people)
+    assert _apply(svc, T2) == 1 and _approved(col) == [KIN + "oboe"]
+
+
+def test_the_graph_stops_the_possessive_and_the_count_too(store, graph):
+    svc, col = store
+    rows = ["Rolf's ute is turquoise", "Abbot looks after eight alpacas"]
+    _seed(svc, *rows)
+    graph([("p1", "Rolf"), ("p2", "Rolf Finch"), ("p3", "Abbot"), ("p4", "Abbot Lowe")])
+    assert _apply(svc, "actually I mixed that up, Rolf's ute is purple, not turquoise") == 0 and _apply(svc, C2) == 0
+    assert _approved(col) == sorted(rows)
 
 
 def test_an_unverified_speaker_changes_nothing(store):
@@ -400,8 +460,10 @@ def outcome(mod, svc, col, effects, row, said):
 
 
 @pytest.mark.parametrize("k", range(len(AS_ON_MAIN["cases"])))
-def test_an_older_shape_does_what_it_does_on_main(store, effects, k):
-    """The record was made by running main's own ``value_correction.py`` (its commit is in the file) through ``outcome``."""
+def test_an_older_shape_does_what_it_does_on_main(store, graph, effects, k):
+    """The record was made by running main's own ``value_correction.py`` (its commit is in the file) through ``outcome``, with no people
+    graph to be had, which stops only the new shapes."""
+    graph(None)
     svc, col = store
     want = AS_ON_MAIN["cases"][k]
     assert outcome(vc, svc, col, effects, want["row"], want["said"]) == want

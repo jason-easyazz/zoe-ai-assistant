@@ -237,6 +237,17 @@ async def resolve_person(db, user_id: str, name: str, *, allow_prefix: bool = Tr
     return Resolution("ambiguous", tier, handle, matches)
 
 
+async def people_named(db, user_id: str, name: str) -> list:
+    """The ids of ALL this user's live people who carry ``name`` as whole words of their name ("Ann": Ann and Ann Park, never Annabel).
+    For a caller that must not touch the wrong one: unlike ``resolve_person`` a whole-name hit does not hide the others, and a failed
+    read RAISES, it is never "nobody"."""
+    q = set(name_tokens(name))
+    if not q or not user_id:
+        raise ValueError("a name and a member are needed")
+    rows = await _all(db, "SELECT id, name FROM people WHERE user_id = ? AND deleted = 0", (user_id,))
+    return [str(r[0]) for r in rows if q <= set(name_tokens(str(r[1] or "")))]
+
+
 async def resolve_person_id(db, user_id: str, name: str, *, allow_prefix: bool = True) -> Optional[str]:
     """The id when the name is UNIQUE, else ``None`` (nobody, or more than one: never a guess)."""
     return (await resolve_person(db, user_id, name, allow_prefix=allow_prefix)).person_id

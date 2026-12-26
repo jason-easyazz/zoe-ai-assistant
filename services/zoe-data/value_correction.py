@@ -1600,6 +1600,38 @@ async def _distinct_people(rows: list, subject: str, user_id: str) -> int:
     return max(len(ids), 1)
 
 
+async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
+    """Why a ``strict`` correction (#3166) about ``name`` must not edit ``rows``, or "" when it may. The member's people graph is ALWAYS
+    asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
+    name: "namesake". One person, or nobody, and a row is linked to somebody else: "other_person". The graph cannot be read:
+    "unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
+    second person on file nothing suggests one. "my aunt" is no name to look up: "". Never raises."""
+    if re.match(r"(?i)^(?:the|my|our|a|an)\s", name or ""):
+        return ""
+    try:
+        import people_graph
+        import person_extractor as pe
+
+        db, opened = await pe._ensure_db(None)
+        if db is None:
+            return "unreadable"
+        try:
+            people = set(await people_graph.people_named(db, user_id, name))
+        finally:
+            if opened:
+                await db.close()
+    except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
+        return "unreadable"
+    if len(people) > 1:
+        return "namesake"
+    for r in rows:
+        meta = getattr(r, "metadata", None) or {}
+        eid = str(meta.get("entity_id") or "").strip()
+        if str(meta.get("entity_type") or "").strip().lower() == "person" and eid and not eid.startswith("slug:") and eid not in people:
+            return "other_person"
+    return ""
+
+
 def _registry_snapshot(user_id: str) -> tuple:
     """``(partial_at, scheduled_at)`` for the shadow registry record: the erase epochs as of when this correction's work was QUEUED.
 
@@ -1810,9 +1842,15 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 new_text = rewrite(r.text or "", corr, lazy_s=True)
                 if new_text and new_text != r.text:
                     hits.append((r, new_text))
-        if len(hits) > 1 or (hits and strict_name):
+        if corr.strict:
+            if not 0 < len(hits) <= MAX_ROWS:
+                return 0    # no row of this person says the old value (#3166): nothing is changed, registered or remembered
+            why = "relations" if len(kins) > 1 else await _strict_person_stop([r for r, _t in hits], strict_name, user_id)
+            if why:
+                logger.info("VALUE_CORRECTION_STRICT_STOP user=%s rows=%d why=%s", user_id, len(hits), why)
+                return 0
+        if len(hits) > 1:
             people = await _distinct_people([r for r, _t in hits], corr.subject, user_id)
-            people = max(people, len(kins))
             if people > 1:
                 # the rows belong to MORE THAN ONE person who answers to this name (golden C27: two people with one name, both
                 # rewritten): nothing is rewritten, the correction stays as said
@@ -1827,8 +1865,6 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             if plain > 1:
                 logger.info("VALUE_CORRECTION_AMBIGUOUS_SUBJECT user=%s rows=%d people=%d", user_id, len(hits), plain)
                 return 0
-        if corr.strict and not 0 < len(hits) <= MAX_ROWS:
-            return 0        # no row of this person says the old value (#3166): nothing is changed, registered or remembered
         if not corr.strict and corr.old is not None and session_id and not _is_unidentified(user_id):
             # the misheard / misspoken fact may not be stored yet (the post-turn digest of an earlier turn lands minutes later):
             # that digest rewrites the old value before it writes (correction_apply.correct_fact)
