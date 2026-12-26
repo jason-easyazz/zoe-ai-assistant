@@ -595,7 +595,11 @@ def _say_all(svc, rows, said):
      BARE + "accordion"),
     # new, then an older shape
     (["Abbot looks after eight alpacas", "Abbot is nine"], [ALPACAS, AGE_BACK], "Abbot looks after eight alpacas"),
-], ids=["old-new", "new-new-noun", "new-new-verb", "new-new-time", "new-old"])
+    # an older possessive, then a new shape: about another thing of his, about him, and about the same thing in the past
+    ([UTE_ROW, "Rolf's boat is purple"], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf's boat is turquoise, not purple"], UTE_ROW),
+    ([UTE_ROW, "Rolf is painting the purple"], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf is painting the turquoise, not purple"], UTE_ROW),
+    ([UTE_ROW, "Rolf's ute was purple"], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf's ute was turquoise, not purple"], UTE_ROW),
+], ids=["old-new", "new-new-noun", "new-new-verb", "new-new-time", "new-old", "possessive-other-thing", "possessive-verb", "possessive-past"])
 def test_a_correction_of_another_phrase_never_undoes_a_remembered_one(store, rows, said, stale):
     svc, _col = store
     _say_all(svc, rows, said[:1])
@@ -610,6 +614,7 @@ def test_a_correction_of_another_phrase_never_undoes_a_remembered_one(store, row
     ([BARE + "accordion"], [MIX + "Lumessa is learning the oboe, not accordion", MIX + "Lumessa is learning the accordion, not oboe"],
      BARE + "accordion", BARE + "oboe"),
     ([UTE_ROW], [CP, "actually Rolf's ute is turquoise, not purple"], UTE_ROW, "Rolf's ute is purple"),     # the older shape says the same phrase
+    ([UTE_ROW], ["actually Rolf's ute is purple, not turquoise", MIX + "Rolf's ute is turquoise, not purple"], UTE_ROW, "Rolf's ute is purple"),
     (["Abbot is eight"], [AGE, "actually Abbot is eight, not six"], "Abbot is eight", "Abbot is six"),      # main's own keying
 ])
 def test_correcting_the_same_phrase_back_still_undoes_it(store, rows, said, now, stale):

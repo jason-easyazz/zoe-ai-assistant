@@ -1075,16 +1075,14 @@ def _subject_key(subject: str) -> str:
 
 
 def _said_again(corr: Correction, later: Correction) -> bool:
-    """Is ``later`` a correction of the same thing as the remembered ``corr``, so it may undo it? Older shapes: the same subject, as
-    always, and never a #3166 (``strict``) one. A strict one: the same subject AND phrase (verb phrase with its time, counted noun);
-    of the older shapes only the possessive says a phrase it can share ("Rolf's ute is ..."). Pure."""
+    """Is ``later`` a correction of the same thing as the remembered ``corr``, so it may undo it? Two older shapes: the same subject, as
+    always. Two #3166 (``strict``) ones: the same subject AND phrase (verb phrase with its time, counted noun). One of each: only the
+    possessive both can say ("Rolf's ute is ..."), of the same person's same thing. Pure."""
     if _subject_key(corr.subject) != _subject_key(later.subject):
         return False
-    if not corr.strict:
-        return not later.strict
-    if not later.strict:
-        return owner_noun(corr.subject) is not None
-    return corr.lead == later.lead and _fold_noun(corr.noun or "") == _fold_noun(later.noun or "")
+    if corr.strict != later.strict:
+        return owner_noun(corr.subject) is not None and (corr if corr.strict else later).lead == _lead_key(["is"])
+    return not corr.strict or corr.lead == later.lead and _fold_noun(corr.noun or "") == _fold_noun(later.noun or "")
 
 
 def _same_value(a: Optional[str], b: Optional[str]) -> bool:
