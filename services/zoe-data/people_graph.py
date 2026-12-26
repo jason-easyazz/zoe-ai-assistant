@@ -248,6 +248,11 @@ async def people_named(db, user_id: str, name: str) -> list:
     return [str(r[0]) for r in rows if q <= set(name_tokens(str(r[1] or "")))]
 
 
+async def names_on_file(db, user_id: str) -> dict:
+    """``{id: name}`` of ALL this user's live people. A failed read RAISES, it is never "nobody"."""
+    return {str(r[0]): str(r[1] or "") for r in await _all(db, "SELECT id, name FROM people WHERE user_id = ? AND deleted = 0", (user_id,))}
+
+
 async def role_on_file(db, user_id: str, person_id: str) -> str:
     """What this person is to the member (``people.relationship``), "" when none is stored. A failed read RAISES, it is never "none"."""
     rows = await _all(db, "SELECT relationship FROM people WHERE id = ? AND user_id = ? AND deleted = 0", (person_id, user_id))

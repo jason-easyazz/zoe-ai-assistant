@@ -992,21 +992,93 @@ def _row_kin(row_text: str, name: str) -> Optional[str]:
     return _open_kin(got.group("kin")) if got else None
 
 
-def _opens_on(head: str, name_as_written: str, listed: Optional[str]) -> bool:
-    """Does a row that has ``head`` before the name open on that person? Nothing before it, a relation the older readers know, or the open
-    slot: "User's <one word> <Name>", the name written as one ("User's dentist appointment" names nobody). Pure."""
+def _opens_on(head: str, listed: Optional[str]) -> bool:
+    """Does a row that has ``head`` before the name open on it? Nothing before it, a relation the older readers know, or the open slot:
+    "User's <one word> <name>". A capital is evidence of nothing and is not asked for (``_own_rows_stop`` decides). Pure."""
     if not head.strip() or (listed and _ROW_KIN_RE.match(head)):
         return True
     slot = _ROW_SLOT_RE.match(head)
-    return bool(slot and _open_kin(slot.group("kin")) and name_as_written[:1].isupper())
+    return bool(slot and _open_kin(slot.group("kin")))
 
 
 def _in_open_slot(row_text: str, name: str) -> bool:
-    """Does a row ``_opens_on`` accepted open on a word no list holds? "User's shop Amazon" reads as "User's workmate Kevin" does, so only
-    the people graph can say that the name is a person (``_strict_person_stop``). Pure."""
+    """Does a row ``_opens_on`` accepted open on a word no list holds? "User's shop Amazon" reads as "User's workmate Kevin" does, so
+    the row alone does not say whose name it is (``_strict_person_stop``). Pure."""
     m = _subject_re(name).search(row_text or "")
     head = row_text[:m.start()] if m else ""
     return bool(head.strip()) and not (_listed_kin(row_text, name) and _ROW_KIN_RE.match(head))
+
+
+#: "Quenda's uncle Kevin", "his boss Kevin": the name is given to somebody else, right before it
+_OTHERS_RE = re.compile(r"(?i)(?:\b(?!user['’]?s\b)[\w-]+(?:['’]s|s['’])|\b(?:his|her|their))\s+(?:[a-z-]+\s+){1,2}$")
+
+
+def _tail_after_swap(old_text: str, new_text: str) -> tuple:
+    """The words a row says AFTER the corrected value ("at the weekend market"): the common end of the row before and after. Pure."""
+    a, b = (re.findall(r"[a-z0-9'-]+", t.lower().replace("’", "'")) for t in (old_text, new_text))
+    n = 0
+    while n < min(len(a), len(b)) and a[-1 - n] == b[-1 - n]:
+        n += 1
+    return tuple(a[len(a) - n:])
+
+
+def _own_rows_stop(hits: list, own: list, waiting: list, name: str, said_kin: Optional[str]) -> str:
+    """NOBODY of that name is on file: may the member's OWN rows carry the edit by themselves? "" when all of these hold, else the code.
+    ``own``: all their approved rows, ``waiting``: their unconfirmed ones (they can only stop the edit).
+
+    * Every row that names ``name`` gives it one and the same relation word or none, and none gives it to somebody else ("Quenda's uncle
+      Kevin"): "two_relations".
+    * A relation said in the correction is given by at least one approved row (the same word, by the first rule): "relation_unproven".
+    * The rows to edit are ONE FACT: each already passed the row test (same verb phrase, same time, the old value, not negated) and what
+      they say after the value is the same words, or nothing ("User's grandad Kevin sells beetroot at the market" and "Kevin: sells
+      beetroot"; not "... to the school" beside "... at the market"): "too_many".
+
+    The links of the same rows are ``_link_stop``'s. Pure."""
+    given = {k for r in own if (k := _row_kin(r.text or "", name))}
+    said = given | {k for r in waiting if (k := _row_kin(r.text or "", name))} | ({said_kin} if said_kin else set())
+    if len(said) > 1:
+        return "two_relations"
+    for r in own + waiting:
+        text = r.text or ""
+        m = _subject_re(name).search(text)
+        if m and _OTHERS_RE.search(text[:m.start()]):
+            return "two_relations"
+    if said_kin and not given:
+        return "relation_unproven"
+    return "too_many" if len({t for r, new in hits if (t := _tail_after_swap(r.text or "", new))}) > 1 else ""
+
+
+def _link_stop(rows: list, name: str, on_file: dict) -> bool:
+    """Is any of the member's ``rows`` that name ``name`` linked to somebody else? ALL of them are asked, not only those to be edited: a
+    second Kevin may be known from a row about his tea. ``on_file``: the member's people, id -> name.
+
+    The name's own links: a person on file who carries it, or the pending slug its writers make of exactly it. Any other person link
+    counts, except on a row that is about the linked person and only mentions this one ("Quenda likes Kevin", linked to Quenda). With
+    nobody of the name on file a pending link that contains it ("slug:kevin_moss") counts whatever the row says. Pure."""
+    from memory_extractor import _slug_body
+    from people_graph import name_tokens
+
+    want, slug = set(name_tokens(name)), "slug:" + _slug_body(name)
+    known = any(want <= set(name_tokens(n)) for n in on_file.values())
+    for r in rows:
+        text, meta = r.text or "", getattr(r, "metadata", None) or {}
+        eid = str(meta.get("entity_id") or "").strip()
+        kind = str(meta.get("entity_type") or "").strip().lower()
+        if not eid or not (eid.startswith("slug:") or kind in ("person", "person_pending")):
+            continue
+        filed = not eid.startswith("slug:") and kind == "person"
+        whose = set(name_tokens(on_file.get(eid, "") if filed else eid.removeprefix("slug:").replace("_", " ")))
+        if (want <= whose) if filed else eid == slug:
+            continue
+        m = _subject_re(name).search(text)
+        if not m:
+            if not known and not filed and want <= whose:
+                return True
+            continue
+        about = _opens_on(text[:m.start()], _listed_kin(text, name)) or _row_kin(text, name)
+        if about or not whose or want <= whose or not whose <= set(name_tokens(text)):
+            return True
+    return False
 
 
 #: why a row that names the person was left alone, the nearest miss last. With ``_APPLY_STOPS`` the closed set of ``why=`` codes
@@ -1060,7 +1132,7 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
           if (number_of(low[i]) == old_n if old_n is not None else low[i:i + k] == old_words)]
     if not at:
         return None, "no_row"
-    if not _opens_on(head, sm.group(0), _listed_kin(text, name)):
+    if not _opens_on(head, _listed_kin(text, name)):
         return None, "opener"
     kin = _row_kin(text, name)
     if corr.kin and kin and corr.kin != kin:
@@ -1735,27 +1807,34 @@ async def _distinct_people(rows: list, subject: str, user_id: str) -> int:
     return max(len(ids), 1)
 
 
-async def _strict_person_stop(rows: list, name: str, user_id: str, said_kin: Optional[str] = None, kins: frozenset = frozenset()) -> str:
-    """Why a ``strict`` correction (#3166) about ``name`` must not edit ``rows``, or "" when it may. The member's people graph is ALWAYS
-    asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
-    name: "namesake". One person, or nobody, and a row is linked to somebody else: "linked_elsewhere". The graph cannot be read:
+def _is_own(row, user_id: str) -> bool:
+    """Is a listed row this member's? The same test everywhere in ``apply``. Pure."""
+    meta = getattr(row, "metadata", None) or {}
+    return str(meta.get("user_id") or meta.get("wing") or "").strip().lower() == str(user_id or "").strip().lower()
+
+
+async def _strict_person_stop(hits: list, own: list, name: str, user_id: str, said_kin: Optional[str], kins: frozenset, svc) -> str:
+    """Why a ``strict`` correction (#3166) about ``name`` must not edit ``hits`` (row, new text), or "" when it may. The
+    member's people graph is ALWAYS asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
+    name: "namesake". One person, or nobody, and ANY of the member's rows (``own``) that name them is linked to somebody else, to
+    be edited or not (``_link_stop``): "linked_elsewhere". The graph cannot be read:
     "graph_unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
     second person on file nothing suggests one. A PENDING link (``person_pending`` / ``slug:<name>``, filed before the person is on file)
     is a link too: it must be exactly the slug its writers make of ``name``. "Lumessa Finch" may be her or a namesake, and an id of any
     other form names nobody: "linked_elsewhere". "my aunt" is no name to look up: "".
 
-    Two kinds of row need EXACTLY ONE person of that name on file, nobody is not enough: one that opens on an unlisted word
-    (``_in_open_slot``: a capital letter is no evidence of a person), else "unknown_person"; and one that gives the name no relation when the
-    correction does (``said_kin``: "my workmate Kevin" may not be the row's Kevin), else "relation_unproven". That person's relationship on
-    file must also be blank or the one word the correction and the rows use (``kins``), else "relation_unproven". Never raises."""
+    Two kinds of row do not say by themselves whose name it is: one that opens on an unlisted word (``_in_open_slot``: "User's shop
+    Amazon"), and one that gives the name no relation when the correction does (``said_kin``: "my workmate Kevin" may not be the row's
+    Kevin). For them: exactly ONE person of that name on file, whose relationship on file is blank or the one word the correction and the
+    rows use (``kins``; else "relation_unproven"); or NOBODY on file and the member's OWN rows (``own``) carry it (``_own_rows_stop``).
+    More than one on file, or more own rows than were read: "unknown_person" / "relation_unproven". Never raises."""
     if re.match(r"(?i)^(?:the|my|our|a|an)\s", name or ""):
         return ""
     try:
         import people_graph
         import person_extractor as pe
-        from memory_extractor import _slug_body
 
-        pending = "slug:" + _slug_body(name)
+        rows = [r for r, _new in hits]
         slot = any(_in_open_slot(r.text or "", name) for r in rows)
         bare = bool(said_kin) and any(_row_kin(r.text or "", name) is None for r in rows)
         role = ""
@@ -1764,6 +1843,7 @@ async def _strict_person_stop(rows: list, name: str, user_id: str, said_kin: Opt
             return "graph_unreadable"
         try:
             people = set(await people_graph.people_named(db, user_id, name))
+            on_file = await people_graph.names_on_file(db, user_id)
             if (slot or bare) and len(people) == 1:
                 role = (await people_graph.role_on_file(db, user_id, next(iter(people)))).lower()
         finally:
@@ -1771,22 +1851,22 @@ async def _strict_person_stop(rows: list, name: str, user_id: str, said_kin: Opt
                 await db.close()
     except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
         return "graph_unreadable"
-    if slot and len(people) != 1:
+    if (slot or bare) and not people and len(own) < SCAN_LIMIT:
+        try:
+            waiting = [r for r in await svc.list_by_status(user_id=user_id, status="pending", limit=SCAN_LIMIT, strict=True) if _is_own(r, user_id)]
+        except Exception:  # noqa: BLE001 - rows that could not be read are not "no such row"
+            return "error"
+        why = _own_rows_stop(hits, own, waiting, name, said_kin)
+        if why:
+            return why
+        own = own + waiting
+    elif slot and len(people) != 1:
         return "unknown_person"
-    if (bare and len(people) != 1) or (role and kins - {role}):
+    elif (bare and len(people) != 1) or (role and kins - {role}):
         return "relation_unproven"
     if len(people) > 1:
         return "namesake"
-    for r in rows:
-        meta = getattr(r, "metadata", None) or {}
-        eid = str(meta.get("entity_id") or "").strip()
-        kind = str(meta.get("entity_type") or "").strip().lower()
-        if eid.startswith("slug:") or (eid and kind == "person_pending"):
-            if eid != pending:
-                return "linked_elsewhere"
-        elif kind == "person" and eid and eid not in people:
-            return "linked_elsewhere"
-    return ""
+    return "linked_elsewhere" if _link_stop(own, name, on_file) else ""
 
 
 def _queued_at(user_id: str) -> float:
@@ -2012,6 +2092,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         # the #3166 shapes also stop on two RELATIONS of one name, whatever the relation word
         strict_name = (owner_noun(corr.subject) or (corr.subject,))[0] if corr.strict else None
         kins: set = {corr.kin} if corr.kin else set()
+        own_rows: list = []
         _on = owner_noun(corr.subject)
         # the exact OWNER, whatever attribute the row is about: "Carlos is 22" means Carlos exists, so "carlos swimming" is never Carlo's
         owner_re = re.compile(rf"(?<![A-Za-z0-9'’-]){re.escape(_on[0])}(?![A-Za-z0-9-])", re.IGNORECASE) if _on else None
@@ -2019,8 +2100,10 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             meta = r.metadata or {}
             if str(meta.get("user_id") or meta.get("wing") or "").strip().lower() != uid:
                 continue
-            if strict_name and (named := _row_kin(r.text or "", strict_name)):
-                kins.add(named)
+            if strict_name:
+                own_rows.append(r)
+                if named := _row_kin(r.text or "", strict_name):
+                    kins.add(named)
             if exact_re.search(r.text or "") or (owner_re and owner_re.search(r.text or "")):
                 exact_subject_row = True
                 _eid = str(meta.get("entity_id") or "").strip()
@@ -2054,7 +2137,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             if not 0 < len(hits) <= MAX_ROWS:       # no row of this person says the old value (#3166): nothing is changed, registered or remembered
                 return _strict_stop(user_id, "too_many" if hits else row_stop, len(hits))
             why = "two_relations" if len(kins) > 1 else await _strict_person_stop(
-                [r for r, _t in hits], strict_name, user_id, corr.kin, frozenset(kins))
+                hits, own_rows, strict_name, user_id, corr.kin, frozenset(kins), svc)
             if why:
                 return _strict_stop(user_id, why, len(hits))
         if len(hits) > 1:

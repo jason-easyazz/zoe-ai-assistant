@@ -1118,7 +1118,6 @@ def test_shape_c_another_persons_same_fact_is_untouched(store, graph):
     SELLS.format("retired workmate"), SELLS.format("grandad and"), SELLS.format("grandad,"),                       # more than one word
     *[SELLS.format(w) for w in ("old", "dear", "late", "other", "own", "little", "big", "good", "new", "the", "favourite")],     # no relation
     "User met grandad Kevin sells beetroot", "Quenda's grandad Kevin sells beetroot", "grandad Kevin sells beetroot",
-    "User's grandad kevin sells beetroot",                                                                         # not written as a name
 ])
 def test_what_the_open_slot_does_not_take(store, graph, log, row):
     svc, col = store
@@ -1128,14 +1127,25 @@ def test_what_the_open_slot_does_not_take(store, graph, log, row):
 
 
 @pytest.mark.parametrize("row,said", [
+    ("User's grandad kevin sells beetroot", KEV),
     ("User's dentist appointment is on Thursday", "actually I mixed that up, appointment is on Friday, not Thursday"),
     ("User's swimming practice is on Monday", "actually I mixed that up, practice is on Friday, not Monday"),
     ("User's grandad now sells beetroot", "correction: my grandad now sells pumpkins, not beetroot"),
 ])
-def test_a_common_noun_after_the_slot_is_no_person(store, row, said):
+def test_a_capital_is_evidence_of_nothing_the_one_row_that_says_so_is_corrected(store, row, said):
+    """Lower case or not, a thing or a person: one own row, one word for it, nobody on file. Two words for it ("piano practice"): no edit."""
     svc, col = store
     _seed(svc, row)
-    assert _apply(svc, said) == 0 and _approved(col) == [row]
+    new, old = said.rstrip(".").split(", not ")[0].split()[-1], said.split(", not ")[1]
+    assert _apply(svc, said) == 1 and _approved(col) == [row.replace(old, new)]
+
+
+def test_control_two_things_called_the_same_are_left_alone(store, log):
+    svc, col = store
+    rows = ["User's piano practice is on Tuesday", "User's swimming practice is on Monday"]
+    _seed(svc, *rows)
+    assert _apply(svc, "actually I mixed that up, practice is on Friday, not Monday") == 0
+    assert _approved(col) == rows and _why(log) == ["two_relations"]
 
 
 @pytest.mark.parametrize("row", [SELLS.format("best friend"), SELLS.format("Uncle"), "User's uncle kevin sells beetroot", "my uncle Kevin sells beetroot"])
@@ -1204,14 +1214,11 @@ def _on_file(role, name="Kevin"):
 
 
 @pytest.mark.parametrize("row,said,people,why", [
-    (SHOP, SHOP_SAID, [], "unknown_person"), (SHOP, SHOP_SAID, ONE, "unknown_person"),                      # the reviewer's first example
-    (SHOP, SHOP_SAID, [("p-a", "Amazon", "member-b")], "unknown_person"), (SHOP, SHOP_SAID, [("p-a", "Amazon", UID, 1)], "unknown_person"),
+    (SHOP, SHOP_SAID, [("p-a", "Amazon"), ("p-b", "Amazon")], "unknown_person"),
     (SHOP, SHOP_SAID, None, "graph_unreadable"), (SHOP, SHOP_SAID, "no table", "graph_unreadable"),
-    ("User's shop Amazon's logo is orange", "actually I mixed that up, Amazon's logo is purple, not orange", [], "unknown_person"),
-    (SELLS.format("workmate"), KEV, [], "unknown_person"), (SELLS.format("workmate"), KEV, TWO, "unknown_person"),
-    (SELLS.format("workmate"), MATE_SAID, [], "unknown_person"),                                              # the same word twice proves no person
+    (SELLS.format("workmate"), KEV, TWO, "unknown_person"),
     (SELLS.format("workmate"), KEV, _on_file("grandad"), "relation_unproven"),                                # the one on file is another Kevin
-    ("Kevin sells beetroot", MATE_SAID, [], "relation_unproven"), ("Kevin: sells beetroot", MATE_SAID, [], "relation_unproven"),     # the second
+    ("Kevin sells beetroot", MATE_SAID, [], "relation_unproven"), ("Kevin: sells beetroot", MATE_SAID, [], "relation_unproven"),     # no row says workmate
     ("Kevin sells beetroot", MATE_SAID, TWO, "relation_unproven"), ("Kevin sells beetroot", MATE_SAID, _on_file("grandad"), "relation_unproven"),
     ("Kevin sells beetroot", MATE_SAID.replace("workmate", "uncle"), [], "relation_unproven"),              # a listed word is no better evidence
     ("Kevin sells beetroot", MATE_SAID, None, "graph_unreadable"), ("Kevin sells beetroot", MATE_SAID, "no table", "graph_unreadable"),
@@ -1228,9 +1235,11 @@ def test_without_one_known_person_the_row_is_left_alone(store, graph, effects, l
     (SELLS.format("workmate"), KEV, ONE), (SELLS.format("workmate"), KEV, [("p-kev", "Kevin Moss")]), (SELLS.format("workmate"), MATE_SAID, ONE),
     (SELLS.format("workmate"), KEV, _on_file("Workmate")), (SELLS.format("workmate"), KEV, _on_file("")),
     ("Kevin sells beetroot", MATE_SAID, ONE), ("Kevin: sells beetroot", MATE_SAID, _on_file("workmate")),
+    (SHOP, SHOP_SAID, []), (SHOP, SHOP_SAID, ONE), (SHOP, SHOP_SAID, [("p-a", "Amazon", "member-b")]), (SHOP, SHOP_SAID, [("p-a", "Amazon", UID, 1)]),
+    (SELLS.format("workmate"), KEV, []), (SELLS.format("workmate"), MATE_SAID, []),                      # nobody on file: the member's own row
     ("Kevin sells beetroot", KEV, []), (SELLS.format("nephew"), KEV, []), (SELLS.format("nephew"), KEV, _on_file("grandad")),     # as on main
 ])
-def test_control_one_known_person_or_a_row_that_needs_none_is_edited(store, graph, log, row, said, people):
+def test_control_one_known_person_or_the_members_own_row_is_edited(store, graph, log, row, said, people):
     svc, col = store
     _seed(svc, row)
     graph(people)
@@ -1279,15 +1288,111 @@ def people_db(monkeypatch, store):
     asyncio.run(db.close())
 
 
-def test_a_person_only_talked_about_is_on_no_file_so_the_correction_is_a_logged_miss(store, people_db, log):
-    svc, col = store
-    stored, people = asyncio.run(people_db("my grandad Kevin sells beetroot at the weekend market", "preference", "sells beetroot at the weekend market"))
-    assert stored == 1 and people == []                      # the fact is kept, under a pending name; nobody is put on file
-    links = [(m["entity_type"], m["entity_id"]) for _d, m in col.rows.values()]
-    assert links == [("person_pending", "slug:kevin")]
+TAUGHT = "my grandad Kevin sells beetroot at the weekend market"
+
+
+def _taught(svc, col, people_db):
+    """What the real passes leave behind: the person writer's compact row under a pending link, nobody on file, and the digest's row."""
+    stored, people = asyncio.run(people_db(TAUGHT, "preference", "sells beetroot at the weekend market"))
+    assert stored == 1 and people == []
+    assert [(d, m["entity_type"], m["entity_id"]) for d, m in col.rows.values()] == [("Kevin: sells beetroot at the weekend market", "person_pending", "slug:kevin")]
     _seed(svc, SELLS.format("grandad"))
+
+
+@pytest.mark.parametrize("said", [KEV, "correction: my grandad Kevin sells pumpkins, not beetroot"])
+def test_live_shape_both_rows_of_the_one_fact_are_edited(store, people_db, log, said):
+    svc, col = store
+    _taught(svc, col, people_db)
+    assert _apply(svc, said) == 2 and _why(log) == []
+    assert _approved(col) == ["Kevin: sells pumpkins at the weekend market", SELLS.format("grandad").replace("beetroot", "pumpkins")]
+    assert "beetroot" not in _packet(svc)
+
+
+def test_live_shape_the_compact_row_alone_does_not_prove_the_relation(store, people_db, log):
+    svc, col = store
+    asyncio.run(people_db(TAUGHT, "preference", "sells beetroot at the weekend market"))
     before = _approved(col)
-    assert _apply(svc, KEV) == 0 and _approved(col) == before and _why(log) == ["unknown_person"]
+    assert _apply(svc, "correction: my grandad Kevin sells pumpkins, not beetroot") == 0 and _approved(col) == before
+    assert _why(log) == ["relation_unproven"]
+
+
+MARKET = SELLS.format("grandad")
+
+
+@pytest.mark.parametrize("rows,said,why", [
+    ([MARKET, "User's uncle Kevin sells beetroot"], KEV, "two_relations"), ([SHOP, "User's supplier Amazon likes tea"], SHOP_SAID, "two_relations"),
+    ([MARKET, "Quenda's uncle Kevin lives in Perth"], KEV, "two_relations"), ([MARKET, "User met her boss Kevin"], KEV, "two_relations"),
+    ([MARKET, "Kevin sells beetroot to the school"], KEV, "too_many"),                                          # two facts
+    ([MARKET, "User's grandad Kevin sells beetroot seeds"], KEV, 1),                                                # the other is no candidate at all
+    ([MARKET, "Kevin sells beetroot"], KEV, 2), ([MARKET, "Kevin: sells beetroot at the weekend market."], KEV, 2),   # one fact, worded twice
+    ([MARKET, "Quenda likes Kevin", "User's sister knows Kevin"], KEV, 1),
+    (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, 1),                               # his own row says workmate
+])
+def test_the_members_own_rows_carry_the_edit_or_they_do_not(store, log, rows, said, why):
+    svc, col = store
+    _seed(svc, *rows)
+    done = why if isinstance(why, int) else 0
+    assert _apply(svc, said) == done and _why(log) == ([] if done else [why])
+    assert sum("pumpkins" in d for d in _approved(col)) == done and (done or _approved(col) == sorted(rows))
+
+
+@pytest.mark.parametrize("text,link,why", [
+    ("Kevin likes tea", _pending("slug:kevin_moss"), "linked_elsewhere"), ("Kevin likes tea", _pending("slug:quenda"), "linked_elsewhere"),
+    ("Likes tea", _pending("slug:kevin_moss"), "linked_elsewhere"), ("Kevin likes tea", {"entity_type": "person", "entity_id": "p-gone"}, "linked_elsewhere"),
+    ("Kevin likes tea", _pending("slug:kevin"), None), ("Quenda likes Kevin", _pending("slug:quenda"), None),
+])
+def test_a_link_of_the_name_on_any_own_row(store, log, text, link, why):
+    svc, col = store
+    _seed_linked(svc, col, text, **link)
+    _seed(svc, MARKET)
+    assert _apply(svc, KEV) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
+@pytest.mark.parametrize("text,link,why", [
+    ("User's workmate Kevin likes tea", {}, "two_relations"), ("Kevin likes tea", _pending("slug:kevin_moss"), "linked_elsewhere"),
+    ("User's grandad Kevin likes tea", {}, None),
+])
+def test_an_unconfirmed_row_can_stop_the_edit(store, log, text, link, why):
+    svc, col = store
+    _seed_linked(svc, col, text, **link)
+    next(m for d, m in col.rows.values() if d == text)["status"] = "pending"
+    _seed(svc, MARKET)
+    assert _apply(svc, KEV) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
+def test_an_unconfirmed_row_proves_no_relation(store, log):
+    svc, col = store
+    _seed_linked(svc, col, "User's workmate Kevin likes tea", status="pending")
+    _seed(svc, "Kevin sells beetroot")
+    assert _apply(svc, MATE_SAID) == 0 and _why(log) == ["relation_unproven"]
+
+
+@pytest.mark.parametrize("theirs,mine,said,want", [
+    ("User's uncle Kevin sells beetroot", MARKET, KEV, 1),                      # their other word does not stop mine
+    ("User's workmate Kevin sells beetroot", "Kevin sells beetroot", MATE_SAID, 0),    # their word proves nothing of mine
+])
+def test_another_members_rows_never_count(monkeypatch, store, log, theirs, mine, said, want):
+    """Even if the store handed them over (its own wall is not what is tested here)."""
+    svc, col = store
+    _seed(svc, theirs, mine)
+    real = svc.list_by_status
+    next(m for d, m in col.rows.values() if d == theirs).update(user_id="member-b", wing="member-b")
+
+    async def leaky(**kw):
+        got = list(await real(**kw))
+        other = list(await real(**{**kw, "user_id": "member-b"}))
+        assert kw.get("status") == "pending" or [r.text for r in other] == [theirs]
+        return got + other
+    monkeypatch.setattr(svc, "list_by_status", leaky)
+    assert _apply(svc, said) == want and _why(log) == ([] if want else ["relation_unproven"])
+    assert theirs in _approved(col) and (mine in _approved(col)) is (want == 0)
+
+
+def test_more_rows_than_were_read_prove_nothing(monkeypatch, store, log):
+    svc, col = store
+    _seed(svc, MARKET)
+    monkeypatch.setattr(vc, "SCAN_LIMIT", 1)
+    assert _apply(svc, KEV) == 0 and _approved(col) == [MARKET] and _why(log) == ["unknown_person"]
 
 
 def test_control_a_turn_that_does_put_him_on_file_lets_the_correction_through(monkeypatch, store, people_db, log):
@@ -1296,6 +1401,41 @@ def test_control_a_turn_that_does_put_him_on_file_lets_the_correction_through(mo
     assert asyncio.run(people_db("Kevin's birthday is 7 August 1950", "birthday", "7 August 1950"))[1] == ["Kevin"]
     _seed(svc, SELLS.format("grandad"))
     assert _apply(svc, KEV) == 1 and SELLS.format("grandad").replace("beetroot", "pumpkins") in _approved(col) and _why(log) == []
+
+
+KEV_LINK = {"entity_type": "person", "entity_id": "p-kev"}
+ELSEWHERE = {"entity_type": "person", "entity_id": "p-2"}
+
+
+@pytest.mark.parametrize("rel,people", [("workmate", ONE), ("nephew", ONE), ("nephew", []), ("workmate", []), (None, ONE), (None, [])],
+                         ids=["unlisted-filed", "listed-filed", "listed-nobody", "own-rows-only", "bare-filed", "bare-nobody"])
+@pytest.mark.parametrize("other,link,stops", [
+    ("User's {} Kevin likes tea", ELSEWHERE, True), ("User went to Perth with user's {} Kevin", ELSEWHERE, True),
+    ("User's {} Kevin likes tea", _pending("slug:kevin_moss"), True),
+    ("User's {} Kevin likes tea", {}, False), ("User's {} Kevin likes tea", _pending("slug:kevin"), False),
+])
+def test_another_row_of_the_name_linked_to_a_different_person_stops_the_edit(store, graph, effects, log, rel, people, other, link, stops):
+    """The row to edit is unlinked and the other one is no candidate: every row that names him is asked, in every branch."""
+    svc, col = store
+    said_row = SELLS.format(rel) if rel else "Kevin sells beetroot"
+    other = other.format(rel) if rel else "Kevin likes tea"
+    _seed_linked(svc, col, other, **link)
+    _seed(svc, said_row)
+    graph(people + [("p-2", "Corvin")])
+    assert _apply(svc, KEV) == (0 if stops else 1) and (said_row in _approved(col)) is stops and other in _approved(col)
+    assert _why(log) == (["linked_elsewhere"] if stops else [])
+
+
+@pytest.mark.parametrize("other,link,n", [
+    ("User's workmate Kevin likes tea", KEV_LINK, 1), ("Quenda likes Kevin", {"entity_type": "person", "entity_id": "p-q"}, 1),   # his own; hers
+    ("User had lunch with Kevin", {"entity_type": "person", "entity_id": "p-q"}, 0), ("Corvin likes tea", ELSEWHERE, 1),
+])
+def test_whose_link_it_is(store, graph, log, other, link, n):
+    svc, col = store
+    _seed_linked(svc, col, other, **link)
+    _seed(svc, SELLS.format("workmate"))
+    graph(ONE + [("p-2", "Corvin"), ("p-q", "Quenda")])
+    assert _apply(svc, KEV) == n and _why(log) == ([] if n else ["linked_elsewhere"])
 
 
 def _refuse(svc, monkeypatch, how):
@@ -1311,7 +1451,7 @@ STOPS = {
     "time_mismatch": ["Kevin used to sell beetroot"], "follower": ["Kevin sells beetroot seedlings"],
     "too_many": ["Kevin sells beetroot", "Kevin sells beetroot at the market", "Kevin: sells beetroot", "User's grandad Kevin sells beetroot"],
     "two_relations": [SELLS.format("grandad"), "User's workmate Kevin likes tea"], "two_people": ["Kevin sells beetroot", "Kevin Tandry is 41", "Kevin Moss is 40"],
-    "unknown_person": ["User's shop Kevin sells beetroot"], "relation_unproven": ["Kevin sells beetroot"],
+    "unknown_person": [SELLS.format("grandad")], "relation_unproven": ["Kevin sells beetroot"],
     "namesake": [SELLS.format("nephew")], "linked_elsewhere": [SELLS.format("grandad")], "graph_unreadable": [SELLS.format("grandad")],
     "unverified": [SELLS.format("grandad")], "unidentified": [SELLS.format("grandad")],
     "not_own_words": [SELLS.format("grandad")], "opted_out": [SELLS.format("grandad")], "refused": [SELLS.format("grandad")], "error": [SELLS.format("grandad")],
@@ -1342,7 +1482,7 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
         _refuse(svc, monkeypatch, why)
     if why == "linked_elsewhere":
         next(iter(col.rows.values()))[1].update(entity_type="person", entity_id="p-9")
-    graph({"namesake": [("p-1", "Kevin"), ("p-2", "Kevin")], "graph_unreadable": None, "unknown_person": [], "relation_unproven": []}.get(why, ONE))
+    graph({"namesake": [("p-1", "Kevin"), ("p-2", "Kevin")], "graph_unreadable": None, "unknown_person": TWO, "relation_unproven": []}.get(why, ONE))
     who = "guest" if why == "unidentified" else UID
     assert asyncio.run(vc.apply(said, who, "s2", svc=svc, own=own, speaker_verified=False if why == "unverified" else None)) == 0
     assert _approved(col) == sorted(STOPS[why]) and _why(caplog) == [why] and effects == [] and not vc._REMEMBERED
