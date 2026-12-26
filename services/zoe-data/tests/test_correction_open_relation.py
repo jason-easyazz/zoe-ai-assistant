@@ -766,6 +766,87 @@ def test_an_earlier_turn_still_in_flight_stores_the_new_value_in_such_a_row(monk
     assert correction_apply.correct_fact(UID, "s2", "User's grandad Quenda sells beetroot", TAUGHT) is None      # control: nobody else's
 
 
+# ── a fact of an earlier turn that lands after the correction: judged as a stored row would be (review of 73680bfd) ─────────────
+
+LATE = "User's {} Kevin sells beetroot"
+GOATS = "User's {} Kevin sells beetroot to the school"
+COMPACT = "Kevin: sells beetroot at the weekend market"
+
+
+@pytest.fixture
+def late(monkeypatch, store, graph):
+    """``late(rows, said)`` corrects the stored rows, a taught turn still in flight; the result asks what its digest would store for a fact."""
+    import correction_apply
+    import memory_extractor
+
+    async def recent(*_a, **_k):
+        return [TAUGHT]
+    monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
+    monkeypatch.setattr(correction_apply, "_PENDING", {})
+    svc, col = store
+
+    def go(rows, said=KEV, people=()):
+        graph(list(people))
+        for text in rows:
+            _put(col, text, "approved")
+        assert _apply(svc, said) >= 1
+
+        def stored(fact):
+            fixed = correction_apply.correct_fact(UID, "s2", fact, TAUGHT)
+            return fixed.fact if fixed else fact
+        return stored
+    return go
+
+
+@pytest.mark.parametrize("fact,why", [
+    (LATE.format("grandad"), None), (MARKET, None), ("Kevin sells beetroot", None), (COMPACT, None),            # his: the relation of the edited row, or none said
+    (LATE.format("workmate"), "two_relations"), (LATE.format("uncle"), "two_relations"), (LATE.format("ex-grandad"), "two_relations"),
+    (GOATS.format("grandad"), "too_many"),                                                                 # another fact of his: one-fact wording
+    ("User's grandad Kevin likes tea", ""), ("User's workmate Quenda sells beetroot", ""), ("User's grandad Kevin Moss sells beetroot", ""),      # not about this
+])
+def test_a_late_fact_is_corrected_only_when_the_same_row_would_be(late, log, fact, why):
+    stored = late([MARKET])
+    assert stored(fact) == (fact.replace("beetroot", "pumpkins") if why is None else fact)
+    assert stored(fact) and _why(log) == ([why] if why else [])                              # asked twice, said once
+
+
+def test_a_fourth_row_of_the_fact_is_left_as_said(late, log):
+    """More than ``MAX_ROWS`` rows, as for stored ones."""
+    stored = late([MARKET, LATE.format("grandad"), LATE.format("grandad") + "."])
+    assert stored(MARKET) == MARKET and _why(log) == ["too_many"]
+
+
+@pytest.mark.parametrize("people,why", [([("p-1", "Kevina"), ("p-2", "Kevinson")], "two_people"), ([("p-1", "Kevina")], None)])
+def test_a_late_fact_is_judged_with_the_people_on_file(late, log, people, why):
+    """Two names on file that "Kevin" may be short for: one row alone is corrected, a second one may be the other person's."""
+    fact = LATE.format("grandad")
+    assert late([MARKET], people=people)(fact) == (fact if why else fact.replace("beetroot", "pumpkins")) and _why(log) == ([why] if why else [])
+
+
+def test_a_correction_value_correction_does_not_read_leaves_a_late_compact_fact_as_it_leaves_the_row(late, log):
+    stored = late([MARKET], GRANDAD_SAID)
+    assert stored(COMPACT) == COMPACT and stored(LATE.format("workmate")) == LATE.format("workmate") and stored(MARKET) == MARKET.replace("beetroot", "pumpkins")
+
+
+def test_a_late_fact_value_correction_can_match_is_its_own_notes_when_it_edited_a_row(late, log):
+    """Its note is as on main (an uncle's late fact is rewritten there: written up for #3168); a fact only this path reaches is judged here."""
+    stored = late([MARKET, COMPACT])
+    assert stored(COMPACT) == COMPACT.replace("beetroot", "pumpkins") and _why(log) == []
+    assert stored(LATE.format("workmate")) == LATE.format("workmate") and _why(log) == ["two_relations"]
+
+
+def test_control_a_note_that_does_not_ask_the_decision_rewrites_the_workmates_fact(monkeypatch, late):
+    monkeypatch.setattr(cor, "_late_fact", lambda _u, plan, _t: lambda fact: vc.rewrite(fact, plan.corr) or cor._row_test(fact, plan.corr))
+    assert late([MARKET])(LATE.format("workmate")) == LATE.format("workmate").replace("beetroot", "pumpkins")
+
+
+@pytest.mark.parametrize("fact,dropped", [(LATE.format("uncle"), False), (LATE.format("workmate"), False), ("Kevin sells beetroot", True)])
+def test_an_earlier_sessions_fact_about_another_kevin_is_not_dropped(late, fact, dropped):
+    """The idle pass drops what a remembered correction made stale: the correction is remembered with the relation of the row it edited."""
+    late([MARKET])
+    assert vc.superseded_by_correction(UID, fact) is dropped
+
+
 # ── the evidence, row by row ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("said,row,want", [
@@ -799,7 +880,6 @@ def test_who_is_on_file(store, graph, effects, log, row, said, people, why):
     assert _why(log) == ([why] if why else []) and effects == ([] if why else ["remember", "note"]) and bool(vc._REMEMBERED) is not bool(why)
 
 
-GOATS = "User's {} Kevin sells beetroot to the school"
 
 
 @pytest.mark.parametrize("rows,said,new,why", [        # ``new``: how many grandad's rows are edited; ``value_correction``'s own edits come on top
@@ -1124,8 +1204,9 @@ def test_no_row_is_gone_through_on_the_loop():
     assert not [n for n in ast.walk(ev) if isinstance(n, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))] and "_subject_re" not in ast.dump(ev)
     threaded = {a.args[0].id for f in (ev, defs["_plan"]) for a in ast.walk(f)
                 if isinstance(a, ast.Call) and getattr(a.func, "attr", "") == "to_thread" and isinstance(a.args[0], ast.Name)}
-    assert threaded == {"_sort_rows", "_decision"}
-    assert not [n for f in defs.values() for n in ast.walk(f) if isinstance(n, ast.Call) and getattr(n.func, "id", "") in threaded]
+    assert threaded == {"_sort_rows", "_decision", "_rows_of"}
+    direct = {name for name, f in defs.items() for n in ast.walk(f) if isinstance(n, ast.Call) and getattr(n.func, "id", "") in threaded}
+    assert direct <= {"_late_fact", "fix"}          # one late fact beside the edited rows: ``MAX_ROWS`` + 1 of them, never the store
 
 
 def test_nothing_that_decides_can_read():
