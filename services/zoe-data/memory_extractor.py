@@ -1193,7 +1193,8 @@ async def extract_and_ingest(
     try:
         import value_correction
 
-        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified, acting=acting)
+        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified, acting=acting,
+                                               own=own.masked)
     except Exception as exc:  # noqa: BLE001 - a correction never costs the turn its other facts
         logger.debug("memory_extractor: value correction skipped (%s)", type(exc).__name__)
     # The pending-correction marker (ZOE_CORRECTION_PENDING_MARKER, default OFF): a correction-shaped turn the rewrite above did not

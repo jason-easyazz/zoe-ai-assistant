@@ -585,18 +585,28 @@ def statement(text: str) -> Optional[Correction]:
     return None
 
 
-def read(text: str) -> Optional[Correction]:
+def read(text: str, own: Optional[str] = None) -> Optional[Correction]:
     """What ``apply`` acts on: ``statement`` (the older shapes, untouched), else the #3166 shapes, marked ``strict`` HERE and nowhere else.
     Everything that must hold for a new shape (the row match in ``_rewrite_row``, the no-side-effect stop in ``apply``) asks for that
-    mark, so a shape added to ``_new_not_old`` gets the same gates. Other callers of ``statement`` never see one. Pure."""
+    mark, so a shape added to ``_new_not_old`` gets the same gates. Other callers of ``statement`` never see one. Pure.
+
+    ``own``: the member's OWN words of the turn (``own_words.analyze(text).masked``, the text the fact miner reads). A new shape is read
+    from nothing else, so pasted or quoted text never edits a row; without it no new shape is read. The older shapes read ``text``."""
+    from own_words import MASK
+
     corr = statement(text)
     if corr is not None:
         return corr
-    for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Za-z])", " ".join((text or "").split())):
-        if sentence and len(sentence.split()) <= MAX_WORDS:
-            corr = _new_not_old(sentence)
-            if corr is not None:
-                return corr._replace(strict=True)
+    parts = (own or "").split(MASK)
+    for i, part in enumerate(parts):
+        sentences = re.split(r"(?<=[.!?])\s+(?=[A-Za-z])", " ".join(part.split()))
+        if i + 1 < len(parts) and not re.search(r"(?:[.!?]|\n)[ \t]*$", part):
+            sentences.pop()                 # it runs into a removed region: how it went on is not known
+        for sentence in sentences:
+            if sentence and len(sentence.split()) <= MAX_WORDS:
+                corr = _new_not_old(sentence)
+                if corr is not None:
+                    return corr._replace(strict=True)
     return None
 
 
@@ -1767,17 +1777,19 @@ def _plain_subjects(texts: list, subject: str) -> int:
 
 
 async def apply(user_message: str, user_id: str, session_id: Optional[str], *, svc=None,
-                speaker_verified: Optional[bool] = None, acting: "Optional[memory_actor.Acting]" = None) -> int:
+                speaker_verified: Optional[bool] = None, acting: "Optional[memory_actor.Acting]" = None, own: Optional[str] = None) -> int:
     """Supersede the member's stored rows the correction in ``user_message`` is about. Returns the rows rewritten (0 = nothing
     changed). An unverified speaker, an unidentified member or an opted-out member changes nothing. Never raises.
 
     ``acting``: the snapshot of the request when its entry point took one (the teach lane); the post-turn background task
-    passes none and gets one built here, first, as its own request."""
+    passes none and gets one built here, first, as its own request.
+
+    ``own``: the member's own words of the turn (see ``read``); without them the #3166 shapes are not read."""
     if acting is None:
         acting = memory_actor.member(user_id)
     if speaker_verified is False:
         return 0
-    corr = read(user_message)
+    corr = read(user_message, own)
     if corr is None:
         return 0
     _reg_snap = _registry_snapshot(user_id)       # before the rows are read: an erase from here on drops the shadow record
