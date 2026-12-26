@@ -392,21 +392,22 @@ async def _index_hits(user_id: str, groups: list) -> dict:
     return hits
 
 
-async def _rows_left_from_words(svc: Any, user_id: str, groups: list) -> int:
-    """How many of the member's own, not-forgotten rows were written FROM a turn that holds the topic (a recent noted turn or an
+async def _rows_left_from_words(svc: Any, user_id: str, groups: list) -> bool:
+    """Is any of the member's own, not-forgotten rows written FROM a turn that holds the topic (a recent noted turn or an
     exact-words entry; ``turn_forget.row_is_from_turn``) - asked when no row matched the topic itself. Such a row says the fact in
     words the topic lacks: retracting only the turn would leave it stored behind a "won't be kept" (#3156). A row carrying no link
-    to its turn (no turn id, no excerpt) cannot be told. RAISES when the index, the store or the ledger cannot be read."""
+    to its turn (no turn id, no excerpt) cannot be told. RAISES when the index, the store or the ledger cannot be read. The
+    forgotten-row check runs off the event loop and stops at the first row left (``provenance_answers.any_unforgotten``)."""
     import provenance_answers as pa
     import turn_forget
 
     said = [(t.text, t.ts) for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
     said += [(text, None) for text in (await _index_hits(user_id, groups)).values()]
     if not said:
-        return 0
+        return False
     left = [r for r in await _floor_rows(svc, user_id)
             if any(turn_forget.row_is_from_turn(getattr(r, "metadata", {}) or {}, text, ts) for text, ts in said)]
-    return len(await pa._drop_forgotten(user_id, left, pa._row_words)) if left else 0
+    return await pa.any_unforgotten(user_id, left, pa._row_words)
 
 
 async def _erase_words(user_id: str, groups: list) -> tuple:
@@ -684,7 +685,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             res.store_down = True
             return res
         if left:
-            logger.info("forget_topic: user=%s turns match but %d row(s) from them do not - nothing changed", user_id, left)
+            logger.info("forget_topic: user=%s turns match but rows from them do not - nothing changed", user_id)
             res.rows_left = left       # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
             return res
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the

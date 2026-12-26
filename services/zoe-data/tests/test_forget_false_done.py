@@ -7,11 +7,14 @@ request the way chat does."""
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 
 import pytest
 
 import exact_words
 import forget_topic
+import memory_forgotten
 import memory_service
 import turn_forget
 from forget_chat_support import chat_says
@@ -94,6 +97,79 @@ def test_rows_that_cannot_be_read_are_never_done(svc, monkeypatch):
 
     turn_forget.note_user_turn(A, TEACH)
     monkeypatch.setattr(svc, "list_own_by_status_strict", down)
+    reply = chat_says(MONEY, A)
+    assert "Done" not in reply and "couldn't reach my notes" in reply and _turns()[0] == TEACH, reply
+
+
+# ── the check for a row that is left runs off the event loop and stops at the first one ──────────────────────────────────────────
+
+FILLER = "; the shed roof and the long hedge by the lane near the old mill were painted green in spring and looked after" * 3
+GONE, KEPT = ROW + " with Marlo" + FILLER, ROW + FILLER                     # Marlo is forgotten
+
+
+def _check(svc):
+    return forget_topic._rows_left_from_words(svc, A, forget_topic.topic_groups("Corlessa's money"))
+
+
+def _seed_from_the_turn(svc, texts) -> None:
+    turn_forget.note_user_turn(A, TEACH)
+    for i, text in enumerate(texts):
+        _seed(svc, f"r-{i:03d}", text, dist=FAR, **LINK)
+    asyncio.run(memory_forgotten.add(A, "Marlo"))
+
+
+def test_five_hundred_rows_from_the_turn_never_hold_the_event_loop(svc, monkeypatch):
+    """The voice path shares the loop. Every row comes from the turn and none is left, so all 500 are checked. The 0.3 s bound is the one of
+    ``test_forget_nothing_saved_floor``: well under the second and more the on-loop filter took there, with room for a loaded CI box."""
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, "x" * 40)
+    _seed_from_the_turn(svc, [GONE] * 500)
+    where, real = [], memory_forgotten.spans_in
+    monkeypatch.setattr(memory_forgotten, "spans_in", lambda *a, **k: (where.append(threading.get_ident()), real(*a, **k))[1])
+
+    async def go():
+        gaps, stop = [], False
+
+        async def tick():
+            last = time.perf_counter()
+            while not stop:
+                await asyncio.sleep(0.002)
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
+        probe = asyncio.create_task(tick())
+        await asyncio.sleep(0.02)
+        left = await _check(svc)
+        stop = True
+        await probe
+        return left, max(gaps), threading.get_ident()
+    left, lag, loop_thread = asyncio.run(go())
+    print(f"loop lag {lag * 1000:.0f} ms")
+    assert left is False and len(where) == 500
+    assert loop_thread not in where
+    assert lag < 0.3, lag
+
+
+@pytest.mark.parametrize("texts,looked", [([KEPT] + [GONE] * 49, 20), ([GONE] * 49 + [KEPT], 50), ([GONE] * 50, 50)],
+                         ids=["first", "last", "none"])
+def test_the_answer_equals_the_full_filter(svc, monkeypatch, texts, looked):
+    import provenance_answers as pa
+
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, "x" * 40)
+    _seed_from_the_turn(svc, texts)
+    full = asyncio.run(pa._drop_forgotten(A, asyncio.run(forget_topic._floor_rows(svc, A)), pa._row_words))
+    asked, real = [], memory_forgotten.spans_in
+    monkeypatch.setattr(memory_forgotten, "spans_in", lambda *a, **k: (asked.append(1), real(*a, **k))[1])
+    assert asyncio.run(_check(svc)) is bool(full)
+    assert len(full) == texts.count(KEPT) and len(asked) <= looked
+
+
+def test_an_error_in_the_thread_is_never_done(svc, monkeypatch):
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, "x" * 40)
+    _seed_from_the_turn(svc, [GONE])
+
+    def broken(*_a, **_k):
+        raise RuntimeError("no match today")
+    monkeypatch.setattr(memory_forgotten, "spans_in", broken)
     reply = chat_says(MONEY, A)
     assert "Done" not in reply and "couldn't reach my notes" in reply and _turns()[0] == TEACH, reply
 
