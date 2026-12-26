@@ -955,7 +955,8 @@ def _rewrite_row(row_text: str, corr: Correction, lazy_s: bool = False) -> Optio
 
 #: how a row says someone has a thing: "Rolf drives a turquoise ute" is about Rolf's ute ("wants a", "painted a" is not)
 _POSSESSION = ("has", "owns", "drives", "rides", "keeps")
-_ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:[a-z\-]+\s+)?(?P<kin>[a-z\-]+)\s+$", re.IGNORECASE)
+#: a row's opening on a listed relation. "best friend" is the only pair: "User's former boss Kevin" does not say who "my boss Kevin" is
+_ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:best\s+)?(?P<kin>[a-z\-]+)\s+$", re.IGNORECASE)
 
 
 #: the open relation slot of a row: its own opening, ONE word, straight before the name ("User's grandad Kevin ...")
@@ -1016,7 +1017,7 @@ def _stop_kin(row_text: str, name: str) -> set:
 
 def _opens_on(head: str, listed: Optional[str]) -> bool:
     """Does a row that has ``head`` before the name open on it? Nothing before it, a relation the older readers know, or the open slot:
-    "User's <one word> <name>". A capital is evidence of nothing and is not asked for (``_own_rows_stop`` decides). Pure."""
+    "User's <one word> <name>". A capital is evidence of nothing and is not asked for (``_strict_decision`` decides). Pure."""
     if not head.strip() or (listed and _ROW_KIN_RE.match(head)):
         return True
     slot = _ROW_SLOT_RE.match(head)
@@ -1040,22 +1041,6 @@ def _tail_after_swap(old_text: str, new_text: str) -> tuple:
     return tuple(a[len(a) - n:])
 
 
-def _own_rows_stop(hits: list, own: list, name: str, said_kin: Optional[str]) -> str:
-    """NOBODY of that name is on file: may the member's OWN rows carry the edit by themselves? "" when all of these hold, else the code.
-    ``own``: all their approved rows that name it. That every row uses one relation word or none, and that no link ties the name to
-    somebody else, was asked before (``_strict_decision`` asks it in every branch).
-
-    * A relation said in the correction is given by at least one approved row (the same word, by the first rule): "relation_unproven".
-    * The rows to edit are ONE FACT: each already passed the row test (same verb phrase, same time, the old value, not negated) and what
-      they say after the value is the same words, or nothing ("User's grandad Kevin sells beetroot at the market" and "Kevin: sells
-      beetroot"; not "... to the school" beside "... at the market"): "too_many".
-
-    Pure."""
-    if said_kin and not any(_allow_kin(r.text or "", name) for r in own):
-        return "relation_unproven"
-    return "too_many" if len({t for r, new in hits if (t := _tail_after_swap(r.text or "", new))}) > 1 else ""
-
-
 def _pending_for(row, name: str) -> bool:
     """Is the row filed under a pending link that contains ``name`` ("slug:kevin_moss"), whatever its text says? Pure."""
     from people_graph import name_tokens
@@ -1068,10 +1053,9 @@ def _link_stop(rows: list, name: str, on_file: dict) -> bool:
     """Is any of the member's ``rows`` that name ``name`` linked to somebody else? ALL of them are asked, not only those to be edited: a
     second Kevin may be known from a row about his tea. ``on_file``: the member's people, id -> name.
 
-    The name's own links: a person on file who carries it, or the pending slug its writers make of exactly it. Any other person link
-    counts, except on a row whose SUBJECT is the linked person: it opens with their name ("Quenda likes Kevin", "Quenda's boss is Kevin",
-    linked to Quenda; not "User had lunch with Quenda and Kevin"). With nobody of the name on file a pending link that contains it
-    ("slug:kevin_moss") counts whatever the row says. Pure."""
+    The name's own links: a person on file who carries it, or the pending slug its writers make of exactly it. Any other person link counts,
+    wherever the name stands in the row: "Quenda likes Kevin", linked to Quenda, stops the edit too (a miss, never a wrong edit). With nobody
+    of the name on file a pending link that contains it ("slug:kevin_moss") counts whatever the row says. Pure."""
     from memory_extractor import _slug_body
     from people_graph import name_tokens
 
@@ -1084,16 +1068,9 @@ def _link_stop(rows: list, name: str, on_file: dict) -> bool:
         if not eid or not (eid.startswith("slug:") or kind in ("person", "person_pending")):
             continue
         filed = not eid.startswith("slug:") and kind == "person"
-        whose = set(name_tokens(on_file.get(eid, "") if filed else eid.removeprefix("slug:").replace("_", " ")))
-        if (want <= whose) if filed else eid == slug:
+        if (want <= set(name_tokens(on_file.get(eid, "")))) if filed else eid == slug:
             continue
-        m = _subject_re(name).search(text)
-        if not m:
-            if not known and _pending_for(r, name):
-                return True
-            continue
-        first = re.match(r"\s*([^\W\d_]+(?:-[^\W\d_]+)*)", text)
-        if want <= whose or not first or not set(name_tokens(first.group(1))) <= whose:
+        if _subject_re(name).search(text) or (not known and _pending_for(r, name)):
             return True
     return False
 
@@ -1826,29 +1803,39 @@ async def _distinct_people(rows: list, subject: str, user_id: str) -> int:
 
 class _Evidence(NamedTuple):
     """All that is known about the name of one ``strict`` correction, for one member. Read once, by ``_name_evidence``."""
-    approved: tuple         # their approved rows that name it
-    waiting: tuple          # their unconfirmed rows that name it: they can stop an edit, never allow one
+    approved: tuple         # their approved, unexpired rows that name it: the only ones that can allow an edit or be edited
+    others: tuple           # every other row of theirs that names it and is not forgotten (unconfirmed, disputed, superseded, expired): they
+    #                         can stop an edit, never allow one
     people: Optional[dict]  # everybody on their file, id -> (name, relationship); None: the file could not be read
-    complete: bool          # False when either list of rows could not be read or filled its page: a row may be missing
+    complete: bool          # False when any status could not be read or filled its page: a row may be missing
 
 
 async def _name_evidence(svc, user_id: str, corr: Correction) -> _Evidence:
     """The ONLY reads behind the decision about a ``strict`` correction (#3166), made before it is taken and whatever it turns on. The rows come
-    through the store's owner-only read, so another member's row is never fetched, not even to be left out. Never raises."""
+    from the forget's truth floor (``forget_topic._floor_rows``: every status a forget reaches, owner-only in the query, so another member's
+    row is never fetched; it raises when one cannot be read or an older row without an owner could be missed). Never raises."""
     name = _strict_name(corr)
     res = (_subject_re(name), _subject_re(corr.subject))
 
     def names_it(row) -> bool:
         return name.lower() in (row.text or "").lower() or any(x.search(row.text or "") for x in res) or _pending_for(row, name)
 
-    rows, complete = {}, True
-    for status in ("approved", "pending"):
-        try:
-            got = await svc.list_own_by_status_strict(user_id=user_id, status=status)
-        except Exception:  # noqa: BLE001 - rows that could not be read are not "no such row"
-            got, complete = [], False
-        complete = complete and len(got) < SCAN_LIMIT
-        rows[status] = tuple(r for r in got if names_it(r))
+    approved, others, complete = [], [], True
+    try:
+        from forget_topic import _floor_rows
+        from memory_service import _memory_expired
+
+        per_status: dict = {}
+        for r in await _floor_rows(svc, user_id):
+            meta = r.metadata or {}
+            status = str(meta.get("status") or "")
+            per_status[status] = per_status.get(status, 0) + 1
+            if names_it(r):
+                live = status == "approved" and not (meta.get("expires_at") and _memory_expired(meta["expires_at"]))
+                (approved if live else others).append(r)
+        complete = max(per_status.values(), default=0) < SCAN_LIMIT
+    except Exception:  # noqa: BLE001 - rows that could not be read are not "no such row"
+        complete = False
     people = None
     try:
         import people_graph
@@ -1863,7 +1850,7 @@ async def _name_evidence(svc, user_id: str, corr: Correction) -> _Evidence:
                     await db.close()
     except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
         people = None
-    return _Evidence(rows["approved"], rows["pending"], people, complete)
+    return _Evidence(tuple(approved), tuple(others), people, complete)
 
 
 def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
@@ -1871,18 +1858,19 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     ``ev`` alone, in this order, the same for every kind of row:
 
     1. Every row must have been read, else "scan_incomplete". A row says the old value the same way (``_strict_row``), at most ``MAX_ROWS``.
-    2. The name has ONE relation word in all the rows and the correction, none that cannot be read, and no row gives it to somebody else
+    2. The rows to edit are ONE FACT: what they say after the value is the same words, or nothing ("User's grandad Kevin sells beetroot at
+       the market" and "Kevin: sells beetroot"; not "... to the school" beside "... at the market"): else "too_many".
+    3. The name has ONE relation word in all the rows and the correction, none that cannot be read, and no row gives it to somebody else
        ("Quenda's uncle Kevin"): else "two_relations". Read by ``_stop_kin``; what counts FOR an edit is read by ``_allow_kin`` alone.
-    3. The people on file ("graph_unreadable" when unread). More than one carries the name: "namesake". Two kinds of row do not say by
-       themselves whose name it is: one that opens on an unlisted word (``_in_open_slot``: "User's shop Amazon"), and one that gives no
-       relation when the correction does ("my workmate Kevin" may not be the row's Kevin). For them more than one person is
-       "unknown_person" / "relation_unproven", ONE must have a blank relationship on file or the same word ("relation_unproven"), and with
-       NOBODY on file the member's own rows must carry it (``_own_rows_stop``). Any other row with nobody on file is edited: a fact may be
-       taught before its person is on file.
-    4. No row that names it is linked to somebody else, to be edited or not (``_link_stop``): else "linked_elsewhere".
-    5. No other sign of two people (a short name two people's names begin with, two surnames, two ages): else "two_people".
+    4. The people on file ("graph_unreadable" when unread). More than one carries the name: no edit. One, whose relationship on file is
+       another word: "relation_unproven".
+    5. NOBODY on file and a correction that gives a relation the row to edit does not ("my workmate Kevin" may not be the row's Kevin): one of
+       their approved rows must say it, else "relation_unproven".
+    6. No row that names it is linked to somebody else, to be edited or not (``_link_stop``): else "linked_elsewhere".
+    7. No other sign of two people: a short name two people's names begin with, two surnames (in rows of any status, and on file), two ages
+       (approved rows only: an age that was corrected is history, not a second person): else "two_people".
 
-    A subject that is no name ("my aunt") skips 3 and 4. Pure: no read here, or in anything it calls."""
+    Pure: no read here, or in anything it calls."""
     name = _strict_name(corr)
     hits, why = [], "no_row"
     for r in ev.approved:
@@ -1895,28 +1883,32 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
         return hits, "scan_incomplete"
     if not 0 < len(hits) <= MAX_ROWS:
         return hits, "too_many" if hits else why
-    every = ev.approved + ev.waiting
+    if len({t for r, new in hits if (t := _tail_after_swap(r.text or "", new))}) > 1:
+        return hits, "too_many"
+    every = ev.approved + ev.others
     kins = {k for r in every for k in _stop_kin(r.text or "", name)} | ({corr.kin.split()[-1]} if corr.kin else set())
     if len(kins) > 1 or _UNREAD in kins:
         return hits, "two_relations"
-    if not re.match(r"(?i)^(?:the|my|our|a|an)\s", name):
-        if ev.people is None:
-            return hits, "graph_unreadable"
-        from people_graph import match_tier, name_tokens
+    if ev.people is None:
+        return hits, "graph_unreadable"
+    from people_graph import match_tier, name_tokens
 
-        roles = [role.lower() for n, role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
+    roles = [role.lower() for n, role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
+    unsaid = bool(corr.kin) and any(_allow_kin(r.text or "", name) is None for r, _new in hits)
+    if len(roles) > 1:
         slot = any(_in_open_slot(r.text or "", name) for r, _new in hits)
-        bare = bool(corr.kin) and any(_allow_kin(r.text or "", name) is None for r, _new in hits)
-        if len(roles) > 1:
-            return hits, "unknown_person" if slot else "relation_unproven" if bare else "namesake"
-        if (slot or bare) and roles and roles[0] and kins - {roles[0].split()[-1]}:
-            return hits, "relation_unproven"
-        if (slot or bare) and not roles and (short := _own_rows_stop(hits, list(ev.approved), name, corr.kin)):
-            return hits, short
-        if _link_stop(list(every), name, {pid: n for pid, (n, _role) in ev.people.items()}):
-            return hits, "linked_elsewhere"
-        if len(hits) > 1 and len(match_tier(name, [n for n, _role in ev.people.values()])[1]) > 1:
-            return hits, "two_people"
+        return hits, "unknown_person" if slot else "relation_unproven" if unsaid else "namesake"
+    if roles and roles[0] and kins - {roles[0].split()[-1]}:
+        return hits, "relation_unproven"
+    if unsaid and not roles and not any(_allow_kin(r.text or "", name) for r in ev.approved):
+        return hits, "relation_unproven"
+    if _link_stop(list(every), name, {pid: n for pid, (n, _role) in ev.people.items()}):
+        return hits, "linked_elsewhere"
+    if len(hits) > 1 and len(match_tier(name, [n for n, _role in ev.people.values()])[1]) > 1:
+        return hits, "two_people"
+    said = [r.text or "" for r in every] + [n for n, _role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
+    if len({sn for t in said for m in _subject_re(name).finditer(t) if (sn := _surname_after(t[m.end():]))}) > 1:
+        return hits, "two_people"
     plain, linked = _split_linked([r for r in ev.approved if _about(corr, r.text or "")])
     if max(len(linked), _plain_subjects(plain + list(linked.values()), name)) > 1:
         return hits, "two_people"

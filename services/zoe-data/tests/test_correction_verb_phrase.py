@@ -17,7 +17,9 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
+import forget_topic
 import memory_digest
+import memory_service
 import own_words
 import person_extractor
 import value_correction as vc
@@ -57,6 +59,7 @@ def graph(monkeypatch):
 @pytest.fixture
 def store(monkeypatch, graph):
     _flag(monkeypatch, True)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)       # start-up has given every older row its owner
     svc, col = _svc(monkeypatch)
 
     async def search(_q, user_id=None, limit=3, **_k):
@@ -1218,6 +1221,7 @@ def _on_file(role, name="Kevin"):
     (SHOP, SHOP_SAID, None, "graph_unreadable"), (SHOP, SHOP_SAID, "no table", "graph_unreadable"),
     (SELLS.format("workmate"), KEV, TWO, "unknown_person"),
     (SELLS.format("workmate"), KEV, _on_file("grandad"), "relation_unproven"),                                # the one on file is another Kevin
+    (SELLS.format("nephew"), KEV, _on_file("grandad"), "relation_unproven"),                                  # a listed word too
     ("Kevin sells beetroot", MATE_SAID, [], "relation_unproven"), ("Kevin: sells beetroot", MATE_SAID, [], "relation_unproven"),     # no row says workmate
     ("Kevin sells beetroot", MATE_SAID, TWO, "relation_unproven"), ("Kevin sells beetroot", MATE_SAID, _on_file("grandad"), "relation_unproven"),
     ("Kevin sells beetroot", MATE_SAID.replace("workmate", "uncle"), [], "relation_unproven"),              # a listed word is no better evidence
@@ -1237,7 +1241,7 @@ def test_without_one_known_person_the_row_is_left_alone(store, graph, effects, l
     ("Kevin sells beetroot", MATE_SAID, ONE), ("Kevin: sells beetroot", MATE_SAID, _on_file("workmate")),
     (SHOP, SHOP_SAID, []), (SHOP, SHOP_SAID, ONE), (SHOP, SHOP_SAID, [("p-a", "Amazon", "member-b")]), (SHOP, SHOP_SAID, [("p-a", "Amazon", UID, 1)]),
     (SELLS.format("workmate"), KEV, []), (SELLS.format("workmate"), MATE_SAID, []),                      # nobody on file: the member's own row
-    ("Kevin sells beetroot", KEV, []), (SELLS.format("nephew"), KEV, []), (SELLS.format("nephew"), KEV, _on_file("grandad")),     # as on main
+    ("Kevin sells beetroot", KEV, []), (SELLS.format("nephew"), KEV, []), (SELLS.format("nephew"), KEV, _on_file("nephew")),
 ])
 def test_control_one_known_person_or_the_members_own_row_is_edited(store, graph, log, row, said, people):
     svc, col = store
@@ -1345,7 +1349,8 @@ def test_the_members_own_rows_carry_the_edit_or_they_do_not(store, log, rows, sa
 @pytest.mark.parametrize("text,link,why", [
     ("Kevin likes tea", _pending("slug:kevin_moss"), "linked_elsewhere"), ("Kevin likes tea", _pending("slug:quenda"), "linked_elsewhere"),
     ("Likes tea", _pending("slug:kevin_moss"), "linked_elsewhere"), ("Kevin likes tea", {"entity_type": "person", "entity_id": "p-gone"}, "linked_elsewhere"),
-    ("Kevin likes tea", _pending("slug:kevin"), None), ("Quenda likes Kevin", _pending("slug:quenda"), None),
+    ("Kevin likes tea", _pending("slug:kevin"), None), ("Quenda likes Kevin", _pending("slug:quenda"), "linked_elsewhere"),
+    ("Quenda likes tea", _pending("slug:quenda"), None),
 ])
 def test_a_link_of_the_name_on_any_own_row(store, log, text, link, why):
     svc, col = store
@@ -1366,6 +1371,14 @@ def test_an_unconfirmed_row_can_stop_the_edit(store, log, text, link, why):
     assert _apply(svc, KEV) == (0 if why else 1) and _why(log) == ([why] if why else [])
 
 
+@pytest.mark.parametrize("status", [st for st in forget_topic._FLOOR_STATUSES if st != "approved"])
+def test_an_uncle_in_any_other_status_beside_the_grandads_row(store, log, status):
+    svc, col = store
+    _put(col, "User's uncle Kevin likes tea", status)
+    _put(col, MARKET, "approved")
+    assert _apply(svc, KEV) == 0 and _approved(col) == [MARKET] and _why(log) == ["two_relations"]
+
+
 def test_an_unconfirmed_row_proves_no_relation(store, log):
     svc, col = store
     _seed_linked(svc, col, "User's workmate Kevin likes tea", status="pending")
@@ -1377,6 +1390,9 @@ def test_an_unconfirmed_row_proves_no_relation(store, log):
 
 KEV_LINK = {"entity_type": "person", "entity_id": "p-kev"}
 ELSEWHERE = {"entity_type": "person", "entity_id": "p-2"}
+QUENDA = {"entity_type": "person", "entity_id": "p-q"}
+FLOOR = forget_topic._FLOOR_STATUSES        # every status of a row that is not forgotten: one list, the forget's
+PAST = "2026-01-01T00:00:00Z"
 BRANCHES = {        # rows, correction, people on file, rows edited when nothing stops it
     "listed-nobody": ([SELLS.format("nephew")], KEV, [], 1), "listed-filed": ([SELLS.format("nephew")], KEV, ONE, 1),
     "unlisted-own-rows": ([MARKET], KEV, [], 1), "unlisted-filed": ([MARKET], KEV, ONE, 1),
@@ -1411,24 +1427,35 @@ def _down(status):
     return go
 
 
-def _row(text, status, **meta):
-    return lambda _mp, _svc, col: _put(col, text, status, **meta)
+def _rows(*texts, **meta):
+    return lambda status: lambda _mp, _svc, col: [_put(col, t, status, **meta) for t in texts]
 
 
-TROUBLES = {
-    "pending-linked-elsewhere": (_row("Kevin likes tea", "pending", **ELSEWHERE), "linked_elsewhere"),
-    "pending-longer-name": (_row("Kevin likes tea", "pending", **_pending("slug:kevin_moss")), "linked_elsewhere"),
-    "approved-linked-elsewhere": (_row("Kevin likes tea", "approved", **ELSEWHERE), "linked_elsewhere"),
-    "pending-two-relations": (lambda _mp, _svc, col: [_put(col, f"User's {w} Kevin likes tea", "pending") for w in ("uncle", "tailor")], "two_relations"),
-    "approved-two-relations": (lambda _mp, _svc, col: [_put(col, f"User's {w} Kevin likes tea", "approved") for w in ("uncle", "tailor")], "two_relations"),
-    **{f"{st}-many-words": ((lambda st: lambda _mp, _svc, col: [_put(col, f"User's very old {w} Kevin lives in Perth", st) for w in ("uncle", "tailor")])(st),
-                              "two_relations") for st in ("approved", "pending")},
-    **{f"{st}-unread-word": (_row("User's dear old Kevin lives in Perth", st), "two_relations") for st in ("approved", "pending")},
-    **{f"{st}-linked-to-a-companion": (_row("User had lunch with Corvin and Kevin", st, **ELSEWHERE), "linked_elsewhere") for st in ("approved", "pending")},
-    "pending-of-another": (_row("Quenda's uncle Kevin likes tea", "pending"), "two_relations"),
-    "approved-of-another": (_row("Quenda's uncle Kevin likes tea", "approved"), "two_relations"),
-    "approved-full-page": (_fill("approved"), "scan_incomplete"), "pending-full-page": (_fill("pending"), "scan_incomplete"),
-    "approved-unreadable": (_down("approved"), "scan_incomplete"), "pending-unreadable": (_down("pending"), "scan_incomplete"),
+def _no_backfill(monkeypatch, _svc, _col):
+    import zoe_agent
+
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+    monkeypatch.setattr(zoe_agent, "owner_backfill_marker_current", lambda *_a: False)
+
+
+#: what stops an edit, by the status of the row that says it
+BY_STATUS = {
+    "linked-elsewhere": (_rows("Kevin likes tea", **ELSEWHERE), "linked_elsewhere"),
+    "linked-to-the-subject": (_rows("Corvin likes Kevin", **ELSEWHERE), "linked_elsewhere"),
+    "linked-to-a-companion": (_rows("User had lunch with Corvin and Kevin", **ELSEWHERE), "linked_elsewhere"),
+    "longer-name": (_rows("Kevin likes tea", **_pending("slug:kevin_moss")), "linked_elsewhere"),
+    "two-relations": (_rows("User's uncle Kevin likes tea", "User's tailor Kevin likes tea"), "two_relations"),
+    "many-words": (_rows("User's very old uncle Kevin lives in Perth", "User's very old tailor Kevin lives in Perth"), "two_relations"),
+    "unread-word": (_rows("User's dear old Kevin lives in Perth"), "two_relations"),
+    "of-another": (_rows("Quenda's uncle Kevin likes tea"), "two_relations"),
+    "two-surnames": (_rows("Kevin Moss likes tea", "Kevin Tandry likes tea"), "two_people"),
+    "full-page": (_fill, "scan_incomplete"), "unreadable": (_down, "scan_incomplete"),
+}
+TROUBLES = {f"{st}-{k}": (make(st), why) for k, (make, why) in BY_STATUS.items() for st in FLOOR}
+TROUBLES |= {
+    "expired-linked-elsewhere": (_rows("Kevin likes tea", expires_at=PAST, **ELSEWHERE)("approved"), "linked_elsewhere"),
+    "expired-of-another": (_rows("Quenda's uncle Kevin likes tea", expires_at=PAST)("approved"), "two_relations"),
+    "older-rows-without-an-owner": (_no_backfill, "scan_incomplete"),
 }
 
 
@@ -1453,12 +1480,12 @@ def test_every_stop_holds_in_every_branch(monkeypatch, store, graph, effects, lo
     assert _why(log) == [why] and effects == [] and not vc._REMEMBERED
 
 
-@pytest.mark.parametrize("calm", ["nothing", "pending-own-link", "pending-no-link", "one-row-short-of-a-page"])
+@pytest.mark.parametrize("calm", ["nothing", "one-row-short-of-a-page", *[f"{st}-{k}-link" for st in FLOOR for k in ("own", "no")]])
 @pytest.mark.parametrize("branch", sorted(BRANCHES))
 def test_control_every_branch_edits_when_nothing_stops_it(monkeypatch, store, graph, log, branch, calm):
     svc, col, rows, said, n = _branch(monkeypatch, store, graph, branch)
-    if calm.startswith("pending"):
-        _put(col, "Kevin likes tea", "pending", **(_pending("slug:kevin") if calm == "pending-own-link" else {}))
+    if calm.endswith("-link"):
+        _put(col, "Kevin likes tea", calm.split("-")[0], **(_pending("slug:kevin") if "-own-" in calm else {}))
     if calm == "one-row-short-of-a-page":
         for i in range(vc.SCAN_LIMIT - 1):
             _put(col, f"Quenda likes tea number {i}", "pending")
@@ -1474,7 +1501,7 @@ def test_an_unreadable_people_file_stops_every_branch(monkeypatch, store, graph,
 
 @pytest.mark.parametrize("branch", sorted(BRANCHES))
 def test_every_branch_decides_from_the_same_one_read(monkeypatch, store, graph, branch):
-    """The same three reads whatever the branch, all made before anything is decided, and none by what decides."""
+    """The same reads whatever the branch, one per status of the forget's floor and the people file, all made before anything is decided, and none by what decides."""
     import people_graph
 
     svc, col, _rows, said, n = _branch(monkeypatch, store, graph, branch)
@@ -1500,8 +1527,79 @@ def test_every_branch_decides_from_the_same_one_read(monkeypatch, store, graph, 
             seen.append("decided")
     monkeypatch.setattr(vc, "_strict_decision", decided)
     assert _apply(svc, said) == n
-    assert seen[:5] == ["list_own_by_status_strict:approved", "list_own_by_status_strict:pending", "people", "decide", "decided"]
-    assert "list_by_status:approved" not in seen and "list_by_status:pending" not in seen
+    assert seen[:len(FLOOR) + 3] == [f"list_own_by_status_strict:{st}" for st in FLOOR] + ["people", "decide", "decided"]
+    assert not [t for t in seen if t.startswith("list_by_status")]
+
+
+@pytest.mark.parametrize("branch", sorted(BRANCHES))
+def test_the_statuses_are_the_forgets_own_list(monkeypatch, store, graph, log, branch):
+    """A status added to the floor is read here the same day: there is no second list to forget."""
+    svc, col, _rows_, said, _n = _branch(monkeypatch, store, graph, branch)
+    monkeypatch.setattr(forget_topic, "_FLOOR_STATUSES", FLOOR + ("invented",))
+    _put(col, "Quenda's uncle Kevin likes tea", "invented")
+    assert _apply(svc, said) == 0 and _why(log) == ["two_relations"]
+
+
+@pytest.mark.parametrize("status,meta", [(st, {}) for st in FLOOR if st != "approved"] + [("approved", {"expires_at": PAST})])
+def test_only_a_live_approved_row_allows_or_is_edited(store, log, status, meta):
+    svc, col = store
+    _put(col, MARKET, status, **meta)
+    assert _apply(svc, KEV) == 0 and _why(log) == ["no_row"]
+    _put(col, "User's workmate Kevin likes tea", status, **meta)
+    col.rows.pop("put-0")
+    _put(col, "Kevin sells beetroot", "approved")
+    assert _apply(svc, MATE_SAID) == 0 and _why(log)[1:] == ["relation_unproven"] and "Kevin sells beetroot" in _approved(col)
+
+
+# ── what may count FOR an edit, each with its nearest input that must not (the table in the pull request) ───────────────────────
+
+BOSS = "correction: my boss Kevin sells pumpkins, not beetroot"
+
+
+@pytest.mark.parametrize("rows,said,why", [
+    (["User's boss Kevin sells beetroot"], BOSS, None), (["User's former boss Kevin sells beetroot"], BOSS, "opener"),
+    (["User's ex wife Kevin sells beetroot"], KEV, "opener"), (["User's sister boss Kevin sells beetroot"], KEV, "opener"),
+    (["User's boss Kevin lives in Perth", "Kevin sells beetroot"], BOSS, None),
+    (["User's former boss Kevin lives in Perth", "Kevin sells beetroot"], BOSS, "relation_unproven"),
+    (["User's best friend Kevin sells beetroot"], KEV, None),
+])
+def test_no_spare_word_before_a_listed_relation(store, log, rows, said, why):
+    svc, col = store
+    _seed(svc, *rows)
+    assert _apply(svc, said) == (0 if why else 1) and _why(log) == ([why] if why else [])
+    assert why is None or _approved(col) == sorted(rows)
+
+
+@pytest.mark.parametrize("status", FLOOR)
+@pytest.mark.parametrize("people,other,why", [
+    ([("p-kev", "Kevin Moss")], "Kevin Tandry likes tea", "two_people"), ([("p-kev", "Kevin Moss")], "Kevin Moss likes tea", None),
+    ([], "Kevin Tandry likes tea", None), (ONE, "Kevin Tandry likes tea", None),
+])
+def test_a_surname_on_file_and_another_in_a_row_are_two_people(store, graph, log, status, people, other, why):
+    svc, col = store
+    _put(col, "Kevin sells beetroot", "approved")
+    _put(col, other, status)
+    graph(people)
+    assert _apply(svc, KEV) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
+def test_an_age_that_was_corrected_is_not_a_second_person(store, log):
+    svc, col = store
+    _put(col, "Kevin sells beetroot", "approved")
+    _put(col, "Kevin is 41", "approved")
+    _put(col, "Kevin is 40", "superseded")
+    assert _apply(svc, KEV) == 1 and _why(log) == []
+
+
+@pytest.mark.parametrize("people", [[], ONE], ids=["nobody", "filed"])
+@pytest.mark.parametrize("rel", ["User's nephew ", "User's workmate ", ""])
+def test_two_facts_are_never_both_edited(store, graph, log, rel, people):
+    svc, col = store
+    rows = sorted([rel + "Kevin sells beetroot at the market", rel + "Kevin sells beetroot to the school"])
+    for t in rows:
+        _put(col, t, "approved")
+    graph(people)
+    assert _apply(svc, KEV) == 0 and _approved(col) == rows and _why(log) == ["too_many"]
 
 
 def test_nothing_that_decides_can_read():
@@ -1520,13 +1618,15 @@ def test_nothing_that_decides_can_read():
         names = {n.id for n in ast.walk(defs[name]) if isinstance(n, ast.Name)} | {a.arg for a in ast.walk(defs[name]) if isinstance(a, ast.arg)}
         assert not names & {"svc", "db", "user_id", "get_memory_service", "get_db_ctx"}, name
         todo += [n for n in names if n in defs]
-    assert {"_own_rows_stop", "_link_stop", "_plain_subjects", "_strict_row"} <= seen
+    assert {"_allow_kin", "_stop_kin", "_link_stop", "_plain_subjects", "_strict_row"} <= seen
     ev = next(n for n in ast.walk(defs["apply"]) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_strict_decision")
     assert "_name_evidence" in ast.dump(ev)
-    assert "list_" in ast.dump(defs["_name_evidence"]) and "list_" not in ast.dump(defs["apply"])
+    reads = ast.dump(defs["_name_evidence"])
+    assert "_floor_rows" in reads and "list_" not in reads and not any(repr(st) in reads for st in FLOOR if st != "approved")
+    assert "list_" not in ast.dump(defs["apply"])
 
 
-@pytest.mark.parametrize("status", ["approved", "pending"])
+@pytest.mark.parametrize("status", FLOOR)
 @pytest.mark.parametrize("theirs", ["User's uncle Kevin sells beetroot", "User's workmate Kevin likes tea"])
 @pytest.mark.parametrize("branch", sorted(BRANCHES))
 def test_another_members_row_is_never_fetched(monkeypatch, store, graph, log, branch, theirs, status):
@@ -1572,12 +1672,13 @@ def test_another_row_of_the_name_linked_to_a_different_person_stops_the_edit(sto
 
 
 @pytest.mark.parametrize("other,link,n", [
-    ("User's workmate Kevin likes tea", KEV_LINK, 1), ("Quenda likes Kevin", {"entity_type": "person", "entity_id": "p-q"}, 1),   # his own; hers
-    ("Quenda's boss is Kevin", {"entity_type": "person", "entity_id": "p-q"}, None), ("Quenda took Kevin to Perth", _pending("slug:quenda_moss"), 1),
-    ("User had lunch with Kevin", {"entity_type": "person", "entity_id": "p-q"}, 0),
-    ("User had lunch with Quenda and Kevin", {"entity_type": "person", "entity_id": "p-q"}, 0), ("User saw Quenda and Kevin", _pending("slug:quenda"), 0), ("Corvin likes tea", ELSEWHERE, 1),
+    ("User's workmate Kevin likes tea", KEV_LINK, 1), ("Kevin likes tea", _pending("slug:kevin"), 1),                 # his own links
+    ("Corvin likes tea", ELSEWHERE, 1),                                                                             # does not name him
+    ("Quenda likes Kevin", QUENDA, 0), ("Quenda took Kevin to Perth", _pending("slug:quenda"), 0), ("Quenda's friends like Kevin a lot", QUENDA, None),
+    ("User had lunch with Kevin", QUENDA, 0), ("User had lunch with Quenda and Kevin", QUENDA, 0),
 ])
-def test_whose_link_it_is(store, graph, log, other, link, n):
+def test_a_link_to_anybody_else_counts_wherever_the_name_stands(store, graph, log, other, link, n):
+    """"Quenda likes Kevin" is about Quenda and stops the edit all the same: a known miss, never a wrong edit."""
     svc, col = store
     _seed_linked(svc, col, other, **link)
     _seed(svc, SELLS.format("workmate"))
@@ -1636,7 +1737,7 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
     assert asyncio.run(vc.apply(said, who, "s2", svc=svc, own=own, speaker_verified=False if why == "unverified" else None)) == 0
     assert _approved(col) == sorted(STOPS[why]) and _why(caplog) == [why] and effects == [] and not vc._REMEMBERED
     lines = [r.getMessage() for r in caplog.records if r.name == vc.logger.name]
-    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "unknown_person": 1, "relation_unproven": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "scan_incomplete": 1, "refused": 1}.get(why, 0)
+    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "unknown_person": 1, "relation_unproven": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "refused": 1}.get(why, 0)
     assert lines[-1] == f"VALUE_CORRECTION_STRICT_STOP user={who} rows={rows} why={why}"
     assert not [w for line in lines for w in ("kevin", "beetroot", "pumpkin", "grandad", "workmate") if w in line.lower()]
 
