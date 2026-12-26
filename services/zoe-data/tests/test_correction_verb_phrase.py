@@ -1531,6 +1531,86 @@ def test_every_branch_decides_from_the_same_one_read(monkeypatch, store, graph, 
     assert not [t for t in seen if t.startswith("list_by_status")]
 
 
+@pytest.mark.parametrize("status", FLOOR)
+def test_a_full_page_is_never_gone_through(monkeypatch, store, log, status):
+    """The page limit is looked at first: past it no row's words are read, by the evidence or the decision."""
+    svc, col = store
+    monkeypatch.setattr(vc, "SCAN_LIMIT", 6)
+    for i in range(6):
+        _put(col, f"Quenda likes tea number {i}", status)
+    _put(col, MARKET, "approved")
+    read = []
+    for fn in ("_pending_for", "_strict_row", "_stop_kin"):
+        real = getattr(vc, fn)
+        monkeypatch.setattr(vc, fn, lambda *a, _real=real, _fn=fn, **k: (read.append(_fn), _real(*a, **k))[1])
+    assert _apply(svc, KEV) == 0 and _why(log) == ["scan_incomplete"] and read == []
+    del col.rows["put-0"], col.rows["put-1"]                      # the control: below the limit they are read
+    assert _apply(svc, KEV) == 1 and read
+
+
+def test_going_through_a_big_store_never_holds_the_event_loop(monkeypatch, store, log):
+    """Post-turn work shares the loop with the voice path. Every status one row short of its page, every row naming him; timed as
+    ``test_forget_false_done`` times a forget, with its bound."""
+    import threading
+    import time
+
+    svc, col = store
+    for st in FLOOR:
+        for i in range(vc.SCAN_LIMIT - 1):
+            _put(col, f"User's grandad Kevin likes tea number {i} " + "and talks about the weather with everyone he meets " * 6, st)
+    col.rows.pop("put-0")
+    _put(col, MARKET, "approved")
+
+    async def in_a_thread(fn, *args):          # as the real ``MemoryService._run_sync``: the store is read off the loop
+        return await asyncio.to_thread(fn, *args)
+    monkeypatch.setattr(svc, "_run_sync", in_a_thread)
+    where: list = []
+    for fn in ("_sort_rows", "_strict_decision", "_strict_row", "_stop_kin", "_link_stop"):
+        real = getattr(vc, fn)
+        monkeypatch.setattr(vc, fn, lambda *a, _real=real, **k: (where.append(threading.get_ident()), _real(*a, **k))[1])
+
+    async def go():
+        gaps, stop = [], False
+
+        async def tick():
+            last = time.perf_counter()
+            while not stop:
+                await asyncio.sleep(0.002)
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
+        probe = asyncio.create_task(tick())
+        await asyncio.sleep(0.02)
+        began = time.perf_counter()
+        done = await vc.apply(KEV, UID, "s2", svc=svc, own=KEV)
+        took = time.perf_counter() - began
+        stop = True
+        await probe
+        return done, max(gaps), took, threading.get_ident()
+    done, lag, took, loop_thread = asyncio.run(go())
+    print(f"loop lag {lag * 1000:.0f} ms, correction {took * 1000:.0f} ms, {len(where)} calls")
+    assert done == 1 and _why(log) == [] and len(where) > 4 * (vc.SCAN_LIMIT - 2)
+    assert loop_thread not in where
+    assert lag < 0.3, lag
+
+
+def test_no_row_is_gone_through_on_the_loop():
+    """Structural: the coroutine that gathers the evidence holds no loop, no comprehension and no matcher: all of that is ``_sort_rows``,
+    handed to a worker thread, and so is the decision."""
+    import ast
+
+    tree = ast.parse(Path(vc.__file__).read_text(encoding="utf-8"))
+    defs = {f.name: f for f in tree.body if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    ev = defs["_name_evidence"]
+    assert not [n for n in ast.walk(ev) if isinstance(n, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))]
+    assert isinstance(defs["_sort_rows"], ast.FunctionDef) and "_subject_re" not in ast.dump(ev) and "_pending_for" not in ast.dump(ev)
+    threaded = {a.args[0].id for f in (ev, defs["apply"]) for a in ast.walk(f)
+                if isinstance(a, ast.Call) and getattr(a.func, "attr", "") == "to_thread" and isinstance(a.args[0], ast.Name)}
+    assert {"_sort_rows", "_strict_decision"} <= threaded
+    direct = [n for f in defs.values() for n in ast.walk(f) if isinstance(n, ast.Call) and getattr(n.func, "id", "") in ("_sort_rows", "_strict_decision")]
+    assert direct == []
+
+
 @pytest.mark.parametrize("branch", sorted(BRANCHES))
 def test_the_statuses_are_the_forgets_own_list(monkeypatch, store, graph, log, branch):
     """A status added to the floor is read here the same day: there is no second list to forget."""
@@ -1583,6 +1663,43 @@ def test_a_surname_on_file_and_another_in_a_row_are_two_people(store, graph, log
     assert _apply(svc, KEV) == (0 if why else 1) and _why(log) == ([why] if why else [])
 
 
+BARE_KEV = "Kevin sells beetroot"
+WIFE = BOSS.replace("boss", "wife")
+
+
+@pytest.mark.parametrize("row,said,filed,why", [
+    # the relationship on file is read whole, never by its last word
+    (BARE_KEV, BOSS, "boss", None), (BARE_KEV, BOSS, "Boss", None), (BARE_KEV, BOSS, "former boss", "relation_unproven"),
+    ("User's boss Kevin sells beetroot", KEV, "former boss", "relation_unproven"), ("User's boss Kevin sells beetroot", BOSS, "former boss", "relation_unproven"),
+    ("User's boss Kevin sells beetroot", BOSS, "boss", None), (BARE_KEV, BOSS, "boss of a friend", "relation_unproven"),
+    (BARE_KEV, WIFE, "wife", None), (BARE_KEV, WIFE, "ex-wife", "relation_unproven"), (BARE_KEV, WIFE, "ex wife", "relation_unproven"),
+    ("User's ex-wife Kevin sells beetroot", KEV, "wife", "relation_unproven"), ("User's ex-wife Kevin sells beetroot", KEV, "Ex-Wife", None),
+    ("User's mother-in-law Kevin sells beetroot", KEV, "mother in law", None), ("User's mother-in-law Kevin sells beetroot", KEV, "mother", "relation_unproven"),
+    ("User's best friend Kevin sells beetroot", KEV, "best friend", None), ("User's best friend Kevin sells beetroot", KEV, "friend", "relation_unproven"),
+    (BARE_KEV, BOSS.replace("boss", "friend"), "best friend", "relation_unproven"),
+    (BARE_KEV, KEV, "former boss", None),                                    # nobody says a relation: the one on file is no evidence, and needs none
+])
+def test_a_relationship_on_file_counts_only_whole(store, graph, log, row, said, filed, why):
+    svc, col = store
+    _seed(svc, row)
+    graph(_on_file(filed))
+    assert _apply(svc, said) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
+@pytest.mark.parametrize("rows,said,people,why", [
+    (["User's friend Kevin likes tea", BARE_KEV], BOSS.replace("boss", "friend"), [], None),
+    (["User's best friend Kevin likes tea", BARE_KEV], BOSS.replace("boss", "friend"), [], "relation_unproven"),       # another friend, perhaps
+    (["User's best friend Kevin sells beetroot"], BOSS.replace("boss", "friend"), [], "relation_differs"),
+    ([BARE_KEV], MATE_SAID, [("p-kev", "Kevin")], None), ([BARE_KEV], MATE_SAID, [("p-kev", "Kevin Moss")], "relation_unproven"),    # the name on file, whole
+    ([BARE_KEV, "User's workmate Kevin likes tea"], MATE_SAID, [("p-kev", "Kevin Moss")], None),                                # his own row says so
+])
+def test_a_relation_and_a_name_prove_only_themselves(store, graph, log, rows, said, people, why):
+    svc, col = store
+    _seed(svc, *rows)
+    graph(people)
+    assert _apply(svc, said) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
 def test_an_age_that_was_corrected_is_not_a_second_person(store, log):
     svc, col = store
     _put(col, "Kevin sells beetroot", "approved")
@@ -1619,7 +1736,7 @@ def test_nothing_that_decides_can_read():
         assert not names & {"svc", "db", "user_id", "get_memory_service", "get_db_ctx"}, name
         todo += [n for n in names if n in defs]
     assert {"_allow_kin", "_stop_kin", "_link_stop", "_plain_subjects", "_strict_row"} <= seen
-    ev = next(n for n in ast.walk(defs["apply"]) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_strict_decision")
+    ev = next(n for n in ast.walk(defs["apply"]) if isinstance(n, ast.Call) and n.args and getattr(n.args[0], "id", "") == "_strict_decision")
     assert "_name_evidence" in ast.dump(ev)
     reads = ast.dump(defs["_name_evidence"])
     assert "_floor_rows" in reads and "list_" not in reads and not any(repr(st) in reads for st in FLOOR if st != "approved")

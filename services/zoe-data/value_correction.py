@@ -956,7 +956,7 @@ def _rewrite_row(row_text: str, corr: Correction, lazy_s: bool = False) -> Optio
 #: how a row says someone has a thing: "Rolf drives a turquoise ute" is about Rolf's ute ("wants a", "painted a" is not)
 _POSSESSION = ("has", "owns", "drives", "rides", "keeps")
 #: a row's opening on a listed relation. "best friend" is the only pair: "User's former boss Kevin" does not say who "my boss Kevin" is
-_ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:best\s+)?(?P<kin>[a-z\-]+)\s+$", re.IGNORECASE)
+_ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?P<kin>(?:best\s+)?[a-z\-]+)\s+$", re.IGNORECASE)
 
 
 #: the open relation slot of a row: its own opening, ONE word, straight before the name ("User's grandad Kevin ...")
@@ -986,11 +986,18 @@ def _allow_kin(row_text: str, name: str) -> Optional[str]:
     The only reading of a relation that may count in favour of an edit; what may count against one is ``_stop_kin``. Pure."""
     m = _subject_re(name).search(row_text or "")
     head = row_text[:m.start()] if m else ""
-    listed = _listed_kin(row_text, name)
-    if listed and _ROW_KIN_RE.match(head):
-        return listed
+    whole = _ROW_KIN_RE.match(head)
+    if whole and _listed_kin(row_text, name):
+        return " ".join(whole.group("kin").lower().split())         # "best friend", not its last word: "my friend Kevin" may be another one
     slot = _ROW_SLOT_RE.match(head)
     return _open_kin(slot.group("kin")) if slot else None
+
+
+def _same_relation(a: str, b: str) -> bool:
+    """Are two relations the SAME, each read whole: "ex-wife" is "Ex wife", never "wife"; "former boss" is not "boss". Case and hyphens only.
+    The one comparison of relations that may count FOR an edit. Pure."""
+    a, b = (re.sub(r"[\s\-‐‑–]+", " ", x or "").strip().casefold() for x in (a, b))
+    return bool(a) and a == b
 
 
 def _stop_kin(row_text: str, name: str) -> set:
@@ -1129,7 +1136,7 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
     if not _opens_on(head, _listed_kin(text, name)):
         return None, "opener"
     kin = _allow_kin(text, name)
-    if corr.kin and kin and corr.kin != kin:
+    if corr.kin and kin and not _same_relation(corr.kin, kin):
         return None, "relation_differs"
     if any(w in ("not", "no", "never", "without", "anymore") or w.endswith("n't") for w in low):
         return None, "negated"
@@ -1810,32 +1817,39 @@ class _Evidence(NamedTuple):
     complete: bool          # False when any status could not be read or filled its page: a row may be missing
 
 
+def _sort_rows(rows: list, corr: Correction) -> tuple:
+    """``(approved, others, complete)`` of ``_Evidence`` from all the member's ``rows``. The page limit FIRST: when any status filled its page
+    no text is looked at. Run in a WORKER THREAD, never on the event loop (a member may have thousands of rows). Pure."""
+    from collections import Counter
+
+    from memory_service import _memory_expired
+
+    statuses = [str((r.metadata or {}).get("status") or "") for r in rows]
+    if max(Counter(statuses).values(), default=0) >= SCAN_LIMIT:
+        return (), (), False
+    name = _strict_name(corr)
+    res = (_subject_re(name), _subject_re(corr.subject))
+    approved, others = [], []
+    for row, status in zip(rows, statuses):
+        text, meta = row.text or "", row.metadata or {}
+        if name.lower() in text.lower() or any(x.search(text) for x in res) or _pending_for(row, name):
+            live = status == "approved" and not (meta.get("expires_at") and _memory_expired(meta["expires_at"]))
+            (approved if live else others).append(row)
+    return tuple(approved), tuple(others), True
+
+
 async def _name_evidence(svc, user_id: str, corr: Correction) -> _Evidence:
     """The ONLY reads behind the decision about a ``strict`` correction (#3166), made before it is taken and whatever it turns on. The rows come
     from the forget's truth floor (``forget_topic._floor_rows``: every status a forget reaches, owner-only in the query, so another member's
-    row is never fetched; it raises when one cannot be read or an older row without an owner could be missed). Never raises."""
-    name = _strict_name(corr)
-    res = (_subject_re(name), _subject_re(corr.subject))
-
-    def names_it(row) -> bool:
-        return name.lower() in (row.text or "").lower() or any(x.search(row.text or "") for x in res) or _pending_for(row, name)
-
-    approved, others, complete = [], [], True
+    row is never fetched; it raises when one cannot be read or an older row without an owner could be missed). The rows are gone through in
+    a worker thread (``_sort_rows``), as they are again when it is decided (``apply``). Never raises."""
+    approved, others, complete = (), (), False
     try:
         from forget_topic import _floor_rows
-        from memory_service import _memory_expired
 
-        per_status: dict = {}
-        for r in await _floor_rows(svc, user_id):
-            meta = r.metadata or {}
-            status = str(meta.get("status") or "")
-            per_status[status] = per_status.get(status, 0) + 1
-            if names_it(r):
-                live = status == "approved" and not (meta.get("expires_at") and _memory_expired(meta["expires_at"]))
-                (approved if live else others).append(r)
-        complete = max(per_status.values(), default=0) < SCAN_LIMIT
+        approved, others, complete = await asyncio.to_thread(_sort_rows, await _floor_rows(svc, user_id), corr)
     except Exception:  # noqa: BLE001 - rows that could not be read are not "no such row"
-        complete = False
+        approved, others, complete = (), (), False
     people = None
     try:
         import people_graph
@@ -1850,7 +1864,7 @@ async def _name_evidence(svc, user_id: str, corr: Correction) -> _Evidence:
                     await db.close()
     except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
         people = None
-    return _Evidence(tuple(approved), tuple(others), people, complete)
+    return _Evidence(approved, others, people, complete)
 
 
 def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
@@ -1862,10 +1876,11 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
        the market" and "Kevin: sells beetroot"; not "... to the school" beside "... at the market"): else "too_many".
     3. The name has ONE relation word in all the rows and the correction, none that cannot be read, and no row gives it to somebody else
        ("Quenda's uncle Kevin"): else "two_relations". Read by ``_stop_kin``; what counts FOR an edit is read by ``_allow_kin`` alone.
-    4. The people on file ("graph_unreadable" when unread). More than one carries the name: no edit. One, whose relationship on file is
-       another word: "relation_unproven".
-    5. NOBODY on file and a correction that gives a relation the row to edit does not ("my workmate Kevin" may not be the row's Kevin): one of
-       their approved rows must say it, else "relation_unproven".
+    4. The people on file ("graph_unreadable" when unread). More than one carries the name: no edit. One, whose relationship on file is not
+       EXACTLY the one the correction or the row to edit gives ("former boss" is not "boss"), or differs from any other row's:
+       "relation_unproven".
+    5. A correction that gives a relation the row to edit does not ("my workmate Kevin" may not be the row's Kevin): somebody filed under
+       exactly that name, or one of their approved rows that says exactly that relation, else "relation_unproven".
     6. No row that names it is linked to somebody else, to be edited or not (``_link_stop``): else "linked_elsewhere".
     7. No other sign of two people: a short name two people's names begin with, two surnames (in rows of any status, and on file), two ages
        (approved rows only: an age that was corrected is history, not a second person): else "two_people".
@@ -1893,14 +1908,19 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
         return hits, "graph_unreadable"
     from people_graph import match_tier, name_tokens
 
-    roles = [role.lower() for n, role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
-    unsaid = bool(corr.kin) and any(_allow_kin(r.text or "", name) is None for r, _new in hits)
+    carriers = [(n, role) for n, role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
+    roles = [role for _n, role in carriers]
+    exact = any(name_tokens(n) == name_tokens(name) for n, _role in carriers)       # "Kevin Moss" on file is no proof of who "Kevin" is
+    opened = [_allow_kin(r.text or "", name) for r, _new in hits]
+    unsaid = bool(corr.kin) and None in opened
     if len(roles) > 1:
         slot = any(_in_open_slot(r.text or "", name) for r, _new in hits)
         return hits, "unknown_person" if slot else "relation_unproven" if unsaid else "namesake"
-    if roles and roles[0] and kins - {roles[0].split()[-1]}:
+    filed = roles[0].strip() if roles else ""
+    if filed and (any(k and not _same_relation(k, filed) for k in [corr.kin, *opened])
+                  or any(not _same_relation(k, filed) and k != filed.lower().split()[-1] for k in kins)):
         return hits, "relation_unproven"
-    if unsaid and not roles and not any(_allow_kin(r.text or "", name) for r in ev.approved):
+    if unsaid and not exact and not any(_same_relation(corr.kin, _allow_kin(r.text or "", name)) for r in ev.approved):
         return hits, "relation_unproven"
     if _link_stop(list(every), name, {pid: n for pid, (n, _role) in ev.people.items()}):
         return hits, "linked_elsewhere"
@@ -2192,7 +2212,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
 
             svc = get_memory_service()
         if corr.strict:
-            hits, why = _strict_decision(corr, await _name_evidence(svc, user_id, corr))
+            hits, why = await asyncio.to_thread(_strict_decision, corr, await _name_evidence(svc, user_id, corr))
             if why:         # nothing is changed, registered or remembered
                 return _strict_stop(user_id, why, len(hits))
         else:
