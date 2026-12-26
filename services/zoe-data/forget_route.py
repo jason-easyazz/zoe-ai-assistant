@@ -6,8 +6,11 @@ no forget tool: it said the notes were removed and nothing had been.
 
 The contract:
 
-* ``decide`` says whether a turn is a forget the forget route owns, and what it names. It adds no wording of its own: the detector is
-  ``turn_forget.is_forget_instruction`` and the reading is ``intent_router.detect_intent`` / ``forget_topic.parse``.
+* ``decide`` says whether a turn is a forget the forget route owns, and what it names. The detector is
+  ``turn_forget.is_forget_instruction``, asked here, and ONLY here, also about the words without their politeness ("could you forget
+  that?"), plus ``forget_topic.no_target``; the reading is ``intent_router.detect_intent`` / ``forget_topic.parse``. Every other caller of
+  that detector keeps its own rule and adds "or this turn was claimed" (``turn_forget.claimed``): widening the detector itself put
+  "could you forget about dinner" off the record.
 * ``answer`` runs the EXISTING handlers (``execute_intent``) and always returns a reply for a turn ``decide`` claimed: a handler
   that fails or says nothing becomes the honest unfinished line, a target nobody can name is asked for. Never the brain.
 * Caller: ``fast_tiers.resolve`` (``_forget_turn``), first of every tier but the distress hand-off. The voice lane asks for it itself
@@ -70,17 +73,17 @@ def end_open_questions(user_id: str, session_id: str, panel_id: str = "") -> Non
 def decide(text: str) -> Optional[Any]:
     """The forget intent this turn is, or None when the forget route does not own it. Pure; never raises."""
     try:
-        import turn_forget
-
-        if not turn_forget.is_forget_instruction(text):
-            return None
-        import fast_tiers
         import forget_topic
+        import turn_forget
         from conversation_cues import strip_command_filler
-        from intent_router import Intent, detect_intent
 
         bare = strip_command_filler(text or "")
         target = forget_topic.no_target(bare)
+        if not (target or turn_forget.is_forget_instruction(text) or turn_forget.is_forget_instruction(bare)):
+            return None
+        import fast_tiers
+        from intent_router import Intent, detect_intent
+
         if target:
             return Intent("memory_forget_entity", {UNRESOLVED: target})
         found = detect_intent(text, log_miss=False)

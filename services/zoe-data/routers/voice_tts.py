@@ -4064,7 +4064,8 @@ def _whole_utterance_is_private(text: str) -> bool:
         import memory_provenance as _mp
         import turn_forget as _tf
 
-        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text))
+        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text)
+                    or _tf.claimed(text))
     except Exception:  # noqa: BLE001
         return True
 

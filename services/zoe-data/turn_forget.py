@@ -145,16 +145,14 @@ def instruction_patterns() -> list:
     from intent_router import _FORGET_ENTITY_RE, _FORGET_LAST_RE
 
     return [memory_quality._FORGET_WHOLE_RE, memory_quality._FORGET_I_SAID_RE, memory_quality._FORGET_CLAUSE_RE,
-            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE,
-            forget_topic._WHO_RE, forget_topic._EVERYTHING_RE]
+            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE]
 
 
 def is_forget_instruction(text: str) -> bool:
     """Is ``text`` a FORGET COMMAND of any kind: a short retraction of the previous turn (``is_forget_turn``, bounded by
     ``memory_quality.FORGET_MAX_WORDS`` exactly as the chat capture bounds it), a TOPIC forget ("forget that I told you about
     my brother", ``forget_topic.parse``) or an ENTITY forget ("forget everything about Dana", ``intent_router._FORGET_ENTITY_RE``)?
-    The union of the existing detectors, no pattern of its own, on the words as said and without their politeness ("could you
-    forget what I said about Dana?": the intent detector reads it so, and so must this). Pure; never raises.
+    The union of the existing detectors, no pattern of its own. Pure; never raises.
 
     Such a turn is an instruction, never a fact: its saved row is flagged off the record and every transcript reader skips it
     (QA round 10a: a topic forget writes no ledger entry, so idle consolidation re-mined the command itself into "the user told
@@ -162,18 +160,6 @@ def is_forget_instruction(text: str) -> bool:
     t = (text or "").strip()
     if not t:
         return False
-    if _is_instruction(t):
-        return True
-    try:
-        from conversation_cues import strip_command_filler
-
-        bare = strip_command_filler(t)
-    except Exception:  # noqa: BLE001
-        return False
-    return bare != t and _is_instruction(bare)
-
-
-def _is_instruction(t: str) -> bool:
     try:
         import memory_quality
 
@@ -184,7 +170,7 @@ def _is_instruction(t: str) -> bool:
     try:
         import forget_topic
 
-        if forget_topic.parse(t) is not None or forget_topic.no_target(t):
+        if forget_topic.parse(t) is not None:
             return True
     except Exception:  # noqa: BLE001
         pass
@@ -197,9 +183,9 @@ def _is_instruction(t: str) -> bool:
 
 
 def claimed(text: str) -> bool:
-    """Is this noted turn one the forget route answers (``forget_route.decide``, the one place that says so)? "could you forget that?" is noted
-    before it is routed, and was picked as its own target. NOT ``is_forget_instruction``: that is wider, it also reads a dismissal nobody
-    answered as a forget ("forget about dinner"), and walking past one of those erases the fact said before it. Never raises."""
+    """Does the forget route answer this turn (``forget_route.decide``, the one place that says so)? What a caller of the detectors above adds to
+    them: "could you forget that?" is a command none of them reads. They are never widened for it: every other caller would then treat a
+    dismissal nobody answered ("could you forget about dinner") as a command too. Never raises."""
     try:
         import forget_route
 
@@ -253,7 +239,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
 
 def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = None) -> list:
     """The owner's noted turns (within ``TURN_TTL_S``) whose words satisfy ``predicate`` - the turns a TOPIC forget retracts. Never a
-    forget command of ANY kind (as said, or claimed by the route; not only a short retraction): chat notes the request itself before the
+    forget command of ANY kind (``is_forget_instruction`` or ``claimed``, not only a short retraction): chat notes the request itself before the
     forget runs, and "forget what I told you about X's plan" holds every word of its own topic, so it was retracted as if it were
     the fact and the reply said "Done" with the fact untouched (#3156). Copies; never raises."""
     try:
@@ -261,8 +247,8 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
         return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
-                if x.text and t - x.ts <= TURN_TTL_S and predicate(x.text)
-                and not (is_forget_turn(x.text) or _is_instruction(x.text) or claimed(x.text))]
+                if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)
+                and not is_forget_instruction(x.text) and not claimed(x.text)]
     except Exception:  # noqa: BLE001
         return []
 

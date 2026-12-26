@@ -86,6 +86,7 @@ _VERB = (r"(?:forget|delete|remove|erase|scrap|"
 #: Shared with ``intent_router._FORGET_ENTITY_RE``, so the name shape and the topic shape can never again know different wordings.
 TOLD = (r"(?:\s+(?:that\s+)?(?:i|we)(?:['\u2019]?ve|\s+have)?\s+(?:just\s+|ever\s+)?(?:told\s+you|said|mentioned)"
         r"(?:\s+to\s+you)?)")
+HELD = r"(?:\s+you(?:['\u2019]ve\s+got|\s+(?:have|remember)))"           # "everything you have", only straight after the quantifier
 KNOWN = r"(?:you(?:['\u2019]ve\s+got|\s+(?:know|have|remember))\s+)?"      # "everything you have about X"
 _QUANT = (r"(?:(?:everything|anything|all(?:\s+of\s+it)?)" + TOLD + r"?"
           r"|what(?:ever)?\s+(?:i(?:'?ve)?|we)\s+(?:just\s+)?(?:told\s+you|said|mentioned)"
@@ -124,7 +125,7 @@ _WHO_RE = re.compile(
 _EVERYTHING_RE = re.compile(
     r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|delete|remove|erase|scrap)\s+(?:"
     r"(?:everything|all)(?:" + TOLD + r"|\s+(?:that\s+)?you\s+(?:know|have|remember))"
-    r"|(?:(?:everything|all)(?:" + TOLD + r"|\s+you\s+(?:know|have|remember))?|" + _QUANT + r")\s+about\s+(?:me|us|myself|ourselves)"
+    r"|(?:(?:everything|anything|all(?:\s+of\s+it)?)(?:" + TOLD + r"|" + HELD + r"|\s+you\s+know)?|" + _QUANT + r")\s+about\s+(?:me|us|myself|ourselves)"
     r")\s*[.!?]*\s*$", re.IGNORECASE)
 
 

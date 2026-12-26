@@ -193,12 +193,18 @@ def test_the_brain_is_still_reached_by_a_turn_that_is_not_a_command(lanes):
 
 
 def test_every_detected_instruction_is_claimed_or_listed():
-    """STRUCTURE: over this file's whole table the detector and the route agree, but for the shapes named here."""
+    """STRUCTURE: over this file's whole table the detector and the route agree, but for the shapes named here and the two ``decide`` adds."""
+    import forget_topic
+    from conversation_cues import strip_command_filler
+
     before = {"forget about it", "forget all about it", "forget about my day", "forget about dinner", "forget about Yorrin", "delete that", "scrap that",
               "oh forget that, what's the weather"}
     table = [*WORDINGS, *LAST, *NO_TARGET, *NOT_COMMANDS]
     assert {t for t in table if turn_forget.is_forget_instruction(t) and forget_route.decide(t) is None} == before
-    assert not [t for t in table if forget_route.decide(t) is not None and not turn_forget.is_forget_instruction(t)]
+    added = {t for t in table if forget_route.decide(t) is not None and not turn_forget.is_forget_instruction(t)}
+    bare = {t: strip_command_filler(t) for t in added}                         # said politely, or with nothing to look up
+    assert "could you forget that?" in added and "forget everything I told you" in added
+    assert all(forget_topic.no_target(b) or (b != t and turn_forget.is_forget_instruction(b)) for t, b in bare.items())
 
 
 #: about something a card, a keyword or a public answer of the spoken lane also knows
@@ -650,6 +656,156 @@ def test_control_the_wide_reader_as_the_skip_erases_the_fact(svc, monkeypatch):
     """What this pull request did before."""
     monkeypatch.setattr(turn_forget, "claimed", turn_forget.is_forget_instruction)
     assert _fact_survives(svc, monkeypatch, A, "forget about dinner")[0] is False
+
+
+# ── every other caller of main's detectors: main's answer, or the turn was claimed ─────────────────────────────────
+
+ORDINARY = ["my niece Yorrin moved to Lunbridge last year", "what's the weather", "could you add milk to the list", "tell me about quokkas", "I told you about Yorrin",
+            "everything I told you about Yorrin is true", "please remember what I told you about Yorrin", "zoe, what do you know about me?", "thanks"]
+#: near the wordings this change added: half of them were read as a forget by the shared pattern and claimed by nobody
+NEARLY = ["delete you have about Yorrin", "forget you've got about Yorrin", "forget you remember about dinner", "delete what I said you have about me",
+          "delete anything you've got about me", "forget all of it you have about me", "forget everything you've got about Yorrin", "forget all you remember about Yorrin"]
+SPOKEN = sorted({f"{a}{t}{b}" for t in [*NOT_COMMANDS, *MIDDLES, *WORDINGS, *LAST, *NO_TARGET, *POLITE, *NEARLY] for a in ("", "could you ") for b in ("", ", please")} | set(ORDINARY))
+
+
+def _mains_instruction(text):
+    """``turn_forget.is_forget_instruction`` of main at 80d7f7a4f; the patterns it reads are put back by ``_as_main``."""
+    import forget_topic
+    import memory_quality
+
+    t = (text or "").strip()
+    if not t:
+        return False
+    return bool((len(t.split()) <= memory_quality.FORGET_MAX_WORDS and turn_forget.is_forget_turn(t))
+                or forget_topic.parse(t) is not None or intent_router._FORGET_ENTITY_RE.match(t))
+
+
+def _as_main(m) -> None:
+    import re
+
+    import forget_topic
+
+    for mod, name in ((forget_topic, "_TOPIC_RE"), (intent_router, "_FORGET_ENTITY_RE")):
+        now = getattr(mod, name).pattern
+        was = now.replace(f"(?:{forget_topic.TOLD}|{forget_topic.HELD})?", "").replace(forget_topic.TOLD + "?", "").replace(forget_topic.KNOWN, r"(?:you\s+know\s+)?")
+        assert was != now and forget_topic.TOLD not in was
+        m.setattr(mod, name, re.compile(was, re.IGNORECASE))
+    m.setattr(turn_forget, "is_forget_instruction", _mains_instruction)
+    m.setattr(turn_forget, "claimed", lambda _t: False)
+
+
+def _saved(monkeypatch, texts) -> dict:
+    """The REAL chat save: which of these rows are off the record?"""
+    from test_qa10_forget_command_leak import _saved_meta
+
+    metas = _saved_meta(monkeypatch, [("user", t) for t in texts])
+    assert len(metas) == len(texts)
+    return {t: bool(meta.get("off_record")) for t, meta in zip(texts, metas)}
+
+
+def _split(_mp, texts) -> dict:
+    from routers import voice_tts as vt
+
+    return {t: vt._whole_utterance_is_private(t) for t in texts}
+
+
+def _digest(monkeypatch, texts) -> dict:
+    import memory_digest
+    import memory_forgotten
+
+    async def nothing_forgotten(_uid, turns, **_k):
+        return turns, 0
+    monkeypatch.setattr(memory_forgotten, "keep_unforgotten", nothing_forgotten)
+    kept = asyncio.run(memory_digest._skip_forgotten_turns(A, list(texts), "digest"))
+    return {t: t not in kept for t in texts}
+
+
+def _picked(_mp, texts) -> dict:
+    out = {}
+    for t in texts:
+        turn_forget.reset()
+        turn_forget.note_user_turn(A, SECRET)
+        turn_forget.note_user_turn(A, t)
+        out[t] = turn_forget.previous_turn(A).text == SECRET
+    return out
+
+
+def _matched(_mp, texts) -> dict:
+    out = {}
+    for t in texts:
+        turn_forget.reset()
+        turn_forget.note_user_turn(A, t)
+        out[t] = turn_forget.turns_matching(A, lambda _t: True) == []
+    return out
+
+
+def _shapes(_mp, texts) -> dict:
+    """The two shared patterns themselves, as the chat capture and the intent gate read them."""
+    import forget_topic
+
+    return {t: bool(forget_topic.parse(t) is not None or intent_router._FORGET_ENTITY_RE.match(t.strip())) for t in texts}
+
+
+CALLERS = {"chat saves the row": _saved, "one utterance or two": _split, "the digest": _digest, "forget that": _picked, "a topic forget": _matched, "the shapes": _shapes,
+           "the detector": lambda _mp, texts: {t: turn_forget.is_forget_instruction(t) for t in texts}}
+#: these ask only main's rule, so a claimed turn may still be read as main read it
+MAINS_RULE_ONLY = {"the shapes", "the detector"}
+
+
+def _differences(monkeypatch, caller) -> tuple:
+    with monkeypatch.context() as m:
+        here = CALLERS[caller](m, SPOKEN)
+    with monkeypatch.context() as m:
+        _as_main(m)
+        main = CALLERS[caller](m, SPOKEN)
+    turn_forget.reset()
+    owned = {t for t in SPOKEN if forget_route.decide(t) is not None}
+    return here, main, owned, [t for t in SPOKEN if here[t] != main[t] and t not in owned]
+
+
+@pytest.mark.parametrize("caller", list(CALLERS))
+def test_every_caller_answers_as_main_unless_the_route_claims_the_turn(monkeypatch, caller):
+    here, main, owned, wrong = _differences(monkeypatch, caller)
+    assert wrong == []
+    assert len(owned) > 100 and len(SPOKEN) - len(owned) > 150 and any(main.values()) and not all(main.values())        # both kinds are there
+    if caller not in MAINS_RULE_ONLY:
+        assert all(here[t] for t in owned) and any(not main[t] for t in owned)                                          # and a claimed one counts
+
+
+def test_control_the_politeness_read_by_the_shared_detector_is_seen_by_the_table(monkeypatch):
+    """What this pull request did before: "could you forget about dinner" went off the record."""
+    from conversation_cues import strip_command_filler
+
+    real = turn_forget.is_forget_instruction
+    monkeypatch.setattr(turn_forget, "is_forget_instruction", lambda t: real(t) or real(strip_command_filler(t or "")))
+    for caller in ("chat saves the row", "one utterance or two", "the digest", "the detector"):
+        assert "could you forget about dinner" in _differences(monkeypatch, caller)[3], caller
+
+
+def test_a_polite_dismissal_is_saved_on_the_record_and_a_claimed_forget_off_it(monkeypatch):
+    said = ["could you forget about dinner", "could you forget that?", "could you forget everything about her", TEACH]
+    assert list(_saved(monkeypatch, said).values()) == [False, True, True, False]
+
+
+def test_only_the_claim_reads_a_forget_without_its_politeness():
+    """STRUCTURE: the shared detectors take the words as said; one function strips them, and only ``decide`` reads a target-less forget."""
+    import ast
+    from pathlib import Path
+
+    here = Path(turn_forget.__file__).resolve().parent
+
+    def users(path, name):
+        """The functions of ``path`` that name ``name`` (its own definition aside)."""
+        tree = ast.parse((here / path).read_text(encoding="utf-8"))
+        return {f.name for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name != name
+                for n in ast.walk(f) if name in (getattr(n, "id", None), getattr(n, "attr", None)) or (isinstance(n, ast.alias) and n.name == name)}
+    assert users("turn_forget.py", "strip_command_filler") == users("forget_topic.py", "strip_command_filler") == users("memory_quality.py", "strip_command_filler") == set()
+    assert users("forget_route.py", "strip_command_filler") == {"decide"}
+    files = [p.relative_to(here).as_posix() for d in (here, here / "routers") for p in sorted(d.glob("*.py"))]
+    assert {(p, f) for p in files for f in users(p, "no_target")} == {("forget_route.py", "decide")}
+    assert {(p, f) for p in files for f in users(p, "is_forget_instruction")} == {          # a new caller: main's rule, or ``claimed`` too
+        ("forget_route.py", "decide"), ("turn_forget.py", "turns_matching"), ("memory_digest.py", "_skip_forgotten_turns"),
+        ("routers/chat.py", "_save_chat_message"), ("routers/voice_tts.py", "_whole_utterance_is_private")}
 
 
 def test_control_a_turn_that_is_no_forget_is_still_the_target():

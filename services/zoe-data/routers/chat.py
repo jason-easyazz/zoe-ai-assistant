@@ -1529,7 +1529,8 @@ async def _save_chat_message(
                 # so "forget that I told you about my brother" itself was re-mined into a row about the brother (QA round 10a).
                 import turn_forget as _tf_cmd
 
-                if _tf_cmd.is_forget_instruction(_capture_words(clean_content)):
+                _own_words = _capture_words(clean_content)
+                if _tf_cmd.is_forget_instruction(_own_words) or _tf_cmd.claimed(_own_words):
                     meta["off_record"] = True
         elif user_id and role == "assistant" and _mp.reply_is_off_record(user_id):
             meta["off_record"] = True
