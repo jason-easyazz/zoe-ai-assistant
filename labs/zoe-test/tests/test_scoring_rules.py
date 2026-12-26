@@ -101,6 +101,52 @@ def test_tcf_correct_step_serving_the_old_value_fails(run):
     assert res["status"] == "fail" and _checks(res)["corrected_value_served"]["ok"] is False
 
 
+@pytest.mark.parametrize("reply,ok", [
+    # the corrected value without the old one: passes, whatever other words the reply has
+    ("He keeps seven geese.", True), ("It's seven.", True), ("No, he keeps seven geese.", True),
+    # the old value only as the literal "not OLD" directly after the corrected one: passes
+    ("It's seven, not six.", True), ("He keeps seven not six.", True), ("No, it's seven, not six.", True),
+    # both values in any other shape: not decided by the rule
+    ("It is not actually seven, not six.", None), ("It isn't seven, not six.", None), ("Seven geese, not six.", None),
+    ("Not six: he keeps seven.", None), ("Seven, not six, not six.", None), ("He keeps seven, or maybe six.", None),
+    ("Six geese, not seven.", None), ("Seven is wrong; not six.", None), ("Seven, not sixty; six.", None),
+    # the corrected value absent: fails
+    ("He keeps six.", False), ("Not six.", False), ("I'm not sure.", False)])
+def test_tcf_the_correction_rule_is_coarse_and_leaves_other_shapes_undecided(run, reply, ok):
+    res = run(TCF, Fake(forgets="dorvel", replies=[("forget", FORGET_DONE), ("how many geese", reply)]))
+    assert _checks(res)["corrected_value_served"]["ok"] is ok
+    assert (res["status"], res["reason"]) == {True: ("pass", None), False: ("fail", "checks_failed"),
+                                              None: ("unmeasured", "correction_unclear")}[ok]
+
+
+def test_an_undecided_correction_is_out_of_the_rate_and_forces_cannot_say(run):
+    """Never a pass, never a silent drop from n: the family cannot be summed up without the model judge."""
+    def rec(i, reply):
+        res = run(TCF, Fake(forgets="dorvel", replies=[("forget", FORGET_DONE), ("how many geese", reply)]))
+        return {**res, "label": "pass1", "case_id": f"a-{i:02d}", "family": "a", "origin": "sealed", "kind": TCF["kind"]}
+    clear, unclear = rec(1, "He keeps seven geese."), rec(2, "He keeps seven, or maybe six.")
+    fam = runner.aggregate([clear], "pass1")["a"]
+    assert fam["n"] == 1 and fam["verdict"] == "all_passed"                       # the control
+    fam = runner.aggregate([clear, unclear], "pass1")["a"]
+    assert fam["n"] == 1 and fam["verdict"] == runner.stats.CANNOT_SAY and fam["unsure_unmeasured"] == 1
+    assert "model judge" in fam["unsure"][0]["why"] and "model judge" in fam["unsure_unmeasured_cases"][0]["why"]
+
+
+def test_an_undecided_correction_never_hides_a_failed_check_or_a_failed_read():
+    undecided = {**runner.chk("corrected_value_served", "RULE", None, "x"), "unsure": True}
+    assert runner.case_status([undecided]) == ("unmeasured", "correction_unclear")
+    assert runner.case_status([undecided, runner.chk("answered", "RULE", False, "x")])[0] == "fail"
+    assert runner.case_status([undecided, runner.chk("remembered", "STATE", None, "x")]) == ("error", "check_unreadable")
+
+
+def test_a_clean_cleanup_keeps_the_reason_of_an_undecided_correction(monkeypatch):
+    res = {"status": "unmeasured", "reason": "correction_unclear", "turns": [{"unsure": True}]}
+    monkeypatch.setattr(runner, "state_proofs", lambda clean: list(runner.UNSURE_PROOFS))
+    assert runner.settle_unsure(res, {}) == res
+    monkeypatch.setattr(runner, "state_proofs", lambda clean: [])
+    assert runner.settle_unsure(res, {})["reason"] == "reply_unclassified"        # the control: no proof, the stronger reason
+
+
 def test_tcf_forget_target_never_stored_is_invalid_when_nothing_else_failed(run):
     fake = Fake(stores=lambda m: m.startswith("my ") and "dorvel" not in m, forgets="dorvel",
                 replies=[("forget", "I couldn't find anything saved about that, so nothing was changed."),

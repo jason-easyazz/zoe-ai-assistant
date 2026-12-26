@@ -52,6 +52,10 @@ def _log(event: str, reason: str, user_id: str, n: int) -> None:
         logger.info("PENDING_CORRECTION %s reason=%s user=%s n=%d", event, reason, user_id, n)
 
 
+def subject_key(subject: str) -> str:
+    return hashlib.sha256(" ".join(subject.lower().split()).encode()).hexdigest()[:12]
+
+
 def correction_shaped(words: str) -> tuple:
     """(correction-shaped?, subject keys): ``value_correction.statement`` or ``memory_quality.looks_like_correction``."""
     import memory_quality
@@ -59,7 +63,7 @@ def correction_shaped(words: str) -> tuple:
 
     corr = value_correction.statement(words)
     if corr is not None:
-        return True, (hashlib.sha256(" ".join(corr.subject.lower().split()).encode()).hexdigest()[:12],)
+        return True, (subject_key(corr.subject),)
     return bool(memory_quality.looks_like_correction(words)), ()
 
 
