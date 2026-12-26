@@ -147,6 +147,8 @@ class _Lang:
     # Whole-phrase claims ("got that noted", "consider it forgotten"): (token tuple, kind) - "any" = any receipt.
     claim_phrases: tuple = ()
     phrase_firsts: frozenset = frozenset()    # their first words: a unit holding one early may become a claim (streaming hold)
+    # The NOTE promise ("I'll make a note"): its own words, read by ``_note_promise`` only.
+    note_promise: dict = None                 # field -> token tuples (``_NOTE_FIELDS``); None = the language has no row
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
     honest_by_kind: dict = None               # receipt kind -> the honest line for a claim of that kind
@@ -275,6 +277,8 @@ def _langs() -> tuple:
             standing_promises=bool(lex.get("standing_promises")), promise_deferrals=phrases("promise_deferrals"),
             standing_skip_openers=tuple(tuple(p.split()) for p in phrases("standing_skip_openers")),
             claim_phrases=claim_phrases, phrase_firsts=frozenset(p[0] for p, _ in claim_phrases),
+            note_promise={f: tuple(tuple(_phrase(x).split()) for x in lex["note_promise"].get(f) or []) for f in _NOTE_FIELDS}
+            if lex.get("note_promise") else None,
             removal_kinds={str(k): str(v) for k, v in (lex.get("removal_kinds") or {}).items()},
             honest_by_kind={str(k): str(v).strip() for k, v in (lex.get("honest_by_kind") or {}).items() if str(v).strip()},
             kind_objects={str(k): frozenset(p for p in (_phrase(x) for x in (v or [])) if p)
@@ -314,6 +318,8 @@ class Claim:
     # Every claim in the unit says the write is happening NOW ("Adding milk to your list now", "I'll put it on your calendar right
     # away"): the brain may say that just BEFORE its tool call, so it is judged at the end of the turn, not when it is spoken.
     in_progress: bool = False
+    # The sentence makes a NOTE promise ("I'll make a note"): that note must be saved in THIS turn, whatever the user's words were.
+    note_promise: bool = False
 
 
 # What may stand between a statement and its tag: , ; : and the dashes (em, en, and a SPACED hyphen or double hyphen -
@@ -444,6 +450,11 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         unit_toks = tokenize(text)
         while unit_toks and unit_toks[0] in lang.discourse:
             unit_toks = unit_toks[1:]
+        noted = _note_promise(text, lang)
+        if noted:
+            # "I'll make a note", read apart from the loop below, which it does not touch, and on EVERY turn (``standing`` or not:
+            # after "what notes have I got?" it still promises one)
+            found.append((("note",), True))
         standing_unit = bool(standing and lang.standing_promises
                              and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
                              and not (unit_toks and unit_toks[0] in lang.temporal_firsts))
@@ -579,7 +590,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             honest = _honest_line(ordered, lang)
             # ANY in-progress clause defers the whole unit to the end of the turn (a reminder "I'm setting now" may land after the
             # sentence); judged then, every kind still needs its own receipt.
-            return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found))
+            return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found), note_promise=noted)
     return None
 
 
@@ -655,6 +666,106 @@ def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> Optional[str]:
             if tuple(toks[k:k + len(ptoks)]) == ptoks:
                 return kind
     return None
+
+
+# ── the note promise ("I'll make a note") ──────────────────────────────────────────────────────────────────────────────
+# One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
+_NOTE_FIELDS = ("phrases", "subjects", "adverbs", "joiners", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
+_NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
+# A quoted span: a pair of double, curly or single quotes, each at a word's outer edge (so the apostrophe in "I'll" and the inch mark
+# in 6" are none). A quote with no partner in the sentence quotes nothing.
+_QUOTED = re.compile(r"""(?<!\w)(?:"[^"]*(?<=\S)"|\u201c[^\u201d]*\u201d|['\u2018](?=\S).+?(?<=\S)['\u2019])(?!\w)""", re.S)
+
+
+def _at(toks: list, i: int, phrases_: tuple) -> bool:
+    """Does one of ``phrases_`` start at ``toks[i]``?"""
+    return any(tuple(toks[i:i + len(p)]) == p for p in phrases_)
+
+
+def _within(toks: list, phrases_: tuple) -> bool:
+    return any(_at(toks, i, phrases_) for i in range(len(toks)))
+
+
+def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
+    """Where the first-person promise subject ("I'll", "let me") standing directly in front of the note phrase at ``toks[k]`` starts, or
+    -1. Only an adverb of the closed list may stand between ("I'll just make a note"). "I'll add it and make a note" has no subject of
+    its own there and is not read: a known miss, the lenient side."""
+    n = lang.note_promise
+    while k and (toks[k - 1],) in n["adverbs"]:
+        k -= 1
+    # each subject at its FULL length ("i am going to" is four words)
+    return next((k - len(p) for p in n["subjects"] if k >= len(p) and tuple(toks[k - len(p):k]) == p), -1)
+
+
+def _in_quotes(text: str, i: int) -> bool:
+    """Is the word ``toks[i]`` inside a quoted span? Those are words Zoe reports or explains, not her own."""
+    return any(len(tokenize(text[:q.start()])) <= i < len(tokenize(text[:q.end()])) for q in _QUOTED.finditer(text))
+
+
+def _note_clauses(text: str, lang: "_Lang") -> list:
+    """The sentence's clause starts (word indexes): after a comma-like break, and after and / or / but / so / then."""
+    starts, i = {0}, 0
+    for part in _NOTE_CLAUSE_SPLIT.split(text):
+        starts.add(i)
+        for tok in tokenize(part):
+            i += 1
+            if (tok,) in lang.note_promise["joiners"]:
+                starts.add(i)
+    return sorted(starts)
+
+
+def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
+    """The SENTENCE's mood, decided once: ``offer`` when a clause up to the promise's subject (``start``) opens with a condition ("If
+    you want, ..."), ``deferred`` when the words straight after the phrase (past "of that") put the note itself off ("make a note of
+    that later", "make a note once you confirm") with no punctuation before them, else ``promise``. Anything further on belongs to what the note says ("a note to
+    tell Corvin and remind him WHEN he asks") or to another verb ("a note and then LATER explain it"), and defers nothing."""
+    n, toks = lang.note_promise, tokenize(text)
+    for c in (c for c in _note_clauses(text, lang) if c <= start):
+        while c < start and toks[c] in lang.discourse:
+            c += 1
+        if c < start and _at(toks, c, n["offers"]):
+            return "offer"
+    after = end + next((len(p) for p in n["objects"] if _at(toks, end, (p,))), 0)
+    i = 0
+    for part in _NOTE_CLAUSE_SPLIT.split(text)[:-1]:
+        i += len(tokenize(part))
+        if end <= i <= after:
+            return "promise"        # punctuation ends the note's own clause: "I'll make a note, later we can discuss it"
+    end = after
+    # "in twenty minutes" (``counted_deferrals``): "number" stands for up to three digits or one of the ``numbers`` words
+    counted = ["number" if (t.isdigit() and len(t) <= 3) or (t,) in n["numbers"] else t for t in toks[end:]]
+    return "deferred" if _at(toks, end, n["deferrals"]) or _at(counted, 0, n["counted_deferrals"]) else "promise"
+
+
+def _note_promise(text: str, lang: "_Lang") -> bool:
+    """Does this sentence promise a note? The phrase may sit anywhere in it (its first ``LEAD_TOKENS`` words, like every claim), right
+    behind a subject of its own (``_note_subject``); the sentence's mood must be ``promise``; and no negation stands before it in its subject's own
+    clause ("I don't think I'll make a note"). A negation in another clause changes nothing. A subject inside quotes is not Zoe's."""
+    if not lang.note_promise:
+        return False
+    toks = tokenize(text)
+    for k in range(min(len(toks), LEAD_TOKENS)):
+        size = next((len(p) for p in lang.note_promise["phrases"] if tuple(toks[k:k + len(p)]) == p), 0)
+        s = _note_subject(toks, k, lang) if size else -1
+        if s < 0 or _in_quotes(text, s):
+            continue
+        before = toks[max(c for c in _note_clauses(text, lang) if c <= s):s]
+        negations = tuple(tuple(b.split()) for b in lang.blockers if b not in lang.promise_blockers) + lang.note_promise["denials"]
+        if not _within(before, negations) and _note_mood(text, s, k + size, lang) == "promise":
+            return True
+    return False
+
+
+def _note_hold(toks: list, *, partial_tail: bool) -> bool:
+    """Do these words hold the note phrase with its first-person subject (``_note_subject``) - in full, or (``partial_tail``: more may
+    arrive) as a start the words END in? The hold so begins at "I'll make"; a "make" with no such subject never holds."""
+    for lang in _langs():
+        for p in (lang.note_promise or {}).get("phrases", ()):
+            for k in range(min(len(toks), LEAD_TOKENS)):
+                got = tuple(toks[k:k + len(p)])
+                if (got == p or (partial_tail and got == p[:len(got)])) and _note_subject(toks, k, lang) >= 0:
+                    return True
+    return False
 
 
 def standing_allowed(user_text: str) -> bool:
@@ -967,6 +1078,13 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
     tool has finished, and a tool that failed leaves no receipt (review, #2004). A receipt made inside ANOTHER concurrent turn
     of the same user does not count (``write_receipts``)."""
     kinds = _judged_kinds(claim)
+    if claim.note_promise:
+        # a promise is about NOW: a note saved earlier, which a recap question ("did you save that?") may lean on, never backs it
+        if not write_receipts.has(user_id, started, "note", turn=getattr(started, "turn", None)):
+            return False
+        kinds = tuple(k for k in kinds if k != "note")
+        if not kinds:
+            return True
     if is_recap_question(user_text):
         # "did you add milk?" asks about EARLIER turns: any of the user's recent writes, whichever turn made them.
         since = float(min(started, write_receipts.now() - RECAP_WINDOW_S))      # a plain float: no turn filter
@@ -1223,7 +1341,7 @@ def _could_become_claim(unit_so_far: str) -> bool:
         return True
     head = toks[:LEAD_TOKENS]
     return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
-               for lang in _langs() for t in head)
+               for lang in _langs() for t in head) or _note_hold(toks, partial_tail=True)
 
 
 def has_claim_token(text: str) -> bool:
@@ -1231,7 +1349,7 @@ def has_claim_token(text: str) -> bool:
     claim phrase)? Used to decide that a reply's first clause may leave early (``first_clause``): such a clause never does. Pure."""
     toks = tokenize(text or "")
     return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
-               for lang in _langs() for t in toks)
+               for lang in _langs() for t in toks) or _note_hold(toks, partial_tail=False)
 
 
 def _first_clause_head(unit: str) -> str:

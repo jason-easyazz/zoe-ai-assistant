@@ -489,8 +489,8 @@ def jason_signed_in_at_the_panel(monkeypatch):
     are not about WHO is enrolled use it; the identity tests in ``test_biometric_ownership_scope.py`` set their own."""
     import biometric_scope
 
-    async def _pin(_panel_id):
-        return "jason"
+    async def _pin(_panel_id, only_user=None):
+        return "jason" if only_user in (None, "jason") else None   # a keyed read matches only that member's row
 
     biometric_scope.reset_enrolment_grants()
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", _pin)

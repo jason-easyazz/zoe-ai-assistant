@@ -367,7 +367,8 @@ def test_the_voice_fallback_for_no_answer_says_not_saved():
     text = open(src, encoding="utf-8").read()
     assert '"I set that reminder."' not in text and '_rem_spoken["create_not_saved"]' in text
     after = text[text.index('_rem_spoken["create_not_saved"]'):][:400]      # the card stays durable, as on main
-    assert "_broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)" in after
+    assert ("_broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True, "
+            "deliver_to=_deliver_to)") in after
 
 
 def test_a_failed_correction_says_so_and_leaves_the_row(pick, monkeypatch):
@@ -567,11 +568,10 @@ def _run_settled_gate(chat, message, monkeypatch, gate=_SETTLED_GATE, flag_on=Fa
     reads, imports = [], []
     real_import = builtins.__import__
     monkeypatch.setattr(chat, "_typed_flag", lambda name, *a, **k: reads.append(name) or flag_on)
-    builtins.__import__ = lambda name, *a, **k: imports.append(name) or real_import(name, *a, **k)
-    try:
+    with monkeypatch.context() as m:
+        m.setattr(builtins, "__import__", lambda name, *a, **k: imports.append(name) or real_import(name, *a, **k))
+        imports.clear()                                   # only the gate's own imports count
         got = eval(gate, vars(chat), {"message_for_processing": message})  # noqa: S307 - the call sites' own expression
-    finally:
-        builtins.__import__ = real_import                # plain restore: monkeypatch.setattr itself imports
     return bool(got), reads, imports
 
 

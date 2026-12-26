@@ -53,7 +53,7 @@ async def _verified_here(uid: str, speaker_verified: Optional[bool], panel_id: s
         return True
     try:
         import biometric_scope
-        return bool(uid and panel_id) and await biometric_scope._fresh_panel_member(panel_id) == uid
+        return await biometric_scope.fresh_panel_sign_in_is(panel_id, uid)
     except Exception:  # noqa: BLE001
         return False
 

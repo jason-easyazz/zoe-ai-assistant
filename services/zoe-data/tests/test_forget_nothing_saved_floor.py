@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import os
 import pathlib
 import re
+import threading
+import time
 
 import pytest
 
@@ -218,6 +221,172 @@ def test_another_members_row_in_the_requesters_wing_is_never_read_by_the_floor(s
     assert [m.get("user_id") for m in seen] == [A], seen                      # A's row, and never B's
 
 
+# ── an older row with a blank owner: nothing is ruled out until the owner backfill is done (review of 50af4d69f) ─────────────────
+
+@pytest.fixture(autouse=True)
+def palace(tmp_path, monkeypatch) -> pathlib.Path:
+    """The data directory the backfill's marker helpers read: this test's own, empty (never the box's). v1 ran long ago."""
+    import zoe_agent
+
+    monkeypatch.setattr(zoe_agent, "_MEMPALACE_DATA", str(tmp_path))
+    (tmp_path / os.path.basename(zoe_agent._MIGRATION_DONE_FLAG)).write_text("v1")
+    return tmp_path
+
+
+def _completed_pass(palace: pathlib.Path) -> pathlib.Path:
+    """An earlier start's REAL v2 pass over an empty store: it writes the marker itself. Then a restart with the provenance answers off:
+    the chain is registered only, so the in-process bool stays False."""
+    import zoe_agent
+
+    class Empty:
+        def get(self, **_k):
+            return {"ids": [], "metadatas": []}
+    assert zoe_agent.backfill_owner_user_id(data_dir=str(palace), col=Empty(), member_ids=[A, B]) == 0
+    memory_service.mark_owner_backfill_done(False)
+
+    async def runner():
+        raise AssertionError("the floor started the backfill")
+    memory_service.set_owner_backfill_runner(runner)
+    return palace / zoe_agent._OWNER_BACKFILL_DONE
+
+
+def _backfill(monkeypatch, state: str) -> None:
+    """The one-time owner backfill in ``state``, through ``memory_service``'s own functions."""
+    async def running():
+        await asyncio.sleep(3600)
+
+    async def failing():
+        raise RuntimeError("the store went away")
+
+    def broken():
+        raise RuntimeError("no state")
+    memory_service.mark_owner_backfill_done(state == "done")
+    if state in ("running", "failed"):
+        memory_service.set_owner_backfill_runner(running if state == "running" else failing)
+    if state == "failed":
+        assert asyncio.run(memory_service.await_owner_backfill()) is False      # it ran and failed: now backing off
+    if state == "error":
+        monkeypatch.setattr(memory_service, "owner_backfill_done", broken)
+
+
+def _seed_legacy(svc) -> None:
+    """A row from before owners were stored: A's by its wing alone, naming the lead, and far from the asked words in recall."""
+    _seed(svc, "r-legacy", BEES, dist=FAR)
+    svc._col.rows["r-legacy"][1]["user_id"] = ""
+
+
+_ASKS = [ASK, "forget what I told you about the kayak fund"]
+
+
+@pytest.mark.parametrize("ask", _ASKS, ids=["entity", "topic"])
+@pytest.mark.parametrize("state", ["running", "failed", "unknown", "error"])
+def test_until_the_owner_backfill_is_done_it_says_it_could_not_check(svc, monkeypatch, state, ask):
+    _seed_legacy(svc)
+    _backfill(monkeypatch, state)
+    reply = _say(ask)
+    assert reply.startswith(forget_topic.RECALL_UNREADABLE) and "anything saved" not in reply, reply
+    assert _quotes_nothing(reply) and _status(svc, "r-legacy") == "approved"
+
+
+def test_not_done_also_comes_before_cannot_tell(svc, monkeypatch):
+    _seed(svc, "r-bees", BEES, dist=FAR)                                       # A's own, owned row names the lead
+    _backfill(monkeypatch, "unknown")
+    assert _say(ASK).startswith(forget_topic.RECALL_UNREADABLE)
+    _backfill(monkeypatch, "done")
+    assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
+
+
+@pytest.mark.parametrize("ask,nothing", list(zip(_ASKS, [ENTITY_NOTHING, TOPIC_NOTHING])), ids=["entity", "topic"])
+def test_once_it_is_done_nothing_saved_is_said_as_before(svc, monkeypatch, ask, nothing):
+    _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
+    _backfill(monkeypatch, "done")
+    assert _say(ask).startswith(nothing)
+
+
+@pytest.mark.parametrize("ask", _ASKS, ids=["entity", "topic"])
+def test_the_floor_never_starts_or_waits_for_the_backfill(svc, ask):
+    """The backfill is a WRITER that start-up only registers while the provenance answers are off: a reply must not switch it on."""
+    called = []
+
+    async def runner():
+        called.append(1)
+        return True
+    _seed_legacy(svc)
+    memory_service.mark_owner_backfill_done(False)
+    memory_service.set_owner_backfill_runner(runner)
+    assert _say(ask).startswith(forget_topic.RECALL_UNREADABLE)
+    assert called == [] and memory_service._OWNER_BACKFILL_TASK is None and not memory_service.owner_backfill_done()
+    assert asyncio.run(memory_service.await_owner_backfill()) and called == [1]     # the control: that runner was there to be started
+
+
+@pytest.mark.parametrize("ask,nothing", list(zip(_ASKS, [ENTITY_NOTHING, TOPIC_NOTHING])), ids=["entity", "topic"])
+def test_flag_off_with_a_current_marker_says_nothing_saved_as_on_main(svc, palace, ask, nothing):
+    _seed(svc, "r-job", "Pellam works at the library", dist=FAR)
+    assert _completed_pass(palace).is_file()
+    assert _say(ask).startswith(nothing)
+    assert not memory_service.owner_backfill_done() and memory_service._OWNER_BACKFILL_TASK is None      # read, never started
+
+
+def test_flag_off_with_a_current_marker_still_cannot_tell_when_a_row_names_it(svc, palace):
+    _seed(svc, "r-bees", BEES, dist=FAR)
+    _completed_pass(palace)
+    assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
+
+
+@pytest.mark.parametrize("ask", _ASKS, ids=["entity", "topic"])
+@pytest.mark.parametrize("how", ["missing", "v1-ran-since", "v1-flag-gone", "no-member-ids", "check-raises", "unreadable"])
+def test_flag_off_without_a_marker_it_can_trust_says_it_could_not_check(svc, palace, monkeypatch, how, ask):
+    import zoe_agent
+
+    _seed_legacy(svc)
+    marker = _completed_pass(palace)
+    v1 = palace / os.path.basename(zoe_agent._MIGRATION_DONE_FLAG)
+    if how == "missing":
+        marker.unlink()
+    elif how == "v1-ran-since":                 # v1 re-tagged rows after the pass: they may have no owner
+        v1.write_text("v1 ran again")
+    elif how == "v1-flag-gone":
+        v1.unlink()
+    elif how == "no-member-ids":                # a marker from before the pass knew the member ids: the chain would run again
+        marker.write_text("".join(ln for ln in marker.read_text().splitlines(True) if ln.strip() != zoe_agent._OWNER_CANON_LINE))
+    elif how == "check-raises":
+        def broken(*_a, **_k):
+            raise RuntimeError("no answer")
+        monkeypatch.setattr(zoe_agent, "owner_backfill_marker_stale", broken)
+    else:
+        marker.unlink()
+        marker.mkdir()                          # opening it fails
+    assert _say(ask).startswith(forget_topic.RECALL_UNREADABLE)
+    assert _status(svc, "r-legacy") == "approved" and memory_service._OWNER_BACKFILL_TASK is None
+
+
+def _backfill_refs(source: str) -> set:
+    """Every ``*owner_backfill*`` / ``*backfill_owner*`` name the module uses in any way (a name, an attribute, an import, a ``getattr`` string). Pure."""
+    tree = ast.parse(source)
+    docs = _docstrings(tree)
+    used = {getattr(n, "id", None) or getattr(n, "attr", None) or (n.name if isinstance(n, ast.alias) else None)
+            or (n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.isidentifier() and id(n) not in docs else None)
+            for n in ast.walk(tree)}
+    return {u for u in used if u and ("owner_backfill" in u.lower() or "backfill_owner" in u.lower())}
+
+
+def test_the_forget_module_only_reads_the_backfill_state():
+    src = (_HERE / "forget_topic.py").read_text()
+    assert _backfill_refs(src) == {"owner_backfill_done", "owner_backfill_marker_current"}
+    for planted in ("_ms.start_owner_backfill()", "from memory_service import await_owner_backfill", "getattr(_ms, 'start_owner_backfill')()",
+                    "zoe_agent.backfill_owner_user_id()"):
+        assert len(_backfill_refs(src + "\n" + planted)) == 3, planted
+
+
+def test_the_check_itself_reads_no_row(svc, monkeypatch):
+    """Not done: the floor reads nothing at all, by owner or by wing, so no other member's row can be seen by the check."""
+    _seed(svc, "r-b-in-a-wing", BEES, owner=B, wing=A, dist=FAR)
+    _backfill(monkeypatch, "unknown")
+    seen = _spy_reads(svc, monkeypatch)
+    assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.RECALL_UNREADABLE
+    assert seen == []
+
+
 # ── the forget ledger is read whether or not anything matches (review of 40054556b) ───────────────────────────────────────────────
 
 @pytest.mark.parametrize("topic", ["all of the things", "the kayak fund"], ids=["empty-lead", "unmatched-lead"])
@@ -246,6 +415,95 @@ def test_the_members_own_pending_row_is_read_by_the_floor(svc, monkeypatch):
     seen = _spy_reads(svc, monkeypatch)
     assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.CANT_TELL_REPLY
     assert any(m.get("user_id") == A for m in seen)
+
+
+# ── the forgotten-row check runs off the event loop and stops at the first survivor (review of 3bcab2162) ─────────────────────────
+
+FILLER = "the shed roof and the long hedge by the lane near the old mill were painted green in spring and looked after all summer "
+#: names the lead, about 400 characters, and names Marlo, who is forgotten
+GONE = "User's neighbour Orlith keeps bees with Marlo; " + FILLER * 3
+KEPT = "User's neighbour Orlith keeps bees; " + FILLER * 3
+
+
+def _forget_marlo(monkeypatch) -> None:
+    _ledger(monkeypatch)
+    asyncio.run(memory_forgotten.add(A, "Marlo"))
+
+
+def _refs(texts) -> list:
+    return [memory_service.MemoryRef(id=f"r{i}", text=t, metadata={"user_id": A, "status": "approved"}) for i, t in enumerate(texts)]
+
+
+def test_five_hundred_long_rows_never_hold_the_event_loop(svc, monkeypatch):
+    """The voice path shares the loop. The worst case: every row names the lead and none survives, so all 500 are checked. The bound is
+    0.3 s: about a quarter of the 1.27 s measured before the fix, and far above the few milliseconds a worker thread's turns with the
+    interpreter lock cost, so a loaded CI box does not trip it. The thread check below is the exact half."""
+    _forget_marlo(monkeypatch)
+    for i in range(500):
+        _seed(svc, f"r-{i:03d}", GONE, dist=FAR)
+    where, real = set(), memory_forgotten.spans_in
+    monkeypatch.setattr(memory_forgotten, "spans_in", lambda *a, **k: (where.add(threading.get_ident()), real(*a, **k))[1])
+
+    async def go():
+        gaps, stop, loop_thread = [], False, threading.get_ident()
+
+        async def tick():
+            last = time.perf_counter()
+            while not stop:
+                await asyncio.sleep(0.002)
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
+        probe = asyncio.create_task(tick())
+        await asyncio.sleep(0.02)
+        said = await forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")
+        stop = True
+        await probe
+        return said, max(gaps), loop_thread
+    said, lag, loop_thread = asyncio.run(go())
+    print(f"loop lag {lag * 1000:.0f} ms")
+    assert said == ""                                                         # all 500 name somebody forgotten
+    assert where and loop_thread not in where
+    assert lag < 0.3, lag
+
+
+@pytest.mark.parametrize("texts", [[KEPT] + [GONE] * 49, [GONE] * 49 + [KEPT], [GONE] * 20 + [KEPT] + [GONE] * 20, [GONE] * 50, [KEPT], []],
+                         ids=["first", "last", "next-chunk", "none", "one", "empty"])
+@pytest.mark.parametrize("wall", ["ledger", "tombstone", "neither"])
+def test_the_quick_answer_equals_the_full_filter(svc, monkeypatch, wall, texts):
+    import memory_tombstones
+    import provenance_answers as pa
+
+    memory_tombstones.clear_all(A)
+    if wall == "ledger":
+        _forget_marlo(monkeypatch)
+    elif wall == "tombstone":
+        memory_tombstones.add(A, "Marlo")
+    rows = _refs(texts)
+    full = asyncio.run(pa._drop_forgotten(A, rows, pa._row_words))
+    assert asyncio.run(pa.any_unforgotten(A, rows, pa._row_words)) is bool(full)
+    assert len(full) == (len(texts) if wall == "neither" else texts.count(KEPT))         # the filter did bite
+    memory_tombstones.clear_all(A)
+
+
+def test_it_stops_at_the_first_survivor(svc, monkeypatch):
+    import provenance_answers as pa
+
+    _forget_marlo(monkeypatch)
+    looked = []
+    assert asyncio.run(pa.any_unforgotten(A, _refs([GONE, KEPT] + [GONE] * 100), lambda r: (looked.append(r.id), r.text)[1]))
+    assert looked == ["r0", "r1"]
+
+
+def test_an_error_in_the_thread_is_never_nothing_saved(svc, monkeypatch):
+    _forget_marlo(monkeypatch)
+    _seed(svc, "r-gone", GONE, dist=FAR)
+    assert _say(ASK).startswith(ENTITY_NOTHING)                                # the control: a healthy check rules the row out
+
+    def broken(*_a, **_k):
+        raise RuntimeError("no match today")
+    monkeypatch.setattr(memory_forgotten, "spans_in", broken)
+    assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.RECALL_UNREADABLE
 
 
 # ── something this request already removed is never "nothing removed" ─────────────────────────────────────────────────────────────

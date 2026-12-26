@@ -1079,7 +1079,22 @@ def _turns_naming(user_id: str, lead: str) -> list:
 
 async def _floor_rows(svc: Any, user_id: str) -> list:
     """Every row OWNED by the member (``user_id`` in the query: ``MemoryService.list_own_by_status_strict``, never another member's
-    row in their wing) in each of ``_FLOOR_STATUSES``: ONE store read per status. RAISES when any of them cannot be read."""
+    row in their wing) in each of ``_FLOOR_STATUSES``: ONE store read per status. RAISES when any of them cannot be read.
+
+    An OLDER row may still have a blank owner, which that query cannot see, until the one-time owner backfill has given it one. So it
+    must be known to have completed (a full scan found no such row): this process saw it (``memory_service.owner_backfill_done``), or
+    its done-marker on disk is current (``zoe_agent.owner_backfill_marker_current``: with the provenance answers off no process looks).
+    Neither - running, failed, stale, unknown - RAISES. This only READS: the backfill writes rows, so it is never started or waited
+    for from here (start-up decides that, by flag)."""
+    import memory_service as _ms
+
+    def marker_current() -> bool:       # a file read (and maybe a first import): off the loop
+        import zoe_agent
+
+        return zoe_agent.owner_backfill_marker_current()
+
+    if not _ms.owner_backfill_done() and not await asyncio.to_thread(marker_current):
+        raise RuntimeError("the one-time owner backfill has not finished, so an older row could be missed")
     out: list = []
     for status in _FLOOR_STATUSES:
         out.extend(await svc.list_own_by_status_strict(user_id=user_id, status=status, include_expired=True))
@@ -1111,11 +1126,11 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: in
         if not lead:
             return ""
         named = await _spend(None, len(rows), rows_naming, user_id, lead, list(rows))
-        if named and await pa._drop_forgotten(user_id, named, pa._row_words):
+        if named and await pa.any_unforgotten(user_id, named, pa._row_words):      # off the loop: a member may have hundreds
             logger.info("forget_topic: user=%s nothing_matched lead_named=%d", user_id, len(named))
             return CANT_TELL_REPLY
         turns = _turns_naming(user_id, lead)
-        if turns and await pa._drop_forgotten(user_id, turns, lambda t: t.text):
+        if turns and await pa.any_unforgotten(user_id, turns, lambda t: t.text):
             logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
             return CANT_TELL_REPLY
     except Exception as exc:  # noqa: BLE001 - never "nothing saved" on a check that did not happen

@@ -306,7 +306,8 @@ class VoicePrincipal:
     ``member``: an accepted voice claim (the speaker gate verified it this turn), the replay after a correct PIN this turn, or the
     caller's own signed-in member session; ``None`` otherwise. Never the panel's PIN sign-in, its binding or last member: those say
     who is signed in at the panel, not who is speaking. A voice the gate REJECTED, and a named guest, are ``None`` whatever the
-    panel session says. ``how``: ``voice_claim`` | ``pin_replay`` | ``own_session`` | ``none``."""
+    panel session says. ``how``: ``voice_claim`` | ``pin_replay`` | ``own_session`` | ``none`` | ``pin_session`` (only from
+    ``_settle_voice_principal``: a refused voice whose own fresh PIN sign-in at this panel is the proof)."""
 
     __slots__ = ("member", "how")
 
@@ -326,12 +327,46 @@ class VoicePrincipal:
         return cls(own, how)
 
 
+    @property
+    def proven(self) -> bool:
+        """The turn's own voice / replay / session names this member (not a member reached only through a PIN sign-in)."""
+        return bool(self.member) and self.how in ("voice_claim", "pin_replay", "own_session")
+
+
+def _settle_voice_principal(principal: "VoicePrincipal", decision: Any, *, model_ok: bool,
+                            own_pin: Optional[str]) -> "VoicePrincipal":
+    """THE one place the voice session may NARROW the turn's principal; the result is used by scope AND attribution alike.
+
+    The voice session's model gate is what makes a voice count as a password. A recognised speaker whose voice the session
+    REFUSED (its model gate unmet - ``model_ok`` False - or ``decision.scope_user`` not them) is not recognised this turn: the turn then follows the speaker's OWN fresh PIN
+    sign-in at this panel (``own_pin``: read keyed by them, so it is they or None - their PIN is their proof, exactly as for a
+    voice Zoe cannot place), else it is a guest turn - never the panel's PIN holder (Zoe has a signal that the voice is not
+    theirs) and never the speaker. No principal, no decision (flag off / not a panel device) or a lock phrase (answered and
+    stopped): unchanged."""
+    if not principal.member or decision is None or getattr(decision, "lock", False):
+        return principal
+    if model_ok and getattr(decision, "scope_user", None) == principal.member:
+        return principal
+    if own_pin and own_pin == principal.member:
+        return VoicePrincipal(own_pin, "pin_session")
+    return VoicePrincipal(None, "none")
+
+
+def _voice_mailbox(deliver_to: Optional[str]) -> str:
+    """Whose ``ui_actions`` mailbox a voice turn's panel delivery is filed under: the turn's OWN settled identity (``deliver_to``,
+    the member scope and attribution share - ``voice_command`` passes it to every delivery), else ``guest`` (the panel as a device,
+    nobody's). Never looked up from the panel's sign-in: a recognised child at a parent's signed-in panel must not have their
+    words and results filed under the parent. The panel's poll serves a voice delivery to that panel's screen whoever it is
+    filed under (``ui_orchestrator.enqueue_ui_action(voice_panel_delivery=True)``)."""
+    return _real_user_or_none(deliver_to) or "guest"
+
+
 async def _voice_turn_conversation(session_id: str, explicit: str, principal: "VoicePrincipal", panel_id: str):
     """The voice turn's verified conversation handle (see the call site). Never raises: a refusal falls back to the room. A
     client-supplied id is considered only for a speaker THIS turn's voice proves (``principal``), never for an identity the turn
     borrowed from the panel's sign-in."""
     if explicit and session_id == explicit:
-        if principal.member:
+        if principal.proven:
             try:
                 from routers.chat import _ensure_user_and_chat_session
 
@@ -1470,6 +1505,8 @@ async def _broadcast_weather_ui(
     panel_id: str,
     summary: str = "Fetching weather...",
     turn_key: Optional[str] = None,
+    *,
+    deliver_to: Optional[str],
 ) -> None:
     """Mirror chat weather navigation on voice path with durable delivery."""
     if _skybridge_only():
@@ -1505,22 +1542,13 @@ async def _broadcast_weather_ui(
         from database import get_db as _get_db
         from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
         async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
+            _panel_user_id = _voice_mailbox(deliver_to)   # the turn's own settled identity - never a panel lookup
             nav_key = f"voice_weather_nav_{panel_id}_{delivery_key}"
             card_key = f"voice_weather_card_{panel_id}_{delivery_key}"
             async with _db.transaction():
                 await _enqueue_ui_action(
                     _db,
+                    voice_panel_delivery=True,
                     user_id=_panel_user_id,
                     panel_id=panel_id,
                     action_type="panel_navigate",
@@ -1532,6 +1560,7 @@ async def _broadcast_weather_ui(
                 )
                 await _enqueue_ui_action(
                     _db,
+                    voice_panel_delivery=True,
                     user_id=_panel_user_id,
                     panel_id=panel_id,
                     action_type="show_card",
@@ -1541,28 +1570,27 @@ async def _broadcast_weather_ui(
                     commit=False,
                     broadcast=False,
                 )
+                import ui_orchestrator as _uio_sup
+
+                # "newest wins" within ONE owner only: this delivery supersedes the same mailbox's older voice rows on this
+                # panel, never another person's (the screen's choice among several people's cards is made at serve time)
                 _cur = await _db.execute(
                     """SELECT id, action_type, payload, idempotency_key
                        FROM ui_actions
-                       WHERE panel_id = ?
+                       WHERE user_id = ? AND panel_id = ?
                          AND requested_by = 'voice'
                          AND status IN ('queued', 'running')""",
-                    (panel_id,),
+                    (_panel_user_id, panel_id),
                 )
                 _rows = await _cur.fetchall()
                 _superseded_at = datetime.now(timezone.utc).isoformat()
                 for _row in _rows:
                     if not _should_supersede_voice_weather_action(_row, nav_key, card_key):
                         continue
-                    await _db.execute(
-                        """UPDATE ui_actions
-                           SET status = 'skipped',
-                               error_code = 'superseded',
-                               error_message = 'Superseded by newer voice weather request',
-                               updated_at = ?
-                           WHERE id = ?""",
-                        (_superseded_at, _row["id"]),
-                    )
+                    await _uio_sup.update_ui_actions(
+                        _db, "status = 'skipped', error_code = 'superseded', "
+                             "error_message = 'Superseded by newer voice weather request', updated_at = ?",
+                        (_superseded_at,), owner=_panel_user_id, row_id=_row["id"])
             try:
                 from push import broadcaster
                 await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": nav_action})
@@ -1577,27 +1605,19 @@ async def _broadcast_weather_ui(
         )
 
 
-async def _queue_scoped_write_ui(panel_id: str, prefix: str, delivery_key: str, nav_action: dict, card_action: dict) -> None:
+async def _queue_scoped_write_ui(panel_id: str, prefix: str, delivery_key: str, nav_action: dict, card_action: dict, *,
+                                 deliver_to: Optional[str]) -> None:
     """The durable per-panel queue, for a scoped WRITE only (a reminder or event just made): its navigation and confirmation
     card wait for the panel's next poll when no push subscriber is connected. A read-out never comes here."""
     try:
         from database import get_db as _get_db
         from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
         async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
+            _panel_user_id = _voice_mailbox(deliver_to)   # the turn's own settled identity - never a panel lookup
             for _kind, _action in (("nav", nav_action), ("card", card_action)):
                 await _enqueue_ui_action(
                     _db,
+                    voice_panel_delivery=True,
                     user_id=_panel_user_id,
                     panel_id=panel_id,
                     action_type=_action["action_type"],
@@ -1615,6 +1635,8 @@ async def _broadcast_calendar_ui(
     summary: str = "Opening your calendar...",
     turn_key: Optional[str] = None,
     durable: bool = False,
+    *,
+    deliver_to: Optional[str],
 ) -> None:
     """Mirror calendar intents on the voice path. A scoped read-out goes to this panel's own channel only, never the durable
     queue; ``durable=True`` (a WRITE: an event just made) also queues it for the panel's poll, as before."""
@@ -1653,7 +1675,7 @@ async def _broadcast_calendar_ui(
     except Exception as exc:
         logger.debug("voice calendar ui broadcast failed (non-fatal): %s", exc)
     if durable:
-        await _queue_scoped_write_ui(panel_id, "voice_calendar", delivery_key, nav_action, card_action)
+        await _queue_scoped_write_ui(panel_id, "voice_calendar", delivery_key, nav_action, card_action, deliver_to=deliver_to)
 
 
 # A pushed voice navigate is written `success` + this note the moment it is BROADCAST (delivery, not execution). The
@@ -1688,7 +1710,7 @@ def _nav_row_age_s(updated_at: Any) -> Optional[float]:
         return None
 
 
-async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str) -> bool:
+async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str, mailbox: Optional[str] = None) -> bool:
     """Say ONCE when this panel's previous voice navigate was delivered and the page never acknowledged it.
 
     Runs after the current navigate has been sent, so it costs the panel nothing. A page that has stopped
@@ -1698,16 +1720,20 @@ async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str
     reported once; a late ack still overwrites it. Never raises.
     """
     try:
+        import ui_orchestrator as _uio_nav
+
+        # only the delivery's OWN mailbox's earlier navigates on this panel: never another person's row
+        _owner = _voice_mailbox(mailbox)
         cur = await db.execute(
             """SELECT id, status, error_message, updated_at
                FROM ui_actions
-               WHERE panel_id = ?
+               WHERE user_id = ? AND panel_id = ?
                  AND requested_by = 'voice'
                  AND action_type = 'panel_navigate'
                  AND id != ?
                ORDER BY created_at DESC
                LIMIT 5""",
-            (panel_id, current_action_id),
+            (_owner, panel_id, current_action_id),
         )
         # The newest earlier navigate that is still only "delivered" AND past the grace: one still inside the grace is
         # skipped, not forgotten (a later turn looks again), and an older stuck one behind it is still found.
@@ -1725,13 +1751,10 @@ async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str
             return False
         # Conditional: an ack that lands between the read above and this write must win, so the stamp applies only while
         # the row still carries the delivered note.
-        upd = await db.execute(
-            """UPDATE ui_actions
-               SET error_code = 'delivered_unacked',
-                   error_message = 'Delivered over panel push; the page never acknowledged it'
-               WHERE id = ? AND status = 'success' AND error_message = ?""",
-            (row["id"], _NAV_DELIVERED_NOTE),
-        )
+        upd = await _uio_nav.update_ui_actions(
+            db, "error_code = 'delivered_unacked', error_message = 'Delivered over panel push; the page never acknowledged it'",
+            owner=_owner, row_id=row["id"], where_sql="status = 'success' AND error_message = ?",
+            where_params=(_NAV_DELIVERED_NOTE,))
         if int(getattr(upd, "rowcount", 1) or 0) == 0:
             return False
         logger.warning("PANEL_NAV_UNACKED panel=%s age_s=%d", panel_id, -1 if age is None else int(age))
@@ -1748,6 +1771,7 @@ async def _broadcast_skybridge_ui(
     *,
     utterance: str = "",
     turn_key: Optional[str] = None,
+    deliver_to: Optional[str],
 ) -> None:
     """Display a Skybridge result on the touch panel without routing to a domain page."""
     if not skybridge_result or not skybridge_result.get("handled"):
@@ -1783,19 +1807,10 @@ async def _broadcast_skybridge_ui(
         from push import broadcaster
         from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
         async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
+            _panel_user_id = _voice_mailbox(deliver_to)   # the turn's own settled identity - never a panel lookup
             nav_message = await _enqueue_ui_action(
                 _db,
+                voice_panel_delivery=True,
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="panel_navigate",
@@ -1807,6 +1822,7 @@ async def _broadcast_skybridge_ui(
             )
             card_message = await _enqueue_ui_action(
                 _db,
+                voice_panel_delivery=True,
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="show_card",
@@ -1819,29 +1835,27 @@ async def _broadcast_skybridge_ui(
             nav_key = f"voice_skybridge_nav_{panel_id}_{delivery_key}"
             card_key = f"voice_skybridge_card_{panel_id}_{delivery_key}"
             try:
+                import ui_orchestrator as _uio_sup
+
+                # "newest wins" within ONE owner only: this delivery supersedes the same mailbox's older voice rows on this
+                # panel, never another person's (the screen's choice among several people's cards is made at serve time)
                 _cur = await _db.execute(
                     """SELECT id, action_type, payload, idempotency_key
                        FROM ui_actions
-                       WHERE panel_id = ?
-                         AND user_id = ?
+                       WHERE user_id = ? AND panel_id = ?
                          AND requested_by = 'voice'
                          AND status IN ('queued', 'running')""",
-                    (panel_id, _panel_user_id),
+                    (_panel_user_id, panel_id),
                 )
                 _rows = await _cur.fetchall()
                 _superseded_at = datetime.now(timezone.utc).isoformat()
                 for _row in _rows:
                     if not _should_supersede_voice_skybridge_action(_row, nav_key, card_key):
                         continue
-                    await _db.execute(
-                        """UPDATE ui_actions
-                           SET status = 'skipped',
-                               error_code = 'superseded',
-                               error_message = 'Superseded by newer Skybridge voice request',
-                               updated_at = ?
-                           WHERE id = ?""",
-                        (_superseded_at, _row["id"]),
-                    )
+                    await _uio_sup.update_ui_actions(
+                        _db, "status = 'skipped', error_code = 'superseded', "
+                             "error_message = 'Superseded by newer Skybridge voice request', updated_at = ?",
+                        (_superseded_at,), owner=_panel_user_id, row_id=_row["id"])
             except Exception as _sup_exc:
                 logger.warning(
                     "voice skybridge stale ui_actions supersede UPDATE failed for panel=%s user=%s — old queued actions may replay (non-fatal): %s",
@@ -1859,18 +1873,14 @@ async def _broadcast_skybridge_ui(
             if nav_delivered:
                 # Only while the page has not answered: a fast ack that lands while the broadcast is still going out
                 # has already written the row, and this delivery note must not overwrite it.
-                await _db.execute(
-                    """UPDATE ui_actions
-                       SET status = 'success',
-                           error_code = NULL,
-                           error_message = ?,
-                           updated_at = NOW(),
-                           acked_at = NOW()
-                       WHERE id = ? AND acked_at IS NULL""",
-                    (_NAV_DELIVERED_NOTE, nav_message["action_id"]),
-                )
+                import ui_orchestrator as _uio_note
+
+                await _uio_note.update_ui_actions(
+                    _db, "status = 'success', error_code = NULL, error_message = ?, updated_at = NOW(), acked_at = NOW()",
+                    (_NAV_DELIVERED_NOTE,), owner=_panel_user_id, row_id=nav_message["action_id"],
+                    where_sql="acked_at IS NULL")
                 await _db.commit()
-                await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]))
+                await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]), _panel_user_id)
             break
     except Exception as exc:
         logger.warning(
@@ -1970,6 +1980,8 @@ async def _broadcast_action_form_panel(
     title: str = "",
     turn_key: Optional[str] = None,
     owner_user_id: Optional[str] = None,
+    *,
+    deliver_to: Optional[str],
 ) -> None:
     """Broadcast a panel_show_action_form event so the touch overlay opens.
 
@@ -2002,19 +2014,10 @@ async def _broadcast_action_form_panel(
         from database import get_db as _get_db
         from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
         async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
+            _panel_user_id = _voice_mailbox(deliver_to)   # the turn's own settled identity - never a panel lookup
             await _enqueue_ui_action(
                 _db,
+                voice_panel_delivery=True,
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="panel_show_action_form",
@@ -2032,6 +2035,8 @@ async def _broadcast_reminder_ui(
     summary: str,
     turn_key: Optional[str] = None,
     durable: bool = False,
+    *,
+    deliver_to: Optional[str],
 ) -> None:
     """Like the calendar one: a scoped read-out goes to this panel's own channel only; ``durable=True`` (a reminder just made
     or cancelled) also queues it for the panel's poll."""
@@ -2070,7 +2075,7 @@ async def _broadcast_reminder_ui(
     except Exception as exc:
         logger.debug("voice reminder ui broadcast failed (non-fatal): %s", exc)
     if durable:
-        await _queue_scoped_write_ui(panel_id, "voice_reminder", delivery_key, nav_action, card_action)
+        await _queue_scoped_write_ui(panel_id, "voice_reminder", delivery_key, nav_action, card_action, deliver_to=deliver_to)
 
 
 def _screens_nav_param(domain: str) -> str:
@@ -2084,7 +2089,8 @@ def _screens_nav_param(domain: str) -> str:
         return ""
 
 
-async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[str] = None) -> bool:
+async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[str] = None,
+                                deliver_to: Optional[str]) -> bool:
     """"Show me my contacts" OPENS the Contacts screen (owner decision 2026-11-29; ``docs/knowledge/voice-unlocks-screens.md``).
 
     Flag-dark with the screens grant (``ZOE_VOICE_SESSION_SCREENS``): off = nothing is sent, the turn is today's. Only for the
@@ -2109,7 +2115,8 @@ async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[
         async for _db in _get_db():
             await _enqueue_ui_action(
                 _db,
-                user_id="family-admin",
+                voice_panel_delivery=True,
+                user_id=_voice_mailbox(deliver_to),
                 panel_id=panel_id,
                 action_type="panel_navigate",
                 payload={"url": "/touch/home.html?domain=people&screens=1", "label": "Opening contacts", "panel_id": panel_id},
@@ -2123,7 +2130,7 @@ async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[
         return False
 
 
-async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str) -> bool:
+async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str, *, deliver_to: Optional[str]) -> bool:
     """Request panel auth UI via both websocket broadcast and durable queue."""
     if not challenge_id:
         return False
@@ -2153,19 +2160,10 @@ async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str) -> boo
         from database import get_db as _get_db
         from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
         async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
+            _panel_user_id = _voice_mailbox(deliver_to)   # the turn's own settled identity - never a panel lookup
             await _enqueue_ui_action(
                 _db,
+                voice_panel_delivery=True,
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="panel_request_auth",
@@ -2188,6 +2186,7 @@ async def _request_voice_identity_challenge(
     caller: dict | None,
     reason: str = "Voice command needs identity. Enter your PIN to continue.",
     step_up: bool = False,
+    deliver_to: Optional[str],
 ) -> dict:
     """Hold a voice turn and ask the touch panel to identify the speaker.
 
@@ -2258,6 +2257,7 @@ async def _request_voice_identity_challenge(
         panel_id=panel_id,
         challenge_id=_challenge_id,
         reason=reason,
+        deliver_to=deliver_to,
     )
     if not _requested:
         logger.warning(
@@ -2305,7 +2305,7 @@ def _turn_own_identity(caller: Optional[dict], identified_user_id=None) -> Optio
     return None
 
 
-async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None) -> Optional[str]:
+async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None, *, only_user: Optional[str] = None) -> Optional[str]:
     """THE panel half of the voice fresh-identity rule (#2026): the member of a FRESH PIN
     panel session on ``panel_id`` (``_resolve_recent_panel_session_user``: the panel
     idle-logout window is the expiry authority - never add a second TTL), else None.
@@ -2317,13 +2317,16 @@ async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None) -> Option
     None). Reads on a DEDICATED pooled connection (P-F8: the request ``db`` may be in use
     concurrently on the streaming path); ``fallback_db`` is tried only when that
     connection cannot be acquired. Fails closed: any error is None, i.e. guest.
+
+    ``only_user``: ask only whether the panel's fresh sign-in is THAT member's own (the query is keyed by them, so another
+    member's sign-in is never read) - for a turn whose own voice already names its speaker.
     """
     if not panel_id:
         return None
     try:
         from db_pool import get_db_ctx as _get_db_ctx
         async with _get_db_ctx() as _conn:
-            return _real_user_or_none(await _resolve_recent_panel_session_user(panel_id, _conn))
+            return _real_user_or_none(await _recent_panel_session_user(panel_id, _conn, only_user))
     except Exception:
         if fallback_db is None:
             return None
@@ -2332,7 +2335,7 @@ async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None) -> Option
         # query just fails -> None. Never a WRONG attribution either way.
         logger.warning("voice identity: dedicated conn unavailable for panel=%s; trying request db", panel_id)
         try:
-            return _real_user_or_none(await _resolve_recent_panel_session_user(panel_id, fallback_db))
+            return _real_user_or_none(await _recent_panel_session_user(panel_id, fallback_db, only_user))
         except Exception:
             return None
 
@@ -2439,20 +2442,28 @@ async def _set_panel_idle_logout_s(seconds: int, updated_by: str = "panel-settin
     return seconds
 
 
-async def _resolve_recent_panel_session_user(panel_id: str, db) -> Optional[str]:
+def _recent_panel_session_user(panel_id: str, db, only_user: Optional[str]):
+    """The unkeyed read is called exactly as it always was; ``only_user`` is passed only for a keyed one."""
+    if only_user:
+        return _resolve_recent_panel_session_user(panel_id, db, only_user=only_user)
+    return _resolve_recent_panel_session_user(panel_id, db)
+
+
+async def _resolve_recent_panel_session_user(panel_id: str, db, *, only_user: Optional[str] = None) -> Optional[str]:
     """
     Resolve panel user only when the panel session heartbeat is fresh enough
-    to be considered actively authenticated.
+    to be considered actively authenticated. ``only_user``: the row is read only if it is THAT member's (keyed in the query).
     """
     trust_window_s = await _panel_idle_logout_s()
     if trust_window_s <= 0:
         return None
     try:
-        cur = await db.execute(
-            "SELECT user_id, last_seen_at FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-            (panel_id,),
-        )
-        row = await cur.fetchone()
+        import panel_sessions as _panel_sessions
+
+        if only_user:
+            row = await _panel_sessions.own_row(db, panel_id, only_user)
+        else:
+            row = await _panel_sessions.unplaced_fallback_row(db, panel_id)
         if not row or not row["user_id"] or not row["last_seen_at"]:
             return None
 
@@ -4224,6 +4235,7 @@ async def voice_command(
 
     _by_claim = False
     _voice_member: Optional[str] = None      # the member the speaker gate matched THIS turn (composed-card viewer check)
+    _unproven_member: Optional[str] = None   # a claim the voice session's model gate refused: NOT recognised (see below)
     if not identified_user_id:
         # Panels that match speaker profiles locally send a claim + score; the
         # threshold decision stays server-side so a panel can never lower it,
@@ -4236,6 +4248,16 @@ async def voice_command(
             _voice_member = _claimed
             _by_claim = True
         _speaker_verified = _speaker_verdict(payload, caller, identified_by_claim=_by_claim)
+        # THE SETTLE POINT for a claim, before anything records who spoke (the clip label, the named-guest and voice-learning
+        # observations, the text-log tag, the restraint verdict, and everything after): with ZOE_VOICE_SESSION on, the voice
+        # session's model gate is what makes a voice count as a password. A claim it refuses is NOT recognised for this turn -
+        # the claimed member is dropped here as a claim, a verdict and an identity, so every later reader and writer sees a
+        # voice Zoe cannot place. The only thing kept is whose OWN fresh sign-in may stand in (``_unproven_member``, read keyed
+        # by them below): never the panel holder's. The gate reads only the payload, so it is decided here, once.
+        if _by_claim and _voice_session.enabled() and not _voice_session.model_gate(payload)[0]:
+            _unproven_member = identified_user_id
+            identified_user_id, _voice_member, _by_claim, _speaker_verified = None, None, False, None
+            logger.info("voice identity: panel=%s the voice session's model gate refused the claim - not recognised", panel_id[:40])
         if _speaker_verified is not None:
             logger.info("voice speaker verdict panel=%s verified=%s", panel_id[:40], _speaker_verified)
     # ZOE_NAMED_GUESTS (flag-dark, named_guests.py): a voice the server matched to a NAMED GUEST - a person in a member's own layer,
@@ -4243,14 +4265,17 @@ async def voice_command(
     # name and their own conversation space be read and kept. Bound for every turn (None resets it), never from the payload alone.
     import named_guests as _named_guests
 
-    _named_guests.bind_turn(await _named_guests.accept(payload, caller, member_identified=bool(identified_user_id)))
+    # A member claim the model gate refused is an unplaced voice, nothing more: no named guest may place it either (the guest
+    # match would label the clip as that guest and override the member's own fresh sign-in), and nothing is learnt from it.
+    _named_guests.bind_turn(None if _unproven_member else
+                            await _named_guests.accept(payload, caller, member_identified=bool(identified_user_id)))
     # ZOE_GUEST_VOICE_LEARN (flag-dark, named_guest_learning.py): a scored voice no member and no named guest matched keeps its
     # EMBEDDING (never audio) under an unknown voice; once Zoe is sure it is one person she asks its name, and the answer makes it a
     # named guest. Off = no work at all.
     import named_guest_learning as _ng_learn
 
     _ng_learn.bind_ask(False)
-    if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id
+    if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id and not _unproven_member
             and _SPLIT_PART_N.get() in (None, 1)      # one voice, one observation per utterance
             and _speaker_verified is False):
         _learned = await _ng_learn.observe(payload, caller, session_id=str((payload or {}).get("session_id") or panel_id),
@@ -4420,7 +4445,21 @@ async def voice_command(
     # one cannot be acquired (see `_resolve_fresh_panel_member`). Normalised: never a sentinel.
     # Only the panel ITSELF (its device token; the internal PIN replay) gets the panel's fresh member: a member's own session
     # that names a panel in its payload is that member, never whoever is signed in at that panel (2026-10-18).
-    _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db) if _panel_caller else None
+    # THE turn's speaker FIRST (VoicePrincipal: an accepted voice claim, the PIN replay, or a member's own session; none for a
+    # rejected voice or a named guest). A voice Zoe recognised never reads the panel's sign-in: only whether it is the SPEAKER'S
+    # OWN (keyed by them - another member's sign-in is not read, extended, consumed or closed), which today's rule needs to keep
+    # a member's own voice extending their own PIN window. Only a voice Zoe cannot place consults the panel's fresh sign-in.
+    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
+                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
+    if not _panel_caller:
+        _panel_recent_user = None
+    elif _voice_principal.member:
+        _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db, only_user=_voice_principal.member)
+    elif _unproven_member:
+        # a claim the model gate refused: only the claimed member's OWN sign-in may stand in (keyed) - never the holder's
+        _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db, only_user=_unproven_member)
+    else:
+        _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db)
     # Keep the panel's login alive while its MEMBER is actively using it (#1349): ui_panel_sessions
     # is written only on touch/login, so a VOICE-only session expired mid-conversation.
     # PRIVACY (2026-10-14): only a turn that identifies ITSELF as that member extends the session
@@ -4438,19 +4477,19 @@ async def voice_command(
     # heartbeat refreshing it on every turn meant idle logout could never fire and
     # #1348's stale-owner reclaim could never arm. Freshness confers trust (#1348).
     _recent_real_user = _panel_recent_user
-    if _recent_real_user and _turn_own_identity(caller, identified_user_id) == _recent_real_user:
-        await _touch_panel_session(panel_id, _recent_real_user)
+    # (the heartbeat itself is written below, once the voice session has had its say: a voice it refuses is not the member)
     # The binding MIRRORS the fresh session: rewritten from it every turn, cleared once it has lapsed or been signed
     # out (or another member signed in). It used to be filled once and never cleared, so one PIN made every later
     # voice on this panel that member until a restart. Only a REAL user is ever stored (a sentinel poisoned it once).
     _bound_user = _recent_real_user
-    _ses = _VOICE_SESSIONS.get(panel_id) if _panel_caller else None
+    # a recognised voice leaves the panel's binding mirror alone (it did not read the panel's sign-in to mirror it)
+    _ses = _VOICE_SESSIONS.get(panel_id) if (_panel_caller and not _voice_principal.member and not _unproven_member) else None
     if _ses is not None:
         if _bound_user:
             _ses["bound_user_id"] = _bound_user
         else:
             _ses.pop("bound_user_id", None)
-    if _cached_binding and _cached_binding != _bound_user:
+    if _cached_binding and _cached_binding != _bound_user and not _voice_principal.member and not _unproven_member:
         logger.info(
             "voice identity: panel=%s binding to %s dropped - no fresh panel session backs it (fresh=%s)",
             panel_id, _cached_binding, _bound_user,
@@ -4463,13 +4502,19 @@ async def voice_command(
     # `user_scoped` gates below. Absent identity must be None, not "guest".
     # ``_turn_own_identity``: this turn's own identification (accepted claim / PIN replay) or, for a member's own signed-in
     # session, that member (2026-10-18: the session caller used to need a payload ``identified_user_id`` to count here).
+    # THE turn's speaker, decided ONCE (VoicePrincipal): a voice the speaker gate positively recognises as household member X
+    # (an accepted claim), the replay after a correct PIN, or a member's own session. When there is one, the turn runs as THAT
+    # person everywhere on the voice path - even at a panel where someone else signed in with a PIN (owner decision 2026-12-22:
+    # "Zoe should be smart enough to pick the voice and log that person in"). A voice Zoe cannot place (no verdict, or rejected
+    # with nobody identified) has no principal and follows the fresh PIN sign-in exactly as before.
     _scope_identity_user = (
-        _turn_own_identity(caller, identified_user_id) or _bound_user or _recent_real_user
+        _voice_principal.member or _bound_user or _recent_real_user
     )
     # ZOE_VOICE_SESSION: for a panel device's spoken turn the VOICE decides the member scope - an accepted claim that
     # meets the model gate opens / renews the panel's voice session; any other voice closes it and the turn gets only a
     # FRESH PIN sign-in (never a stale binding). A caller that named its speaker itself stays on the legacy chain.
     _vs_decision = None
+    _vs_model_ok = True
     if _voice_session.enabled() and (_by_claim or not identified_user_id):
         _vs_model_ok, _vs_model_reason = (
             _voice_session.model_gate(payload) if _by_claim else (False, "no_claim")
@@ -4485,12 +4530,26 @@ async def voice_command(
             text=text,
         )
         if _vs_decision is not None:
-            _scope_identity_user = _vs_decision.scope_user
+            if not _voice_principal.member:
+                _scope_identity_user = _vs_decision.scope_user   # a voice Zoe cannot place: the session's member / fresh PIN / nobody
             if _vs_decision.events:
                 _spawn_bg(_voice_session.publish(list(_vs_decision.events)))
+    # A recognised speaker's scope and attribution change TOGETHER or not at all: the voice session may only narrow the
+    # principal, through `_settle_voice_principal`. Narrowed = this voice is not recognised this turn, so its claim stops
+    # counting everywhere below (the confirmation window, the home door, the day review) and its verdict is no verdict -
+    # exactly an unplaced voice at the speaker's own fresh sign-in, or a guest.
+    _settled = _settle_voice_principal(_voice_principal, _vs_decision, model_ok=_vs_model_ok, own_pin=_recent_real_user)
+    if _settled is not _voice_principal:
+        logger.info("voice identity: panel=%s the voice session refused the recognised voice (%s)", panel_id, _settled.how)
+        _voice_principal = _settled
+        identified_user_id, _by_claim, _speaker_verified = None, False, None
+        _scope_identity_user = _settled.member
+    if _recent_real_user and _turn_own_identity(caller, identified_user_id) == _recent_real_user:
+        await _touch_panel_session(panel_id, _recent_real_user)
     _has_scope_identity = bool(_scope_identity_user)
     effective_user = (
-        identified_user_id
+        _voice_principal.member
+        or identified_user_id
         or _bound_user
         or _panel_recent_user
         or caller.get("user_id")
@@ -4538,6 +4597,10 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # The speaker is final: every panel DELIVERY this turn makes (the screen's navigation and cards, a form, the PIN request,
+    # a write's confirmation - before, during and after the reply) is addressed to THIS identity, the one scope and attribution
+    # share, or to the panel as a device (``guest``). No delivery looks up who is signed in at the panel.
+    _deliver_to = _real_user_or_none(effective_user)
     if _text_log_tags:
         import local_text_logs as _ltl_owner
 
@@ -4556,8 +4619,6 @@ async def voice_command(
     # sign-in), and then only if it verifies through routers.chat's get-or-create-then-verify for that member; anything else
     # (an unidentified or rejected voice, a named guest, a borrowed panel identity) gets the panel's own room conversation.
     # The room conversation itself is the server's own (unchanged: owner decision 2026-12-20).
-    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
-                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
     session_id = await _voice_turn_conversation(session_id, explicit_session if not _per_speaker else "", _voice_principal,
                                                 panel_id)
     # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
@@ -4649,6 +4710,7 @@ async def voice_command(
             _voice_session._audit("step_up", str(_scope_identity_user or ""), panel_id, _su_reason)
             return await _request_voice_identity_challenge(
                 panel_id=panel_id,
+                deliver_to=_deliver_to,
                 text=text,
                 session_id=session_id,
                 caller=caller,
@@ -4953,7 +5015,8 @@ async def voice_command(
                     if confirmed_intent.name in {"calendar_create", "calendar_show", "daily_briefing"}:
                         # a confirmed create is a WRITE: its card also waits in the queue for a panel with no push subscriber
                         await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key,
-                                                     durable=confirmed_intent.name == "calendar_create")
+                                                     durable=confirmed_intent.name == "calendar_create",
+                                                     deliver_to=_deliver_to)
                 except Exception as exc:
                     logger.error("Confirmed intent execution failed: %s", exc)
                     reply_text = _vp.say("action_failed", _vp_key)
@@ -5026,11 +5089,11 @@ async def voice_command(
         _ui_write = str(getattr(_xresult, "intent", "") or "").rsplit("_", 1)[-1] in ("create", "cancel", "update", "delete")
         try:
             if _ui == "weather":
-                await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key)
+                await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key, deliver_to=_deliver_to)
             elif _ui == "calendar":
-                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write)
+                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write, deliver_to=_deliver_to)
             elif _ui == "reminder":
-                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write)
+                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write, deliver_to=_deliver_to)
         except Exception:
             pass
         _xaudio_b64: Optional[str] = None
@@ -5239,7 +5302,7 @@ async def voice_command(
                             "pi_hybrid": True,
                         })
                         if str(_pi_hybrid.get("intent") or "") == "weather":
-                            await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key)
+                            await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key, deliver_to=_deliver_to)
                         await _bc_pi_done.broadcast(_panel_channel(panel_id), "voice:done", {"panel_id": panel_id})
                     except Exception:
                         pass
@@ -5325,6 +5388,7 @@ async def voice_command(
             try:
                 return await _request_voice_identity_challenge(
                     panel_id=panel_id,
+                    deliver_to=_deliver_to,
                     text=text,
                     session_id=session_id,
                     caller=caller,
@@ -5390,6 +5454,7 @@ async def voice_command(
                 await _broadcast_skybridge_ui(
                     panel_id,
                     _skybridge_result,
+                    deliver_to=_deliver_to,
                     utterance=text,
                     turn_key=_turn_key,
                 )
@@ -5645,6 +5710,7 @@ async def voice_command(
                     if _form_live:
                         await _broadcast_action_form_panel(
                             panel_id=panel_id,
+                            deliver_to=_deliver_to,
                             panel_type="shopping_list",
                             data=_list_form_data,
                             title=_list_title,
@@ -5767,6 +5833,7 @@ async def voice_command(
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
                             await _broadcast_action_form_panel(
                                 panel_id=panel_id,
+                                deliver_to=_deliver_to,
                                 panel_type="calendar_event",
                                 data=_cal_form_data,
                                 title="New Calendar Event",
@@ -5808,7 +5875,7 @@ async def voice_command(
                     else:      # no confirmation came back: never claimed as set (nothing was written - see the executor)
                         from reminder_service import SPOKEN as _rem_spoken
                         reply_text = _rem_spoken["create_not_saved"]
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # durable as on main, whatever the executor answered
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True, deliver_to=_deliver_to)   # durable as on main, whatever the executor answered
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
@@ -5840,11 +5907,11 @@ async def voice_command(
 
                         _people_out = await _answer_from_tier(
                             _NS(reply=_people_reply, ui=None, domain="people", intent="search"), intent="people_search")
-                        await _open_contacts_screen(panel_id, text, turn_key=_turn_key)   # flag-dark; navigation phrases only
+                        await _open_contacts_screen(panel_id, text, turn_key=_turn_key, deliver_to=_deliver_to)   # flag-dark; navigation phrases only
                         return _people_out
                     # An empty book (or a declined lookup) still OPENS the screen for "show me my contacts"; the turn then takes
                     # its ordinary path for the words. Flag-dark and navigation phrases only, like above.
-                    await _open_contacts_screen(panel_id, text, turn_key=_turn_key)
+                    await _open_contacts_screen(panel_id, text, turn_key=_turn_key, deliver_to=_deliver_to)
             except Exception as _people_exc:
                 logger.warning("voice/command people_search failed: %s", _people_exc)
         if _quick_intent and _quick_intent.name in _CONFIRM_INTENTS:
@@ -5981,9 +6048,9 @@ async def voice_command(
             _pub_reply = await _exec_pub(_pub_intent, effective_user if effective_user != "family-admin" else "guest")
             if _pub_reply:
                 if _pub_intent.name == "weather":
-                    await _broadcast_weather_ui(panel_id, _pub_reply, turn_key=_turn_key)
+                    await _broadcast_weather_ui(panel_id, _pub_reply, turn_key=_turn_key, deliver_to=_deliver_to)
                 if _pub_intent.name in {"calendar_show", "daily_briefing"}:
-                    await _broadcast_calendar_ui(panel_id, _pub_reply, turn_key=_turn_key)
+                    await _broadcast_calendar_ui(panel_id, _pub_reply, turn_key=_turn_key, deliver_to=_deliver_to)
                 try:
                     from voice_metrics import voice_stage_seconds, voice_turn_count, voice_intent_hit_count
                     voice_stage_seconds.labels(stage="llm_first_token").observe(0.0)
@@ -6038,7 +6105,7 @@ async def voice_command(
                 effective_user if effective_user != "family-admin" else "guest",
             )
             if _weather_fb_reply:
-                await _broadcast_weather_ui(panel_id, _weather_fb_reply, turn_key=_turn_key)
+                await _broadcast_weather_ui(panel_id, _weather_fb_reply, turn_key=_turn_key, deliver_to=_deliver_to)
                 _weather_fb_audio = await synthesize({"text": _weather_fb_reply}, caller=caller)
                 await _schedule_voice_chat_save(session_id, text, _weather_fb_reply, effective_user, speaker_verified=_speaker_verified)
                 _spawn_bg(_run_voice_memory_passes(text, _weather_fb_reply, effective_user, session_id, speaker_verified=_speaker_verified))
@@ -6142,6 +6209,7 @@ async def voice_command(
                 )
                 return await _request_voice_identity_challenge(
                     panel_id=panel_id,
+                    deliver_to=_deliver_to,
                     text=text,
                     session_id=session_id,
                     caller=caller,
@@ -6958,7 +7026,7 @@ async def voice_command(
                     }
                 })
                 if _should_handoff_calendar(text, reply_text, _quick_intent_name):
-                    await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                    await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, deliver_to=_deliver_to)
             except Exception:
                 pass
 

@@ -4542,6 +4542,20 @@ def owner_backfill_marker_stale(data_dir: Optional[str] = None, canon: bool = Fa
     return seen is None or now is None or seen != now
 
 
+def owner_backfill_marker_current(data_dir: Optional[str] = None) -> bool:
+    """Has a v2 pass COMPLETED on this store, by its done-marker alone? True only when the marker exists (written after a full confirming
+    scan) and ``owner_backfill_marker_stale`` still trusts it, by the start-up chain's own standard (``canon``: the pass had the known
+    member ids). For a reader in a process whose chain never ran (the provenance answers are off: registered only). Read-only, sync;
+    missing, stale or unreadable is False. Never raises."""
+    try:
+        if owner_backfill_marker_stale(data_dir, canon=True):
+            return False
+        return os.path.isfile(os.path.join(data_dir or _MEMPALACE_DATA, _OWNER_BACKFILL_DONE))    # last: "not stale" includes "no marker"
+    except Exception as exc:  # noqa: BLE001 - cannot tell is not done
+        logger.warning("mempalace owner backfill marker not readable: %s", type(exc).__name__)
+        return False
+
+
 def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False,
                            member_ids: Any = None) -> Optional[int]:
     """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the

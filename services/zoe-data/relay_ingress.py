@@ -347,7 +347,7 @@ async def _fresh_member_ok(panel_id: str, user_id: str) -> bool:
     try:
         from routers.voice_tts import _resolve_fresh_panel_member
 
-        return await _resolve_fresh_panel_member(panel_id) == user_id
+        return bool(user_id) and await _resolve_fresh_panel_member(panel_id, only_user=user_id) == user_id
     except Exception as exc:  # noqa: BLE001
         logger.warning("relay_ingress: fresh panel session check failed (%s) - treating as not fresh", type(exc).__name__)
         return False

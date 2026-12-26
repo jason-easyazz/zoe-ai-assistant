@@ -149,8 +149,9 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(voice_session, "active_member", lambda panel: sessions.get(panel))
     fresh: dict = {}
 
-    async def fresh_member(panel):
-        return fresh.get(panel)
+    async def fresh_member(panel, only_user=None):
+        who = fresh.get(panel)
+        return who if only_user in (None, who) else None      # read keyed by the member: only their own row
 
     monkeypatch.setattr(memories_card, "_fresh_panel_member", fresh_member)
     prc.reset()
