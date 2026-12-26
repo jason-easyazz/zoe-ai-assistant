@@ -196,12 +196,16 @@ def _is_instruction(t: str) -> bool:
         return False
 
 
-def never_a_target(text: str) -> bool:
-    """May this noted turn NOT be what a forget points at, because it is a forget command itself? The ONE test of every picker
-    (``previous_turn``, ``turns_matching``). It asks ``is_forget_instruction``, which ``forget_route.decide`` asks before it claims
-    anything, so a turn the route claims is always skipped here: "could you forget that?" is noted before it is routed, and was
-    picked as its own target (review of #3172). A retraction inside a longer turn (``is_forget_turn`` alone) is skipped as before."""
-    return is_forget_turn(text) or is_forget_instruction(text)
+def claimed(text: str) -> bool:
+    """Is this noted turn one the forget route answers (``forget_route.decide``, the one place that says so)? "could you forget that?" is noted
+    before it is routed, and was picked as its own target. NOT ``is_forget_instruction``: that is wider, it also reads a dismissal nobody
+    answered as a forget ("forget about dinner"), and walking past one of those erases the fact said before it. Never raises."""
+    try:
+        import forget_route
+
+        return forget_route.decide(text) is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # ── the turn notes ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -230,7 +234,9 @@ def note_user_turn(user_id: Optional[str], text: str, *, now: Optional[float] = 
 
 
 def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Optional[Turn]:
-    """The owner's newest saved turn that is not itself a forget command (within ``TURN_TTL_S``), or None. A turn already fully
+    """The owner's newest saved turn that is not itself a forget command (within ``TURN_TTL_S``), or None. Skipped: a retraction
+    (``is_forget_turn``) and a turn the forget route claims (``claimed``), nothing wider: every turn walked past puts the forget on an OLDER
+    fact, so a dismissal ("forget about dinner") stays the target and "forget that" after it erases nothing. A turn already fully
     forgotten comes back with ``text == ""`` - a second "forget that" must answer "already forgotten", never walk on to the
     turn before it."""
     t = _now(now)
@@ -239,7 +245,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
     for turn in reversed(turns):
         if t - turn.ts > TURN_TTL_S:
             return None
-        if turn.text and never_a_target(turn.text):
+        if turn.text and (is_forget_turn(turn.text) or claimed(turn.text)):
             continue
         return Turn(turn.text, turn.ts, turn.h, turn.tid)
     return None
@@ -247,7 +253,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
 
 def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = None) -> list:
     """The owner's noted turns (within ``TURN_TTL_S``) whose words satisfy ``predicate`` - the turns a TOPIC forget retracts. Never a
-    forget command of ANY kind (``is_forget_instruction``, not only a short retraction): chat notes the request itself before the
+    forget command of ANY kind (as said, or claimed by the route; not only a short retraction): chat notes the request itself before the
     forget runs, and "forget what I told you about X's plan" holds every word of its own topic, so it was retracted as if it were
     the fact and the reply said "Done" with the fact untouched (#3156). Copies; never raises."""
     try:
@@ -255,7 +261,8 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
         return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
-                if x.text and t - x.ts <= TURN_TTL_S and predicate(x.text) and not never_a_target(x.text)]
+                if x.text and t - x.ts <= TURN_TTL_S and predicate(x.text)
+                and not (is_forget_turn(x.text) or _is_instruction(x.text) or claimed(x.text))]
     except Exception:  # noqa: BLE001
         return []
 

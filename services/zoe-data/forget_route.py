@@ -14,7 +14,8 @@ The contract:
   (``phase="forget"``) after its identity steps and before everything that could take the words as an answer: the item card, the open
   form, a waiting confirmation, any other question of Zoe's. Those questions are then over (``end_open_questions``).
 * "forget that" right after an answer named a note means THAT note (``provenance_answers`` / the tapped row), before anything here.
-* A turn claimed here is never picked as what a forget points at: ``turn_forget.never_a_target`` asks the same detector.
+* A turn claimed here is never picked as what a forget points at: ``turn_forget.claimed`` asks ``decide``. A dismissal is not claimed
+  and stays the target: walking past it would erase the fact said before it.
 
 Not claimed, so routed exactly as before: a dismissal ("forget it", "forget about my day"), a bare "forget about Dana" (the router
 head decides: "forget about dinner" has the same shape and must erase nothing), "delete that" / "scrap that" (they name no

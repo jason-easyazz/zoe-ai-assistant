@@ -7,7 +7,6 @@ brain is not entered; every wording that is deliberately NOT a command goes wher
 from __future__ import annotations
 
 import asyncio
-import types
 
 import pytest
 
@@ -138,18 +137,46 @@ def test_a_handler_that_fails_is_said_and_never_falls_to_the_brain(lanes, monkey
     _by_route(_says(rig, lane, LIVE), forget_topic.UNFINISHED_REPLY)
 
 
-@pytest.mark.parametrize("why", ["a tier before it raises", "the experts are switched off"])
-def test_a_broken_or_switched_off_core_still_answers_a_forget(lanes, monkeypatch, why):
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("broken", ["distress_handoff.handle", "memory_provenance.note_user_turn"])
+def test_what_runs_before_the_route_raises_and_the_forget_is_still_answered(lanes, monkeypatch, lane, broken):
+    """The two steps every lane really takes before ``answer``: the distress hand-off and the provenance count."""
     rig, ran = lanes
-    if why.startswith("a tier"):
-        async def boom(*_a, **_k):
-            raise RuntimeError("tier")
+    raised: list = []
 
-        monkeypatch.setattr(fast_tiers, "_pull_tier", boom)
-    else:
-        monkeypatch.setattr("expert_dispatch.is_enabled", lambda: False)
+    def boom(*_a, **_k):
+        raised.append(broken)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(broken, boom)
+    _by_route(_says(rig, lane, LIVE), "HANDLER REPLY")
+    assert len(ran) == 1 and raised
+
+
+def test_a_scope_gate_that_breaks_for_a_voice_nobody_knows_forgets_as_a_guest_only(lanes, monkeypatch):
+    from routers import voice_tts as vt
+
+    rig, ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    raised: list = []
+
+    def boom(*_a, **_k):
+        raised.append(1)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr("guest_policy.record_policy_decision", boom)
+    asyncio.run(vt.voice_command({"text": LIVE, "panel_id": rig.panel, "session_id": "s"}, {**DEVICE, "panel_id": rig.panel}, stream=False, db=rig.db))
+    assert raised and {u for _n, _s, u in ran} == {"guest"}
+
+
+def test_with_the_experts_switched_off_a_forget_is_still_answered(lanes, monkeypatch):
+    rig, ran = lanes
+    asked: list = []
+    monkeypatch.setattr("expert_dispatch.is_enabled", lambda: bool(asked.append(1)))
     _by_route(_says(rig, "chat", LIVE), "HANDLER REPLY")
     assert len(ran) == 1
+    asked.clear()
+    assert _says(rig, "chat", "tell me about quokkas").brain_reached and asked                # control: the switch does stop other words
 
 
 @pytest.mark.parametrize("text", NOT_COMMANDS)
@@ -178,20 +205,28 @@ def test_every_detected_instruction_is_claimed_or_listed():
 DOMAIN_WORDS = ["the shopping list", "my calendar", "my reminders", "the weather", "the kitchen lights", "the timer", "my notes", "the news"]
 
 
-@pytest.mark.parametrize("head", ["vetoes", "unavailable"])
 @pytest.mark.parametrize("lane", LANES)
 @pytest.mark.parametrize("about", DOMAIN_WORDS)
-def test_no_card_or_keyword_answers_a_forget_first(lanes, monkeypatch, lane, about, head):
+def test_no_card_or_keyword_answers_a_forget_first(lanes, lane, about):
     """"... about the shopping list" was answered by the spoken lane's list card, and nothing was forgotten (review of #3172)."""
+    rig, ran = lanes
+    rig.skybridge_reads_the_fake_db()
+    _by_route(_says(rig, lane, f"forget everything I told you about {about}"), "HANDLER REPLY")
+    assert [(n, u) for n, _s, u in ran] == [("memory_forget_entity", rig.user)]
+
+
+def test_control_the_veto_is_real_without_the_route_it_sends_the_forget_to_the_brain(lanes, monkeypatch):
+    """The head is asked only when the route claims nothing, so every test above is passed by the route alone."""
     import semantic_router
 
     rig, ran = lanes
-    rig.skybridge_reads_the_fake_db()
-    if head == "unavailable":
-        monkeypatch.setattr(semantic_router, "head_verdict", lambda _t: None)
-        monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "0")
-    _by_route(_says(rig, lane, f"forget everything I told you about {about}"), "HANDLER REPLY")
-    assert [(n, u) for n, _s, u in ran] == [("memory_forget_entity", rig.user)]
+    text = "can you forget everything I told you about Yorrin?"             # polite: the gate's own explicit-forget reading misses it
+    asked: list = []
+    monkeypatch.setattr(semantic_router, "head_verdict", lambda t: asked.append(t) or VETO)
+    _by_route(_says(rig, "chat", text), "HANDLER REPLY")
+    assert asked == [] and len(ran) == 1
+    monkeypatch.setattr(forget_route, "decide", lambda _t: None)
+    assert _says(rig, "chat", text).brain_reached and asked and len(ran) == 1
 
 
 @pytest.mark.parametrize("text", [LIVE, "forget everything I told you about the shopping list", "could you forget that?"])
@@ -208,7 +243,6 @@ def test_the_scope_gate_still_comes_before_the_forget(lanes, monkeypatch, text, 
         return {"ok": True, "reply": "PIN?", "status": "auth_required"}
 
     monkeypatch.setattr(vt, "_request_voice_identity_challenge", challenge)
-    monkeypatch.setattr("voice_scope.classify", lambda _t, _i: types.SimpleNamespace(scope="user_scoped", intent_name=None, reason="t"))
     if known:
         _by_route(_says(rig, "voice", text), "HANDLER REPLY")
         assert asked == [] and [u for _n, _s, u in ran] == [rig.user]
@@ -422,7 +456,7 @@ def test_an_unidentified_voice_never_forgets_as_a_member(lanes):
     caller = {"source": "device", "user_id": "family-admin", "role": "voice-daemon", "panel_id": rig.panel}
     before = rig.seam_calls
     asyncio.run(vt.voice_command({"text": LIVE, "panel_id": rig.panel, "session_id": "s"}, caller, stream=False, db=rig.db))
-    assert {u for _n, _s, u in ran} <= {"guest"} and rig.seam_calls == before
+    assert {u for _n, _s, u in ran} == {"guest"} and rig.seam_calls == before
 
 
 # ── the words are never mined back ─────────────────────────────────────────
@@ -496,8 +530,7 @@ def test_a_store_that_is_down_is_never_done_or_not_found(svc, monkeypatch):
     async def down(*_a, **_k):
         raise memory_service.MemoryServiceError("down")
 
-    for name in ("search", "list_by_status", "list_own_by_status_strict"):
-        monkeypatch.setattr(svc, name, down, raising=False)
+    monkeypatch.setattr(svc, "search", down)
     reply = _ask(LIVE)
     assert "Done" not in reply and "don't have anything" not in reply, reply
 
@@ -533,7 +566,7 @@ def test_with_nothing_said_before_it_the_request_is_no_target(svc, ask):
 
 
 def test_every_wording_the_route_claims_is_skipped_by_every_picker():
-    """STRUCTURE: the claim and the skip ask one detector, so no wording can be claimed and then picked as its own target."""
+    """STRUCTURE: no wording can be claimed and then picked as its own target."""
     table = [*WORDINGS, *LAST, *NO_TARGET, *POLITE]
     assert table and all(forget_route.decide(t) is not None for t in table)
     for text in table:
@@ -545,16 +578,78 @@ def test_every_wording_the_route_claims_is_skipped_by_every_picker():
     turn_forget.reset()
 
 
-def test_one_detector_decides_the_claim_and_the_skip(monkeypatch):
-    """Blinding it blinds both; and the pickers ask nothing else."""
-    import inspect
+def test_the_skip_is_the_routes_own_claim(monkeypatch):
+    """Blinding the claim blinds the skip."""
+    turn_forget.reset()
+    for text in (TEACH, "could you forget that?"):
+        turn_forget.note_user_turn(A, text)
+    assert turn_forget.previous_turn(A).text == TEACH
+    monkeypatch.setattr(forget_route, "decide", lambda _t: None)
+    assert turn_forget.previous_turn(A).text == "could you forget that?"
+    turn_forget.reset()
 
-    assert forget_route.decide("could you forget that?") is not None and turn_forget.never_a_target("could you forget that?")
-    monkeypatch.setattr(turn_forget, "is_forget_instruction", lambda _t: False)
-    assert forget_route.decide("could you forget that?") is None and not turn_forget.never_a_target("could you forget that?")
-    for picker in (turn_forget.previous_turn, turn_forget.turns_matching):
-        src = inspect.getsource(picker)
-        assert "never_a_target(" in src and "is_forget_turn(" not in src
+
+# ── a dismissal between a fact and "forget that" protects the fact, as on main ──────────────────────────────────
+
+SECRET = "my secret is blue"
+#: said between the fact and "forget that"; none is claimed by the route
+MIDDLES = [*NOT_COMMANDS, "could you forget about dinner", "please forget about dinner", "can you forget about Yorrin?", "forget about Pellam", "forget about the meeting",
+           "never mind that", "nevermind", "don't worry about it", "I forgot my keys", "I forgot", "don't let me forget the milk",
+           "do you ever forget things?", "she told me to forget it", "he said forget about dinner", "could you delete that?", "please forget it", "could you forget about it?"]
+
+
+def _mains_picker(user_id, *, now=None):
+    """``turn_forget.previous_turn`` of main at 80d7f7a4f, word for word but for the module's name."""
+    tf = turn_forget
+    t = tf._now(now)
+    with tf._LOCK:
+        turns = list(tf._turns.get(user_id or "") or ())
+    for turn in reversed(turns):
+        if t - turn.ts > tf.TURN_TTL_S:
+            return None
+        if turn.text and tf.is_forget_turn(turn.text):
+            continue
+        return tf.Turn(turn.text, turn.ts, turn.h, turn.tid)
+    return None
+
+
+def _fact_survives(svc, monkeypatch, user, middle, picker=None):
+    """The fact, the middle turn, then "forget that" through the REAL handler and store: is the fact still there, and which turn was hit?"""
+    row = f"r-{user}"
+    _seed(svc, row, "User's secret is blue", owner=user, dist=NEAR, user_turn_id=sorted(turn_forget.extractor_turn_ids(SECRET))[0])
+    for text in (SECRET, middle):
+        turn_forget.note_user_turn(user, text)
+    with monkeypatch.context() as m:
+        if picker:
+            m.setattr(turn_forget, "previous_turn", picker)
+        _ask("forget that", user)
+    hit = {r.tid for r in turn_forget._retracted.get(user) or ()}
+    return _status(svc, row) == "approved", [t.tid in hit for t in turn_forget._turns[user]]
+
+
+def test_forget_that_after_a_dismissal_never_erases_the_fact_before_it(svc, monkeypatch):
+    """The reviewer's sequence: the dismissal is the target, the secret is still there."""
+    assert _fact_survives(svc, monkeypatch, A, "forget about dinner") == (True, [False, True, False])
+
+
+@pytest.mark.parametrize("middle", MIDDLES)
+def test_a_turn_the_route_did_not_claim_is_picked_exactly_as_on_main(svc, monkeypatch, middle):
+    assert forget_route.decide(middle) is None
+    here, main = _fact_survives(svc, monkeypatch, A, middle), _fact_survives(svc, monkeypatch, B, middle, _mains_picker)
+    assert here == main and here[0] is not turn_forget.is_forget_turn(middle)
+
+
+def test_the_table_has_both_kinds():
+    """Main walks past a retraction and stops at a dismissal: neither side of the table is empty, and the wide reader is on the wrong one."""
+    walked = {m for m in MIDDLES if turn_forget.is_forget_turn(m)}
+    wide = {m for m in MIDDLES if turn_forget.is_forget_instruction(m)} - walked
+    assert walked and len(set(MIDDLES) - walked) > 25 and {"forget about dinner", "forget about my day", "forget about Yorrin"} <= wide
+
+
+def test_control_the_wide_reader_as_the_skip_erases_the_fact(svc, monkeypatch):
+    """What this pull request did before."""
+    monkeypatch.setattr(turn_forget, "claimed", turn_forget.is_forget_instruction)
+    assert _fact_survives(svc, monkeypatch, A, "forget about dinner")[0] is False
 
 
 def test_control_a_turn_that_is_no_forget_is_still_the_target():
