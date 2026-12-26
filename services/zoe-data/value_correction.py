@@ -965,7 +965,7 @@ _ROW_SLOT_RE = re.compile(rf"^\s*(?i:the\s+)?(?i:user['’]?s)\s+(?P<kin>{_KIN_W
 #: it ("Kevin is the user's ...", "Kevin, my ..."). Read ONLY to stop an edit (``_stop_kin``)
 _POSSESSIVE_RE = re.compile(r"(?i)(?<![\w'’-])(?:(?P<own>user['’]?s|my|our)|[\w-]+['’]s|[\w-]+s['’]|his|her|their|your|its)(?![\w'’-])")
 _AFTER_NAME_RE = re.compile(r"(?i)(?:\s+(?:is|was)|\s*[,(:\-–—])\s*(?:the\s+)?(?:user['’]?s|my|our)\s+(?P<words>[^.,;:()!?]*)")
-_UNREAD = "?"       # a relation is said and cannot be read: it differs from every word
+_UNREAD = "?"       # a relation is said and cannot be read: it is the same as nothing (``_same_relation``)
 
 
 def _listed_kin(row_text: str, name: str) -> Optional[str]:
@@ -994,31 +994,35 @@ def _allow_kin(row_text: str, name: str) -> Optional[str]:
 
 
 def _same_relation(a: str, b: str) -> bool:
-    """Are two relations the SAME, each read whole: "ex-wife" is "Ex wife", never "wife"; "former boss" is not "boss". Case and hyphens only.
-    The one comparison of relations that may count FOR an edit. Pure."""
+    """Are two relations the SAME, each read whole: "ex-wife" is "Ex wife", never "wife"; "best friend" is not "friend", "former boss" not
+    "boss". Case and hyphens only. The ONE comparison of relations, for an edit and against one: there is no second, looser one that drops a
+    describing word. Relations that are the same whole end in the same word, so a different last word is a difference too. Pure."""
     a, b = (re.sub(r"[\s\-‐‑–]+", " ", x or "").strip().casefold() for x in (a, b))
-    return bool(a) and a == b
+    return a == b and a not in ("", _UNREAD)
 
 
 def _stop_kin(row_text: str, name: str) -> set:
-    """STOP-reader: every relation word a row MAY give ``name``, read widely because each can only stop an edit (two different ones do). Any
-    words between a possessive and the name count, however many: the last one that is no describing word ("User's very old workmate Kevin" ->
-    "workmate"). After the name, the first such word ("Kevin is the user's grandad"). Somebody else's possessive ("Quenda's uncle Kevin"),
-    or nothing left to read ("User's old Kevin"), is ``_UNREAD``. So "User's sister knows Kevin" stops too: a miss, never a wrong edit. Pure."""
+    """STOP-reader: every relation a row MAY give ``name``, as a WHOLE phrase, read widely because each can only stop an edit (two that are not
+    the same do, ``_same_relation``). All the words between a possessive and the name, however many ("User's very old workmate Kevin" ->
+    "very old workmate"); after the name, the words up to the first that is no describing word ("Kevin is the user's best friend"). Somebody
+    else's possessive ("Quenda's uncle Kevin"), or only describing words ("User's old Kevin"), is ``_UNREAD``. So "User's sister knows Kevin"
+    and "User's dear grandad Kevin" beside "User's grandad Kevin" stop too: a miss, never a wrong edit. Pure."""
     text, out = row_text or "", set()
+
+    def said(words: list, own: bool = True) -> str:
+        return " ".join(words) if own and any(w not in NOT_A_RELATION for w in words) else _UNREAD
+
     for m in _subject_re(name).finditer(text):
         before = list(_POSSESSIVE_RE.finditer(text, 0, m.start()))
         if before:
             words = re.findall(r"[^\W_]+(?:-[^\W_]+)*", text[before[-1].end():m.start()].lower())
-            left = [w for w in words if w not in NOT_A_RELATION]
-            if not before[-1].group("own") or (words and not left):
-                out.add(_UNREAD)
-            elif left:
-                out.add(left[-1])
+            if words or not before[-1].group("own"):
+                out.add(said(words, bool(before[-1].group("own"))))
         after = _AFTER_NAME_RE.match(text, m.end())
         if after:
-            left = [w for w in re.findall(r"[^\W_]+(?:-[^\W_]+)*", after.group("words").lower()) if w not in NOT_A_RELATION]
-            out.add(left[0] if left else _UNREAD)
+            words = re.findall(r"[^\W_]+(?:-[^\W_]+)*", after.group("words").lower())
+            end = next((n for n, w in enumerate(words, 1) if w not in NOT_A_RELATION), 0)
+            out.add(said(words[:end]))
     return out
 
 
@@ -1874,11 +1878,10 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     1. Every row must have been read, else "scan_incomplete". A row says the old value the same way (``_strict_row``), at most ``MAX_ROWS``.
     2. The rows to edit are ONE FACT: what they say after the value is the same words, or nothing ("User's grandad Kevin sells beetroot at
        the market" and "Kevin: sells beetroot"; not "... to the school" beside "... at the market"): else "too_many".
-    3. The name has ONE relation word in all the rows and the correction, none that cannot be read, and no row gives it to somebody else
+    3. The name has ONE relation in all the rows and the correction, none that cannot be read, and no row gives it to somebody else
        ("Quenda's uncle Kevin"): else "two_relations". Read by ``_stop_kin``; what counts FOR an edit is read by ``_allow_kin`` alone.
     4. The people on file ("graph_unreadable" when unread). More than one carries the name: no edit. One, whose relationship on file is not
-       EXACTLY the one the correction or the row to edit gives ("former boss" is not "boss"), or differs from any other row's:
-       "relation_unproven".
+       the one the correction or ANY row gives: "relation_unproven". Every comparison of relations is ``_same_relation``, whole phrases.
     5. A correction that gives a relation the row to edit does not ("my workmate Kevin" may not be the row's Kevin): one of their approved
        rows says exactly that relation. Else "person_on_file" when one person of the name is filed, "relation_unproven" when nobody is.
     6. No row that names it is linked to somebody else, to be edited or not (``_link_stop``): else "linked_elsewhere".
@@ -1906,8 +1909,8 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     if len({t for r, new in hits if (t := _tail_after_swap(r.text or "", new))}) > 1:
         return hits, "too_many"
     every = ev.approved + ev.others
-    kins = {k for r in every for k in _stop_kin(r.text or "", name)} | ({corr.kin.split()[-1]} if corr.kin else set())
-    if len(kins) > 1 or _UNREAD in kins:
+    kins = sorted({k for r in every for k in _stop_kin(r.text or "", name)} | ({corr.kin} if corr.kin else set()))
+    if any(not _same_relation(kins[0], k) for k in kins):         # itself included: ``_UNREAD`` is the same as nothing
         return hits, "two_relations"
     if ev.people is None:
         return hits, "graph_unreadable"
@@ -1921,8 +1924,7 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     if len(roles) > 1:
         return hits, "unknown_person" if slot else "relation_unproven" if unsaid else "namesake"
     filed = roles[0].strip() if roles else ""
-    if filed and (any(k and not _same_relation(k, filed) for k in [corr.kin, *opened])
-                  or any(not _same_relation(k, filed) and k != filed.lower().split()[-1] for k in kins)):
+    if filed and any(not _same_relation(k, filed) for k in kins):
         return hits, "relation_unproven"
     on_file = {pid: n for pid, (n, _role) in ev.people.items()}
     if unsaid and not any(_same_relation(corr.kin, _allow_kin(r.text or "", name)) for r in ev.approved):

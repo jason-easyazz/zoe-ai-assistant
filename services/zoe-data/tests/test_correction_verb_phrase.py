@@ -1171,7 +1171,7 @@ def test_two_relation_words_of_one_name_stop_the_edit_listed_or_not(store, effec
     assert _why(log) == ["two_relations"] and effects == [] and not vc._REMEMBERED
 
 
-@pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad", "User's dear old grandad Kevin likes tea", "Kevin likes tea"])
+@pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad", "Kevin likes tea"])
 def test_control_the_same_word_or_none_is_one_person(store, graph, other):
     svc, col = store
     graph(ONE)
@@ -1333,7 +1333,8 @@ MARKET = SELLS.format("grandad")
     ([MARKET, "Quenda likes Kevin", "User had lunch with Quenda and Kevin"], KEV, 1),
     ([MARKET, "User's sister knows Kevin"], KEV, "two_relations"), ([MARKET, "User's old Kevin likes tea"], KEV, "two_relations"),     # read widely
     ([MARKET, "User's very old workmate Kevin lives in Perth"], KEV, "two_relations"),                              # the reviewer's row
-    ([MARKET, "User's dear old grandad Kevin lives in Perth"], KEV, 1), ([MARKET, "Kevin, the user's dear old grandad, likes tea"], KEV, 1),
+    ([MARKET, "User's dear old grandad Kevin lives in Perth"], KEV, "two_relations"),                              # read whole: a miss
+    ([MARKET, "Kevin, the user's dear old grandad, likes tea"], KEV, "two_relations"), ([MARKET, "Kevin, the user's grandad, likes tea"], KEV, 1),
     ([MARKET, "User's Grandad Kevin likes tea"], KEV, 1), ([MARKET, "Kevin, my workmate, likes tea"], KEV, "two_relations"),
     ([MARKET, "Kevin went to Perth with user's workmate Kevin"], KEV, "two_relations"),                             # the second mention
     (["User's best friend Kevin sells beetroot", "Kevin is the user's best friend"], KEV, 1),
@@ -1641,7 +1642,7 @@ BOSS = "correction: my boss Kevin sells pumpkins, not beetroot"
     (["User's boss Kevin sells beetroot"], BOSS, None), (["User's former boss Kevin sells beetroot"], BOSS, "opener"),
     (["User's ex wife Kevin sells beetroot"], KEV, "opener"), (["User's sister boss Kevin sells beetroot"], KEV, "opener"),
     (["User's boss Kevin lives in Perth", "Kevin sells beetroot"], BOSS, None),
-    (["User's former boss Kevin lives in Perth", "Kevin sells beetroot"], BOSS, "relation_unproven"),
+    (["User's former boss Kevin lives in Perth", "Kevin sells beetroot"], BOSS, "two_relations"),
     (["User's best friend Kevin sells beetroot"], KEV, None),
 ])
 def test_no_spare_word_before_a_listed_relation(store, log, rows, said, why):
@@ -1784,7 +1785,7 @@ def test_a_relationship_on_file_counts_only_whole(store, graph, log, row, said, 
 
 @pytest.mark.parametrize("rows,said,people,why", [
     (["User's friend Kevin likes tea", BARE_KEV], BOSS.replace("boss", "friend"), [], None),
-    (["User's best friend Kevin likes tea", BARE_KEV], BOSS.replace("boss", "friend"), [], "relation_unproven"),       # another friend, perhaps
+    (["User's best friend Kevin likes tea", BARE_KEV], BOSS.replace("boss", "friend"), [], "two_relations"),       # another friend, perhaps
     (["User's best friend Kevin sells beetroot"], BOSS.replace("boss", "friend"), [], "relation_differs"),
     ([BARE_KEV], MATE_SAID, [("p-kev", "Kevin")], "person_on_file"), ([BARE_KEV], MATE_SAID, [("p-kev", "Kevin Moss")], "person_on_file"),
     ([BARE_KEV, "User's workmate Kevin likes tea"], MATE_SAID, [("p-kev", "Kevin Moss")], None),                                # his own row says so
@@ -1794,6 +1795,43 @@ def test_a_relation_and_a_name_prove_only_themselves(store, graph, log, rows, sa
     _seed(svc, *rows)
     graph(people)
     assert _apply(svc, said) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
+FRIEND_SAID = BOSS.replace("boss", "friend")
+BEST_ROW, FRIEND_ROW = "User's best friend Kevin likes tea", "User's friend Kevin likes tea"
+
+
+@pytest.mark.parametrize("rows,said,filed,why", [
+    # a row and the file (the reviewer's case, then its exact match): the row beside, the row to edit, a relation after the name
+    ([BARE_KEV, BEST_ROW], KEV, "friend", "relation_unproven"), ([BARE_KEV, BEST_ROW], KEV, "best friend", None),
+    ([BARE_KEV, FRIEND_ROW], KEV, "best friend", "relation_unproven"), ([BARE_KEV, FRIEND_ROW], KEV, "Friend", None),
+    (["User's best friend Kevin sells beetroot"], KEV, "friend", "relation_unproven"),
+    ([BARE_KEV, "Kevin is the user's best friend"], KEV, "friend", "relation_unproven"),
+    ([BARE_KEV, "Kevin is the user's best friend"], KEV, "best friend", None),
+    ([BARE_KEV, "User's former boss Kevin likes tea"], KEV, "boss", "relation_unproven"),
+    ([BARE_KEV, "User's former boss Kevin likes tea"], KEV, "former boss", None),
+    ([BARE_KEV, "User's ex wife Kevin likes tea"], KEV, "wife", "relation_unproven"), ([BARE_KEV, "User's ex wife Kevin likes tea"], KEV, "ex-wife", None),
+    # a row and another row
+    ([BARE_KEV, BEST_ROW, FRIEND_ROW], KEV, None, "two_relations"), ([BARE_KEV, BEST_ROW, "Kevin is the user's best friend"], KEV, None, None),
+    (["User's boss Kevin sells beetroot", "User's former boss Kevin likes tea"], KEV, None, "two_relations"),
+    # a row and the correction: the row beside, the row to edit
+    ([BARE_KEV, FRIEND_ROW, BEST_ROW], FRIEND_SAID, None, "two_relations"), ([BARE_KEV, FRIEND_ROW], FRIEND_SAID, None, None),
+    (["User's best friend Kevin sells beetroot"], FRIEND_SAID, None, "relation_differs"),
+    # the file and the correction
+    ([BARE_KEV], FRIEND_SAID, "best friend", "relation_unproven"), ([BARE_KEV, FRIEND_ROW], FRIEND_SAID, "friend", None),
+])
+def test_a_relation_is_compared_whole_everywhere(store, graph, log, rows, said, filed, why):
+    svc, col = store
+    _seed(svc, *rows)
+    graph(_on_file(filed) if filed else [])
+    assert _apply(svc, said) == (0 if why else 1) and _why(log) == ([why] if why else [])
+
+
+@pytest.mark.parametrize("a,b,same", [
+    ("best friend", "friend", False), ("friend", "best friend", False), ("best friend", "Best  Friend", True), ("ex-wife", "Ex wife", True),
+    ("old friend", "best friend", False), ("friend of a boss", "boss", False), ("?", "?", False), ("", "", False)])
+def test_the_one_comparison_of_relations(a, b, same):
+    assert vc._same_relation(a, b) is same
 
 
 def test_an_age_that_was_corrected_is_not_a_second_person(store, log):
