@@ -33,7 +33,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 import people_service
 
 logger = logging.getLogger(__name__)
@@ -937,6 +937,7 @@ class _PendingCorrection:
     utterance: str
     earlier: tuple[str, ...]          # the owner's earlier user turns of the session, normalised (the turns it may correct)
     at: float
+    fix: Any = None                   # #3166: ``fact -> corrected fact or None``, one person's one phrase; None: any fact holding ``old``
 
 
 _PENDING: "dict[tuple[str, str], list[_PendingCorrection]]" = {}
@@ -959,8 +960,9 @@ def _live_pending(user_id: str, session_id: str, now: Optional[float] = None) ->
     return keep
 
 
-def note_correction(user_id: str, session_id: str, new: str, old: str, utterance: str, earlier: "list[str]") -> None:
-    """Remember a member's correction for the rest of the window (in process; a restart forgets it - the window is minutes)."""
+def note_correction(user_id: str, session_id: str, new: str, old: str, utterance: str, earlier: "list[str]", *, fix: Any = None) -> None:
+    """Remember a member's correction for the rest of the window (in process; a restart forgets it - the window is minutes).
+    ``fix`` (pure): the only change it may make to a fact (``_PendingCorrection.fix``); without it, a swap of ``old`` for ``new``."""
     import time
 
     if not user_id or not session_id or _is_unidentified(user_id):
@@ -969,7 +971,7 @@ def note_correction(user_id: str, session_id: str, new: str, old: str, utterance
     entries = _live_pending(user_id, session_id)
     recent = [e for e in earlier if (e or "").strip()][:FIX_TURNS]      # newest first: the turns this correction follows
     entries.append(_PendingCorrection(new, old, " ".join((utterance or "").split()),
-                                      tuple(_norm(e) for e in recent), time.time()))
+                                      tuple(_norm(e) for e in recent), time.time(), fix))
     _PENDING[key] = entries[-8:]
     while len(_PENDING) > _PENDING_MAX_KEYS:
         _PENDING.pop(next(iter(_PENDING)))
@@ -992,15 +994,27 @@ def _swap_phrase(text: str, old: str, new: str) -> str:
 def correct_fact(user_id: str, session_id: Optional[str], fact: str, turn_text: str) -> Optional[FactCorrection]:
     """``FactCorrection(corrected_fact, correcting_utterance, old, new)`` when THIS member corrected, later in the SAME session, a value the fact holds
     and ``turn_text`` (the user turn the fact was mined from) is one of the turns that correction followed; else None. Pure
-    apart from the in-process registry. Newest correction wins."""
+    apart from the in-process registry. Newest correction wins; a value ``fix`` corrections then
+    corrected again (or back) is followed to where it stands now."""
     if not user_id or not session_id or _is_unidentified(user_id) or not fact or not turn_text:
         return None
-    for p in reversed(_live_pending(user_id, session_id)):
+    live = _live_pending(user_id, session_id)
+    for i, p in reversed(list(enumerate(live))):
         if not _derives_from(turn_text, p.earlier):
             continue
-        rx = _phrase_re(p.old)
-        if rx.search(fact) and rx.search(turn_text):
-            return FactCorrection(_swap_phrase(fact, p.old, p.new), p.utterance, p.old, p.new)
+        if p.fix is not None:
+            out = p.fix(fact)
+        else:
+            rx = _phrase_re(p.old)
+            out = _swap_phrase(fact, p.old, p.new) if rx.search(fact) and rx.search(turn_text) else None
+        if out is None:
+            continue
+        said, new = p.utterance, p.new
+        for later in live[i + 1:]:
+            again = later.fix(out) if later.fix is not None else None
+            if again is not None:
+                out, said, new = again, later.utterance, later.new
+        return FactCorrection(out, said, p.old, new)
     return None
 
 

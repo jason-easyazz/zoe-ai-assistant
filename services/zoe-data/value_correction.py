@@ -1794,6 +1794,19 @@ def _plain_subjects(texts: list, subject: str) -> int:
     return max(len(rels), len(surnames), len(ages), 1)
 
 
+def _strict_done(user_id: str, session_id: Optional[str], corr: Correction, user_message: str, earlier: Optional[list]) -> None:
+    """What a #3166 (``strict``) correction leaves behind once an edit has gone through, and never before: main's shapes' own side
+    effects, each about this person's this phrase only. No registry record: that holds ages, and these are never one. Never awaits."""
+    import correction_marker
+    from correction_apply import note_correction
+
+    _remember(user_id, corr, user_message)
+    if earlier is not None:         # a digest of an earlier turn still in flight stores the new value, not the old one again
+        note_correction(user_id, session_id, corr.new, corr.old, user_message, earlier, fix=lambda fact: rewrite(fact, corr))
+    if owner_noun(corr.subject) and corr.lead == _lead_key(["is"]):         # the one phrase an older shape's marker can be about too
+        correction_marker.retire_subject(user_id, (correction_marker.subject_key(corr.subject),))
+
+
 async def apply(user_message: str, user_id: str, session_id: Optional[str], *, svc=None,
                 speaker_verified: Optional[bool] = None, acting: "Optional[memory_actor.Acting]" = None, own: Optional[str] = None) -> int:
     """Supersede the member's stored rows the correction in ``user_message`` is about. Returns the rows rewritten (0 = nothing
@@ -1919,6 +1932,14 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             await _shadow_record(user_id, user_message, corr, displaced, (), *_reg_snap)
             return 0
         excerpt = " ".join(user_message.split())
+        earlier = None
+        if corr.strict and session_id:
+            try:        # read before the edit, so that nothing is awaited between a successful edit and its note
+                from memory_extractor import _load_recent_user_messages
+
+                earlier = list(await _load_recent_user_messages(user_id, session_id, user_message) or [])
+            except Exception:  # noqa: BLE001
+                pass
         done = 0
         tied = [r.id for r, _t in hits]
         for r, new_text in hits:
@@ -1928,7 +1949,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting)
             if ref is not None:
                 if corr.strict and not done and _registry_snapshot(user_id) == _reg_snap:      # not after a forget that ran meanwhile
-                    _remember(user_id, corr, user_message)
+                    _strict_done(user_id, session_id, corr, user_message, earlier)
                 done += 1
                 tied.append(getattr(ref, "id", None))
         if not corr.strict:         # a count ("six alpacas") is no age: the registry's one kind is not this

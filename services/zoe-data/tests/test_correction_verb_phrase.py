@@ -443,7 +443,7 @@ def test_gate_a_present_row_is_edited(store, effects, said, row, want):
     _seed(svc, row)
     assert vc.statement(said) is None and vc.read(said, said).strict
     assert _apply(svc, said) == 1 and _approved(col) == [want]
-    assert effects == ["remember"]                      # a late writer's old value is still caught
+    assert effects == ["remember", "note"]                      # a late writer's old value is still caught
 
 
 @pytest.mark.parametrize("said,row", [
@@ -557,7 +557,7 @@ def test_a_correction_in_the_members_own_words_edits_beside_unrelated_pasted_tex
     svc, col = store
     _seed(svc, ACC)
     assert _turn(monkeypatch, svc, said) == 1
-    assert KIN + "oboe" in _approved(col) and ACC not in _approved(col) and effects == ["remember"]
+    assert KIN + "oboe" in _approved(col) and ACC not in _approved(col) and effects == ["remember", "note"]
 
 
 @pytest.mark.parametrize("own", [None, "", "\n.\n"])
@@ -650,7 +650,7 @@ def test_one_edit_that_happened_is_remembered_whatever_the_next_row_does(store, 
         return await real(*a, **k)
     monkeypatch.setattr(svc, "review", review)
     _apply(svc, T2)
-    assert len(asked) == 2 and effects == ["remember"] and vc.superseded_by_correction(UID, BARE + "accordion")
+    assert len(asked) == 2 and effects == ["remember", "note"] and vc.superseded_by_correction(UID, BARE + "accordion")
 
 
 def test_a_forget_that_ran_during_the_edit_leaves_nothing_remembered(store, effects, monkeypatch):
@@ -667,6 +667,161 @@ def test_a_forget_that_ran_during_the_edit_leaves_nothing_remembered(store, effe
         return ref
     monkeypatch.setattr(svc, "review", review)
     assert _apply(svc, T2) == 1 and effects == [] and not vc._REMEMBERED
+
+
+# ── every side effect an edit has, main's shapes beside the new ones (the table in the PR) ────────────────────────
+
+UTE_KEY, BOAT_KEY = "rolf's ute", "rolf's boat"
+OLD_SAID, NEW_SAID = "actually Rolf's ute is purple, not turquoise", CP          # one correction, as main's shape and as a new one
+
+
+def _state(monkeypatch, svc, said, ending):
+    """What is left after ``said`` ends as ``ending``: through the real ``apply`` and the real marker hook that follows it."""
+    import correction_apply as ca
+    import correction_marker as cm
+    import memory_extractor
+    import memory_value_registry as reg
+
+    asked = []
+
+    async def recent(*_a, **_k):
+        return ["Rolf's ute is turquoise"]
+
+    async def shadow(*_a, **_k):
+        asked.append(1)
+
+    async def saved(*_a, **_k):
+        return "this-turn"
+
+    async def nothing_forgotten(*_a, **_k):
+        return False
+    monkeypatch.setenv("ZOE_CORRECTION_PENDING_MARKER", "1")
+    monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
+    monkeypatch.setattr(vc, "_shadow_record", shadow)
+    monkeypatch.setattr(cm, "_find_turn_id", saved)
+    monkeypatch.setattr(cm, "_names_forgotten", nothing_forgotten)
+    monkeypatch.setattr(cm, "_opted_out", nothing_forgotten)
+    monkeypatch.setattr(ca, "_PENDING", {})
+    cm.reset()
+    cm.put(UID, "older-ute", keys=(cm.subject_key(UTE_KEY),))
+    cm.put(UID, "older-boat", keys=(cm.subject_key(BOAT_KEY),))
+    real = svc.review
+
+    async def review(*a, **k):
+        if ending == "refused":
+            return None
+        if ending == "raised":
+            raise RuntimeError("the store went away")
+        ref = await real(*a, **k)
+        if ending == "forgotten":                       # what every forget does to these stores
+            reg._partial_bump(UID)
+            vc.forget_user(UID)
+            cm.forget_user(UID)
+        return ref
+    monkeypatch.setattr(svc, "review", review)
+    _seed(svc, "Rolf's ute is green" if ending == "no_row" else UTE_ROW)
+
+    async def turn():
+        n = await vc.apply(said, UID, "s2", svc=svc, own=said)
+        await cm.note_turn(said, UID, "s2", rewrote=n)
+        return n
+    n = asyncio.run(turn())
+    marks = {m.turn_id for m in cm.pending(UID)}
+    cm.reset()
+    return {"edited": n, "note": bool(ca._PENDING), "remembered": bool(vc._live(UID)), "registry": bool(asked), "markers": marks}
+
+
+BOTH = {"older-ute", "older-boat"}
+
+
+@pytest.mark.parametrize("said,ending,edited,note,remembered,registry,markers", [
+    # main's shape: note and remembered before the edit, whatever comes of it; the registry is asked unless the edit raised
+    (OLD_SAID, "success", 1, True, True, True, {"older-boat"}),
+    (OLD_SAID, "no_row", 0, True, True, True, BOTH | {"this-turn"}),
+    (OLD_SAID, "refused", 0, True, True, True, BOTH | {"this-turn"}),
+    (OLD_SAID, "raised", 0, True, True, False, BOTH | {"this-turn"}),
+    (OLD_SAID, "forgotten", 1, True, False, True, set()),
+    # a new shape: all of it only once an edit has gone through, none of it after a forget; never the registry (it holds ages)
+    (NEW_SAID, "success", 1, True, True, False, {"older-boat"}),
+    (NEW_SAID, "no_row", 0, False, False, False, BOTH | {"this-turn"}),
+    (NEW_SAID, "refused", 0, False, False, False, BOTH | {"this-turn"}),
+    (NEW_SAID, "raised", 0, False, False, False, BOTH | {"this-turn"}),
+    (NEW_SAID, "forgotten", 1, False, False, False, set()),
+])
+def test_every_side_effect_of_an_edit(store, monkeypatch, said, ending, edited, note, remembered, registry, markers):
+    svc, _col = store
+    assert vc.read(said, said).strict is (said is NEW_SAID)
+    assert _state(monkeypatch, svc, said, ending) == {"edited": edited, "note": note, "remembered": remembered, "registry": registry,
+                                                      "markers": markers}
+
+
+def test_a_correction_of_another_phrase_retires_no_marker_of_the_person(store, monkeypatch):
+    import correction_marker as cm
+
+    svc, _col = store
+    _seed(svc, "Abbot looks after eight alpacas")
+    cm.reset()
+    cm.put(UID, "his-age", keys=(cm.subject_key("abbot"),))
+    assert _apply(svc, ALPACAS) == 1 and [m.turn_id for m in cm.pending(UID)] == ["his-age"]
+    cm.reset()
+
+
+def _digest_in_flight(monkeypatch, svc, turn, facts, said):
+    """The real digest of ``turn``: started, held in its model call while the member says each of ``said``, then finished."""
+    import correction_apply as ca
+    import memory_extractor
+
+    async def recent(*_a, **_k):
+        return [turn]
+    monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
+    monkeypatch.setattr(ca, "_PENDING", {})
+    _patch_llm(monkeypatch, [{"type": "relationship", "fact": f} for f in facts])
+    client = memory_digest.httpx.AsyncClient
+    real, applied = client.post, []
+
+    async def post(self, *a, **k):
+        while len(applied) < len(said):
+            applied.append(0)
+            applied[-1] = await vc.apply(said[len(applied) - 1], UID, "s", svc=svc, own=said[len(applied) - 1])
+        return await real(self, *a, **k)
+    monkeypatch.setattr(client, "post", post)
+    asyncio.run(memory_digest.run_turn_digest(UID, turn, session_id="s"))
+    return applied
+
+
+@pytest.mark.parametrize("fact", [KIN + "accordion", BARE + "accordion"], ids=["same-words", "bare"])
+def test_a_digest_in_flight_never_adds_the_old_value_again(store, monkeypatch, fact):
+    svc, col = store
+    _seed(svc, ACC)
+    assert _digest_in_flight(monkeypatch, svc, T1, [fact], [T2]) == [1]
+    rows = _approved(col)
+    assert KIN + "oboe" in rows and not [r for r in rows if "accordion" in r], rows
+
+
+def test_a_digest_in_flight_keeps_every_other_fact_of_the_turn(store, monkeypatch):
+    """The note is about one person and one phrase: the same value in another fact of the same turn is not touched."""
+    svc, col = store
+    turn = "my nephew Abbot looks after eight alpacas and my niece Quenda looks after eight goats"
+    goats = "User's niece Quenda looks after eight goats"
+    _seed(svc, "User's nephew Abbot looks after eight alpacas")
+    assert _digest_in_flight(monkeypatch, svc, turn, ["User's nephew Abbot looks after eight alpacas", goats], [C2]) == [1]
+    assert _approved(col) == ["User's nephew Abbot looks after six alpacas", goats]
+
+
+@pytest.mark.parametrize("last", ["viola", "accordion"], ids=["on", "back"])
+def test_a_digest_in_flight_follows_a_value_corrected_twice(store, monkeypatch, last):
+    svc, col = store
+    _seed(svc, ACC)
+    assert _digest_in_flight(monkeypatch, svc, T1, [ACC], [T2, MIX + f"Lumessa is learning the {last}, not oboe"]) == [1, 1]
+    assert _approved(col) == [KIN + last]
+
+
+def test_no_row_no_note_and_the_digest_in_flight_stores_what_was_said(store, monkeypatch):
+    import correction_apply as ca
+
+    svc, col = store
+    assert _digest_in_flight(monkeypatch, svc, T1, [ACC], [T2]) == [0]
+    assert not ca._PENDING and _approved(col) == [ACC]
 
 
 def test_new_shapes_never_push_an_older_one_out_of_the_bounded_memory(store):
