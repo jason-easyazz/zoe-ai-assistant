@@ -272,9 +272,9 @@ def _seed_linked(svc, col, row, **meta):
     ([("p-aunt", "Lumessa"), ("p-two", "Lumessa")], LINKED, "namesake"),              # the namesake has no row of her own
     ([("p-aunt", "Lumessa"), ("p-two", "Lumessa Finch")], LINKED, "namesake"),        # a whole-name hit does not hide her
     ([("p-aunt", "Lumessa"), ("p-two", "lumessa")], {}, "namesake"),                  # an unlinked row
-    ([("p-two", "Lumessa")], LINKED, "other_person"),                                 # the one Lumessa on file is not the row's person
-    ([], LINKED, "other_person"),
-    (None, LINKED, "unreadable"), (None, {}, "unreadable"), ("no table", {}, "unreadable"),
+    ([("p-two", "Lumessa")], LINKED, "linked_elsewhere"),                                 # the one Lumessa on file is not the row's person
+    ([], LINKED, "linked_elsewhere"),
+    (None, LINKED, "graph_unreadable"), (None, {}, "graph_unreadable"), ("no table", {}, "graph_unreadable"),
 ])
 def test_the_people_graph_stops_the_edit(store, graph, effects, caplog, people, link, why):
     import logging
@@ -322,7 +322,7 @@ def test_a_row_waiting_for_another_or_an_unreadable_name_is_left_alone(store, gr
     _seed_linked(svc, col, ACC, **link)
     graph(people)
     assert _apply(svc, T2) == 0 and _approved(col) == [ACC]
-    assert effects == [] and not vc._REMEMBERED and "why=other_person" in caplog.text
+    assert effects == [] and not vc._REMEMBERED and "why=linked_elsewhere" in caplog.text
 
 
 @pytest.mark.parametrize("people", [[], [("p-aunt", "Lumessa")]], ids=["nobody-on-file", "on-file"])
@@ -1039,6 +1039,187 @@ def test_new_shapes_never_push_an_older_one_out_of_the_bounded_memory(store):
     assert len(vc._live(UID)) == 16 and vc.superseded_by_correction(UID, "Abbot is eight")
 
 
+# ── the relation word of a row is an open slot; every correction that changes nothing says why ──────────────────────
+
+KEV, KEV2 = "correction: Kevin sells pumpkins, not beetroot", "actually I mixed that up, Kevin is learning the bassoon, not banjo"
+SELLS, LEARNS = "User's {} Kevin sells beetroot at the weekend market", "User's {} Kevin is learning the banjo"
+UNLISTED = ["grandad", "granddad", "nanna", "pop", "grandson", "granddaughter", "stepdad", "step-mum", "great-aunt", "mother-in-law", "godfather",
+            "teacher", "coach", "workmate", "carer", "landlord", "missus", "ex"]
+
+
+def _why(caplog):
+    return [m.split("why=")[1] for m in (r.getMessage() for r in caplog.records) if m.startswith("VALUE_CORRECTION_STRICT_STOP")]
+
+
+@pytest.fixture
+def log(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    return caplog
+
+
+@pytest.mark.parametrize("rel", UNLISTED)
+def test_shape_a_the_only_row_has_a_relation_word_no_list_holds(store, log, rel):
+    svc, col = store
+    _seed(svc, SELLS.format(rel))
+    assert _apply(svc, KEV) == 1 and _approved(col) == [SELLS.format(rel).replace("beetroot", "pumpkins")]
+    assert "beetroot" not in _packet(svc) and _why(log) == []
+
+
+@pytest.mark.parametrize("rel", UNLISTED)
+def test_shape_b_a_compact_row_beside_a_relation_worded_row(store, rel):
+    svc, col = store
+    _seed(svc, LEARNS.format(rel), "Kevin: learning the banjo")
+    assert _apply(svc, KEV2) == 2
+    assert _approved(col) == sorted([LEARNS.format(rel).replace("banjo", "bassoon"), "Kevin: learning the bassoon"])
+    assert "banjo" not in _packet(svc)
+
+
+def test_shape_c_another_persons_same_fact_is_untouched(store):
+    svc, col = store
+    other = "User's workmate Quenda sells beetroot at the weekend market"
+    _seed(svc, SELLS.format("grandad"), other)
+    assert _apply(svc, KEV) == 1
+    assert _approved(col) == sorted([SELLS.format("grandad").replace("beetroot", "pumpkins"), other])
+
+
+@pytest.mark.parametrize("row", [
+    SELLS.format("Grandad"), SELLS.format("Mary"), SELLS.format("mother-in-Law"), SELLS.format("grandad2"),       # not one lower-case word
+    SELLS.format("retired workmate"), SELLS.format("grandad and"), SELLS.format("grandad,"),                       # more than one word
+    *[SELLS.format(w) for w in ("old", "dear", "late", "other", "own", "little", "big", "good", "new", "the", "favourite")],     # no relation
+    "User met grandad Kevin sells beetroot", "Quenda's grandad Kevin sells beetroot", "grandad Kevin sells beetroot",
+    "User's grandad kevin sells beetroot",                                                                         # not written as a name
+])
+def test_what_the_open_slot_does_not_take(store, log, row):
+    svc, col = store
+    _seed(svc, row)
+    assert _apply(svc, KEV) == 0 and _approved(col) == [row] and _why(log) == ["opener"]
+
+
+@pytest.mark.parametrize("row,said", [
+    ("User's dentist appointment is on Thursday", "actually I mixed that up, appointment is on Friday, not Thursday"),
+    ("User's swimming practice is on Monday", "actually I mixed that up, practice is on Friday, not Monday"),
+    ("User's grandad now sells beetroot", "correction: my grandad now sells pumpkins, not beetroot"),
+])
+def test_a_common_noun_after_the_slot_is_no_person(store, row, said):
+    svc, col = store
+    _seed(svc, row)
+    assert _apply(svc, said) == 0 and _approved(col) == [row]
+
+
+@pytest.mark.parametrize("row", [SELLS.format("best friend"), SELLS.format("Uncle"), "User's uncle kevin sells beetroot", "my uncle Kevin sells beetroot"])
+def test_a_relation_the_older_readers_know_opens_a_row_as_before(store, row):
+    svc, col = store
+    _seed(svc, row)
+    assert _apply(svc, KEV) == 1 and _approved(col) == [row.replace("beetroot", "pumpkins")]
+
+
+@pytest.mark.parametrize("other", [
+    "User's workmate Kevin lives in Perth", "User's uncle Kevin lives in Perth", "Kevin is the user's workmate", "Kevin is the user's favourite teacher",
+    "User's retired workmate Kevin lives in Perth", "User went to Perth with user's workmate Kevin",
+])
+@pytest.mark.parametrize("rel", ["grandad", "nephew"])
+def test_two_relation_words_of_one_name_stop_the_edit_listed_or_not(store, effects, log, rel, other):
+    svc, col = store
+    rows = sorted([SELLS.format(rel), other])
+    _seed(svc, *rows)
+    assert _apply(svc, KEV) == 0 and _approved(col) == rows
+    assert _why(log) == ["two_relations"] and effects == [] and not vc._REMEMBERED
+
+
+@pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad", "User's grandad knows Kevin", "Kevin likes tea"])
+def test_control_the_same_word_or_none_is_one_person(store, other):
+    svc, col = store
+    _seed(svc, SELLS.format("grandad"), other)
+    assert _apply(svc, KEV) == 1 and other in _approved(col)
+
+
+def test_two_people_with_the_same_slot_word_stop_the_edit(store, graph, effects, log):
+    """Two workmates called Kevin: known from the people graph, and from the rows' own links."""
+    svc, col = store
+    rows = sorted([SELLS.format("workmate"), "User's workmate Kevin lives in Perth"])
+    _seed(svc, *rows)
+    graph([("p-1", "Kevin"), ("p-2", "Kevin")])
+    assert _apply(svc, KEV) == 0
+    next(m for d, m in col.rows.values() if "beetroot" in d).update(entity_type="person", entity_id="p-2")
+    graph([("p-1", "Kevin")])
+    assert _apply(svc, KEV) == 0
+    assert _approved(col) == rows and _why(log) == ["namesake", "linked_elsewhere"] and effects == []
+
+
+@pytest.mark.parametrize("said,row,want", [
+    ("correction: my grandad Kevin sells pumpkins, not beetroot", "grandad", 1), ("correction: my mother-in-law Kevin sells pumpkins, not beetroot", "mother-in-law", 1),
+    ("correction: my workmate Kevin sells pumpkins, not beetroot", "grandad", "relation_differs"), ("correction: my uncle Kevin sells pumpkins, not beetroot", "grandad", "relation_differs"),
+    ("correction: my old Kevin sells pumpkins, not beetroot", "grandad", 0), ("correction: my retired workmate Kevin sells pumpkins, not beetroot", "workmate", 0),
+])
+def test_the_relation_word_said_in_the_correction(store, log, said, row, want):
+    svc, col = store
+    _seed(svc, SELLS.format(row))
+    assert _apply(svc, said) == (1 if want == 1 else 0)
+    assert ("pumpkins" in _approved(col)[0]) is (want == 1) and _why(log) == ([want] if isinstance(want, str) else [])
+
+
+def _refuse(svc, monkeypatch, how):
+    async def review(*_a, **_k):
+        if how == "error":
+            raise RuntimeError("Kevin sells beetroot")
+    monkeypatch.setattr(svc, "review", review)
+
+
+STOPS = {
+    "no_row": ["Kevin likes tea"], "opener": [SELLS.format("old")], "relation_differs": [SELLS.format("uncle")],
+    "value_unclear": ["Kevin sells beetroot and pumpkins"], "negated": ["Kevin never sells beetroot"], "other_phrase": ["Kevin grows beetroot"],
+    "time_mismatch": ["Kevin used to sell beetroot"], "follower": ["Kevin sells beetroot seedlings"],
+    "too_many": ["Kevin sells beetroot", "Kevin sells beetroot at the market", "Kevin: sells beetroot", "User's grandad Kevin sells beetroot"],
+    "two_relations": [SELLS.format("grandad"), "User's workmate Kevin likes tea"], "two_people": ["Kevin sells beetroot", "Kevin Tandry is 41", "Kevin Moss is 40"],
+    "namesake": [SELLS.format("grandad")], "linked_elsewhere": [SELLS.format("grandad")], "graph_unreadable": [SELLS.format("grandad")],
+    "unverified": [SELLS.format("grandad")], "unidentified": [SELLS.format("grandad")],
+    "not_own_words": [SELLS.format("grandad")], "opted_out": [SELLS.format("grandad")], "refused": [SELLS.format("grandad")], "error": [SELLS.format("grandad")],
+}
+
+
+def test_every_code_has_a_case():
+    assert set(STOPS) == vc.STRICT_STOPS
+
+
+@pytest.mark.parametrize("why", sorted(STOPS))
+def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, effects, caplog, why):
+    import logging
+
+    import user_prefs
+
+    caplog.set_level(logging.DEBUG)
+    svc, col = store
+    _seed(svc, *STOPS[why])
+    caplog.clear()
+    said = "correction: my grandad Kevin sells pumpkins, not beetroot" if why == "relation_differs" else KEV
+    own = "" if why == "not_own_words" else said
+    if why == "opted_out":
+        async def out(_uid):
+            return True
+        monkeypatch.setattr(user_prefs, "is_memory_opted_out", out)
+    if why in ("refused", "error"):
+        _refuse(svc, monkeypatch, why)
+    if why == "linked_elsewhere":
+        next(iter(col.rows.values()))[1].update(entity_type="person", entity_id="p-9")
+    graph({"namesake": [("p-1", "Kevin"), ("p-2", "Kevin")], "graph_unreadable": None}.get(why, []))
+    who = "guest" if why == "unidentified" else UID
+    assert asyncio.run(vc.apply(said, who, "s2", svc=svc, own=own, speaker_verified=False if why == "unverified" else None)) == 0
+    assert _approved(col) == sorted(STOPS[why]) and _why(caplog) == [why] and effects == [] and not vc._REMEMBERED
+    lines = [r.getMessage() for r in caplog.records if r.name == vc.logger.name]
+    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "refused": 1}.get(why, 0)
+    assert lines[-1] == f"VALUE_CORRECTION_STRICT_STOP user={who} rows={rows} why={why}"
+    assert not [w for line in lines for w in ("kevin", "beetroot", "pumpkin", "grandad", "workmate") if w in line.lower()]
+
+
+@pytest.mark.parametrize("said", ["Kevin sells pumpkins", "actually Margaret is 76, not 78", "is it pumpkins, not beetroot?"])
+def test_control_a_turn_that_is_no_such_correction_logs_no_stop(store, log, said):
+    svc, _col = store
+    _seed(svc, "Kevin sells beetroot")
+    assert _apply(svc, said) == 0 and _why(log) == []
+
+
 # ── known limits: read by nothing, exactly as before ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("row,said", [
@@ -1049,6 +1230,8 @@ def test_new_shapes_never_push_an_older_one_out_of_the_bounded_memory(store):
     ("User's aunt Lumessa is learning the accordion", "actually Lumessa is learning the double bass, not the accordion"),    # one word for two
     ("Lumessa studied the accordion", "actually I mixed that up, Lumessa was studying the oboe, not accordion"),     # -ied is not folded to -ying
     ("Lumessa was studying the accordion", "actually I mixed that up, Lumessa studied the oboe, not accordion"),
+    ("User's grandad sells beetroot", KEV), ("Kevin is the user's grandad and sells beetroot", KEV), ("Kevin, the user's grandad, sells beetroot", KEV),
+    ("User has a grandad named Kevin who sells beetroot", KEV), ("User's retired workmate Kevin sells beetroot", KEV),
 ])
 def test_known_limits_change_nothing(store, row, said):
     svc, col = store

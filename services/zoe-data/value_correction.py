@@ -11,7 +11,9 @@ SAME session. This is the always-on, post-turn tier of the same machinery (it re
   not 6" / "Anaya is 7 now" (``old`` None: an AGE restatement). A subject is a name, or "my <relation>". A bare value pair
   ("Tea, not coffee") is never read: the subject is what keeps it from rewriting an unrelated row. Also "<cue> <name> <verb phrase>
   <new>, not <old>" ("actually I mixed that up, Lumessa is learning the oboe, not accordion", "... looks after six alpacas, not
-  eight"; ``_new_not_old``, #3166): applied only to a row that says the same phrase of that person with the old value.
+  eight"; ``_new_not_old``, #3166): applied only to a row that says the same phrase of that person with the old value. The relation such a
+  row opens with ("User's grandad Kevin ...") may be ANY one word (``_opens_on``), and a correction of this kind that changes nothing
+  logs one ``VALUE_CORRECTION_STRICT_STOP why=<code of STRICT_STOPS>`` line.
 * ``apply(...)`` finds the member's approved rows that name the subject AND hold the old value as a whole word (an age: the
   subject's age number), and supersedes each through ``MemoryService.review(edit)`` under the user-class writer
   ``conversation_correction`` with the member's own words as the anchor - the new row is USER-STATED, the old one is
@@ -368,6 +370,17 @@ NEW_NOT_OLD_CUES = (
 )
 _VCUE_RE = re.compile(rf"^\s*(?:(?:{'|'.join(NEW_NOT_OLD_CUES)})(?![A-Za-z'’])[\s,.;:!\-–—]*)+", re.IGNORECASE)
 _VKIN_RE = re.compile(rf"^(?:my|our)\s+(?P<kin>{_REL}|neighbou?r|colleague|flatmate|housemate|mate)\s+(?=[A-Za-z])", re.IGNORECASE)
+#: ONE relation word, whatever it is ("grandad", "workmate", "mother-in-law"): letters, inner hyphens. ``_open_kin`` judges it
+_KIN_WORD = r"[^\W\d_]+(?:-[^\W\d_]+)*"
+#: words that are never a relation in that place ("User's old Rolf"). A DENY list: what it misses is read as a relation, and the other gates
+#: still decide. The match itself has no list - a closed one missed "grandad" twice (#3166)
+NOT_A_RELATION = frozenset({
+    "the", "a", "an", "my", "our", "your", "his", "her", "their", "its", "this", "that", "these", "those", "some", "any", "every", "each", "no",
+    "not", "and", "or", "of", "in", "on", "at", "to", "for", "from", "with", "by", "about", "is", "are", "was", "were", "has", "had", "have",
+    "old", "older", "oldest", "elder", "eldest", "new", "young", "younger", "youngest", "dear", "dearest", "late", "former", "other", "another",
+    "own", "little", "big", "small", "tall", "good", "best", "great", "nice", "lovely", "favourite", "favorite", "closest", "only", "same",
+    "actual", "real", "first", "second", "last", "next", "current", "previous"})
+_VOPEN_KIN_RE = re.compile(rf"^(?i:my|our)\s+(?P<kin>{_KIN_WORD})\s+(?=[A-Za-z])")
 _VPAIR_RE = re.compile(rf"^(?P<subj>{_WORD})\s+(?P<phrase>[A-Za-z0-9'’\- ]+?)\s*,?\s+(?:and\s+)?not\s+(?P<o>[A-Za-z0-9'’\- ]+?)\s*[.!]*$", re.IGNORECASE)
 _ARTICLES = frozenset({"a", "an", "the"})
 #: words of a verb phrase that say nothing about WHICH fact it is. Never a negator, a past or a modal: "was", "used to", "never" must match
@@ -433,6 +446,11 @@ def _lead_key(words) -> Optional[tuple]:
     return (time, *(w if passive and w.endswith("ed") else _stem(w) for w in real))
 
 
+def _open_kin(word: str) -> Optional[str]:
+    """``word`` when it can stand in the open relation slot: in lower case (a capital may start a name), not one of ``NOT_A_RELATION``. Pure."""
+    return word if word == word.lower() and word not in NOT_A_RELATION else None
+
+
 def _fold_noun(word: str) -> str:
     from memory_authority import _stem
 
@@ -458,7 +476,9 @@ def _new_not_old(sentence: str) -> Optional[Correction]:
     if cue is None:
         return None
     rest = sentence[cue.end():].strip()
-    kin = _VKIN_RE.match(rest)
+    kin = _VKIN_RE.match(rest) or _VOPEN_KIN_RE.match(rest)
+    if kin and kin.re is _VOPEN_KIN_RE and not _open_kin(kin.group("kin")):
+        kin = None
     said = rest[kin.end():] if kin else rest
     kin_word = kin.group("kin").lower() if kin else None
     known = statement(f"actually {said}")
@@ -938,8 +958,15 @@ _POSSESSION = ("has", "owns", "drives", "rides", "keeps")
 _ROW_KIN_RE = re.compile(r"^(?:the\s+)?(?:user['’]?s|my|our)\s+(?:[a-z\-]+\s+)?(?P<kin>[a-z\-]+)\s+$", re.IGNORECASE)
 
 
-def _row_kin(row_text: str, name: str) -> Optional[str]:
-    """The relation a row gives ``name``: "User's aunt Lumessa ..." / "Lumessa is the user's aunt" -> "aunt", else None. Pure."""
+#: the open relation slot of a row: its own opening, ONE word, straight before the name ("User's grandad Kevin ...")
+_ROW_SLOT_RE = re.compile(rf"^\s*(?i:the\s+)?(?i:user['’]?s)\s+(?P<kin>{_KIN_WORD})\s+$")
+#: where else a row may give the name a relation, read ONLY to notice that the name has two of them (``_row_kin``): never to edit
+_ROW_ANY_KIN_RES = (re.compile(rf"(?i:my|our|user['’]?s)\s+(?P<more>{_KIN_WORD}\s+)?(?P<kin>{_KIN_WORD})\s+$"),
+                    re.compile(rf"\s+is\s+(?i:the\s+)?(?i:my|our|user['’]?s)\s+(?:(?:{'|'.join(sorted(NOT_A_RELATION))})\s+)*(?P<kin>{_KIN_WORD})(?![\w'’-])"))
+
+
+def _listed_kin(row_text: str, name: str) -> Optional[str]:
+    """The relation a row gives ``name`` when it is one of the words the older readers know ("aunt", "best friend"). Pure."""
     from memory_gate import _EVT_REL
 
     m = _subject_re(name).search(row_text or "")
@@ -947,66 +974,116 @@ def _row_kin(row_text: str, name: str) -> Optional[str]:
         return None
     rel = rf"(?P<kin>{_REL}|{_EVT_REL}|colleague)"
     got = (re.search(rf"(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}\s+$", row_text[:m.start()], re.IGNORECASE)
-           or re.match(rf"\s+is\s+(?:the\s+)?(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}\b", row_text[m.end():], re.IGNORECASE))
+           or re.match(rf"\s+is\s+(?:the\s+)?(?:my|our|user['’]?s)\s+(?:[a-z\-]+\s+)?{rel}(?![\w-])", row_text[m.end():], re.IGNORECASE))
     return got.group("kin").lower() if got else None
 
 
-def _rewrite_strict(text: str, corr: Correction) -> Optional[str]:
-    """``text`` with the value of a ``strict`` correction replaced, or None: the one row test of every #3166 shape. "Rolf's ute is purple"
-    is tried on a row about "Rolf's ute", then on one that says Rolf HAS a ute now ("Rolf drives a turquoise ute"). Pure."""
+def _row_kin(row_text: str, name: str) -> Optional[str]:
+    """The relation a row gives ``name``, whatever word it is: "User's grandad Kevin ..." / "Kevin is the user's grandad" -> "grandad", else
+    None. Wider than what may be EDITED: it answers "does this name have two relations", where a word too many costs only a miss. Pure."""
+    kin = _listed_kin(row_text, name)
+    m = None if kin else _subject_re(name).search(row_text or "")
+    if not m:
+        return kin
+    got = _ROW_ANY_KIN_RES[0].search(row_text[:m.start()])
+    if got and _open_kin(got.group("kin")) and not (got.group("more") and _phrase_time([got.group("kin")])):     # not "User's sister knows Kevin"
+        return got.group("kin")
+    got = _ROW_ANY_KIN_RES[1].match(row_text[m.end():])
+    return _open_kin(got.group("kin")) if got else None
+
+
+def _opens_on(head: str, name_as_written: str, listed: Optional[str]) -> bool:
+    """Does a row that has ``head`` before the name open on that person? Nothing before it, a relation the older readers know, or the open
+    slot: "User's <one word> <Name>", the name written as one ("User's dentist appointment" names nobody). Pure."""
+    if not head.strip() or (listed and _ROW_KIN_RE.match(head)):
+        return True
+    slot = _ROW_SLOT_RE.match(head)
+    return bool(slot and _open_kin(slot.group("kin")) and name_as_written[:1].isupper())
+
+
+#: why a row that names the person was left alone, the nearest miss last. With ``_APPLY_STOPS`` the closed set of ``why=`` codes
+_ROW_STOPS = ("no_row", "opener", "relation_differs", "value_unclear", "negated", "other_phrase", "time_mismatch", "follower")
+_APPLY_STOPS = ("unverified", "unidentified", "not_own_words", "opted_out", "too_many", "two_relations", "namesake", "linked_elsewhere",
+                "graph_unreadable", "two_people", "refused", "error")
+STRICT_STOPS = frozenset(_ROW_STOPS + _APPLY_STOPS)
+
+
+def _strict_stop(user_id: str, why: str, rows: int = 0) -> int:
+    """The ONE line of a ``strict`` correction that changed nothing: a code of ``STRICT_STOPS`` and a count, never a name, a value or a row."""
+    logger.info("VALUE_CORRECTION_STRICT_STOP user=%s rows=%d why=%s", user_id, rows, why if why in STRICT_STOPS else "error")
+    return 0
+
+
+def _strict_row(text: str, corr: Correction) -> tuple:
+    """``(new text or None, code of _ROW_STOPS)``: the one row test of every #3166 shape. "Rolf's ute is purple" is tried on a row about
+    "Rolf's ute", then on one that says Rolf HAS a ute now ("Rolf drives a turquoise ute"). Pure."""
     if not corr.strict or not corr.lead or not corr.old:
-        return None
-    out = _swap_in_row(text, corr, corr.subject, corr.noun, {corr.lead})
+        return None, "no_row"
+    out, why = _swap_in_row(text, corr, corr.subject, corr.noun, {corr.lead})
     on = owner_noun(corr.subject)
     if out is None and on and corr.lead == ("present", "is"):
-        out = _swap_in_row(text, corr, on[0], on[1], {_lead_key([w]) for w in _POSSESSION})
-    return out
+        out, also = _swap_in_row(text, corr, on[0], on[1], {_lead_key([w]) for w in _POSSESSION})
+        why = also if out is not None else max(why, also, key=_ROW_STOPS.index)
+    if out is not None and drops_value(text, out):
+        return None, "value_unclear"
+    return out, why
 
 
-def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], leads: set) -> Optional[str]:
-    """The row must OPEN on ``name`` (bare, or after "User's <relation>", the same one when the correction names it), say one of ``leads``
+def _rewrite_strict(text: str, corr: Correction) -> Optional[str]:
+    """``text`` with the value of a ``strict`` correction replaced, or None (``_strict_row``). Pure."""
+    return _strict_row(text, corr)[0]
+
+
+def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], leads: set) -> tuple:
+    """The row must OPEN on ``name`` (``_opens_on``; the same relation when the correction names one), say one of ``leads``
     (verb phrase and time, ``_lead_key``) and nothing else before the old value, hold no negation, hold the old value once and end the
     thing there (with ``noun``: that noun follows): "Lumessa dropped the accordion", "Lumessa's son is learning the accordion" and
-    "Lumessa is learning the accordion teacher's name" are other facts. Pure."""
+    "Lumessa is learning the accordion teacher's name" are other facts. ``(new text, "")``, or None and which of these it failed. Pure."""
     sm = _subject_re(name).search(text)
     if not sm:
-        return None
+        return None, "no_row"
     head, tail = text[:sm.start()], text[sm.end():]
-    kin = _row_kin(text, name)
-    if (head.strip() and not (kin and _ROW_KIN_RE.match(head))) or (corr.kin and kin and corr.kin != kin):
-        return None
     old_n = number_of(corr.old)
     old_words = [w.lower() for w in corr.old.split()]
     toks = list(_TOKEN_RE.finditer(tail))
     low = [t.group(0).lower().replace("’", "'") for t in toks]
-    if any(w in ("not", "no", "never", "without", "anymore") or w.endswith("n't") for w in low):
-        return None
     k = len(old_words)
     at = [i for i in range(len(low) - k + 1)
           if (number_of(low[i]) == old_n if old_n is not None else low[i:i + k] == old_words)]
+    if not at:
+        return None, "no_row"
+    if not _opens_on(head, sm.group(0), _listed_kin(text, name)):
+        return None, "opener"
+    kin = _row_kin(text, name)
+    if corr.kin and kin and corr.kin != kin:
+        return None, "relation_differs"
+    if any(w in ("not", "no", "never", "without", "anymore") or w.endswith("n't") for w in low):
+        return None, "negated"
     if len(at) != 1 or re.search(rf"(?<![A-Za-z0-9'’]){re.escape(corr.new)}(?![A-Za-z0-9'’])", text, re.IGNORECASE):
-        return None
+        return None, "value_unclear"
     i, after = at[0], low[at[0] + k:]
     gap = tail[:toks[i].start()]
     if re.search(r"[^A-Za-z0-9'’\-\s:]", gap) or ":" in gap.lstrip()[1:]:
-        return None                         # other punctuation: another clause (a compact "Name: ..." row has its colon first)
-    if _lead_key(low[:i]) not in leads:
-        return None
+        return None, "other_phrase"         # other punctuation: another clause (a compact "Name: ..." row has its colon first)
+    said = _lead_key(low[:i])
+    if said not in leads:
+        aux = said is not None and len(said) == 2 and said[1] in _LEAD_AUX
+        return None, "time_mismatch" if said and any(said[0] != k[0] and (said[1:] == k[1:] or (aux and k[1:] == ("is",))) for k in leads) else "other_phrase"
     end = toks[i + k - 1].end()
     if noun:
         if not after or _fold_noun(after[0]) != _fold_noun(noun):
-            return None
+            return None, "follower"
         if after[0].endswith("'s") or not _NOUN_ENDS_RE.match(tail[toks[i + k].end():]):
-            return None
+            return None, "follower"
     elif re.match(r"['’]", tail[end:]) or (after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[end:])):
-        return None
+        return None, "follower"
     was = tail[toks[i].start():end]
     new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new
     before = tail[:toks[i].start()]
     if i and low[i - 1] in ("a", "an"):     # "an electrician" -> "a plumber"
         art = "an" if new[:1].lower() in "aeiou" else "a"
         before = before[:toks[i - 1].start()] + (art.capitalize() if toks[i - 1].group(0)[:1].isupper() else art) + before[toks[i - 1].end():]
-    return text[:sm.end()] + before + new + tail[end:]
+    return text[:sm.end()] + before + new + tail[end:], ""
 
 
 _FILLER = frozenset({"the", "a", "an", "is", "are", "was", "were", "be", "to", "of", "for", "in", "on", "at", "and", "or", "user", "users",
@@ -1653,11 +1730,11 @@ async def _distinct_people(rows: list, subject: str, user_id: str) -> int:
 async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
     """Why a ``strict`` correction (#3166) about ``name`` must not edit ``rows``, or "" when it may. The member's people graph is ALWAYS
     asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
-    name: "namesake". One person, or nobody, and a row is linked to somebody else: "other_person". The graph cannot be read:
-    "unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
+    name: "namesake". One person, or nobody, and a row is linked to somebody else: "linked_elsewhere". The graph cannot be read:
+    "graph_unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
     second person on file nothing suggests one. A PENDING link (``person_pending`` / ``slug:<name>``, filed before the person is on file)
     is a link too: it must be exactly the slug its writers make of ``name``. "Lumessa Finch" may be her or a namesake, and an id of any
-    other form names nobody: "other_person". "my aunt" is no name to look up: "". Never raises."""
+    other form names nobody: "linked_elsewhere". "my aunt" is no name to look up: "". Never raises."""
     if re.match(r"(?i)^(?:the|my|our|a|an)\s", name or ""):
         return ""
     try:
@@ -1668,14 +1745,14 @@ async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
         pending = "slug:" + _slug_body(name)
         db, opened = await pe._ensure_db(None)
         if db is None:
-            return "unreadable"
+            return "graph_unreadable"
         try:
             people = set(await people_graph.people_named(db, user_id, name))
         finally:
             if opened:
                 await db.close()
     except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
-        return "unreadable"
+        return "graph_unreadable"
     if len(people) > 1:
         return "namesake"
     for r in rows:
@@ -1684,9 +1761,9 @@ async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
         kind = str(meta.get("entity_type") or "").strip().lower()
         if eid.startswith("slug:") or (eid and kind == "person_pending"):
             if eid != pending:
-                return "other_person"
+                return "linked_elsewhere"
         elif kind == "person" and eid and eid not in people:
-            return "other_person"
+            return "linked_elsewhere"
     return ""
 
 
@@ -1877,23 +1954,26 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
     ``own``: the member's own words of the turn (see ``read``); without them the #3166 shapes are not read."""
     if acting is None:
         acting = memory_actor.member(user_id)
-    if speaker_verified is False:
-        return 0
     corr = read(user_message, own)
+    if speaker_verified is False:
+        return _strict_stop(user_id, "unverified") if corr is not None and corr.strict else 0
     if corr is None:
+        if own is not None and read(user_message, user_message) is not None:
+            return _strict_stop(user_id, "not_own_words")
         return 0
     _reg_snap = _registry_snapshot(user_id)       # before the rows are read: an erase from here on drops the shadow record
     _since = _queued_at(user_id)
+    done = 0
     try:
         from correction_apply import SOURCE, _is_unidentified, note_correction
 
         if _is_unidentified(user_id):
-            return 0
+            return _strict_stop(user_id, "unidentified") if corr.strict else 0
         try:
             import user_prefs
 
             if await user_prefs.is_memory_opted_out(user_id):
-                return 0
+                return _strict_stop(user_id, "opted_out") if corr.strict else 0
         except Exception:  # noqa: BLE001
             pass
         if svc is None:
@@ -1902,6 +1982,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             svc = get_memory_service()
         uid = user_id.strip().lower()
         hits = []
+        row_stop = "no_row"
         exact_subject_row = False
         plain_texts = []
         linked_first = {}
@@ -1928,6 +2009,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             new_text = rewrite(r.text or "", corr)
             if new_text and new_text != r.text:
                 hits.append((r, new_text))
+            elif corr.strict:
+                row_stop = max(row_stop, _strict_row(r.text or "", corr)[1] or "no_row", key=_ROW_STOPS.index)
         if not hits and not corr.strict and may_shorten(corr, exact_subject_row):
             # the memory rows alone cannot say whether the typed name is a real person: Carlos may be in the people graph with no row naming him
             # yet. Ask the SAME resolver apply_person_fact uses; only a positive "no such person" lets the shortening through.
@@ -1946,14 +2029,15 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 if new_text and new_text != r.text:
                     hits.append((r, new_text))
         if corr.strict:
-            if not 0 < len(hits) <= MAX_ROWS:
-                return 0    # no row of this person says the old value (#3166): nothing is changed, registered or remembered
-            why = "relations" if len(kins) > 1 else await _strict_person_stop([r for r, _t in hits], strict_name, user_id)
+            if not 0 < len(hits) <= MAX_ROWS:       # no row of this person says the old value (#3166): nothing is changed, registered or remembered
+                return _strict_stop(user_id, "too_many" if hits else row_stop, len(hits))
+            why = "two_relations" if len(kins) > 1 else await _strict_person_stop([r for r, _t in hits], strict_name, user_id)
             if why:
-                logger.info("VALUE_CORRECTION_STRICT_STOP user=%s rows=%d why=%s", user_id, len(hits), why)
-                return 0
+                return _strict_stop(user_id, why, len(hits))
         if len(hits) > 1:
             people = await _distinct_people([r for r, _t in hits], corr.subject, user_id)
+            if people > 1 and corr.strict:
+                return _strict_stop(user_id, "two_people", len(hits))
             if people > 1:
                 # the rows belong to MORE THAN ONE person who answers to this name (golden C27: two people with one name, both
                 # rewritten): nothing is rewritten, the correction stays as said
@@ -1965,6 +2049,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             # abstains even when the old value matches a single row: the value may be the speaker's slip about the OTHER person.
             # linked people and plain rows are counted TOGETHER (one linked person + one plain row with a different cue = two)
             plain = max(len(linked_first), _plain_subjects(plain_texts + list(linked_first.values()), strict_name or corr.subject))
+            if plain > 1 and corr.strict:
+                return _strict_stop(user_id, "two_people", len(hits))
             if plain > 1:
                 logger.info("VALUE_CORRECTION_AMBIGUOUS_SUBJECT user=%s rows=%d people=%d", user_id, len(hits), plain)
                 return 0
@@ -2003,7 +2089,6 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 earlier = list(await _load_recent_user_messages(user_id, session_id, user_message) or [])
             except Exception:  # noqa: BLE001
                 pass
-        done = 0
         tied = [r.id for r, _t in hits]
         for r, new_text in hits:
             ref = await svc.review(
@@ -2019,7 +2104,9 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             await _shadow_record(user_id, user_message, corr, displaced, tied, *_reg_snap)
         if done:
             logger.info("VALUE_CORRECTION_APPLIED user=%s rows=%d", user_id, done)
+        elif corr.strict:
+            return _strict_stop(user_id, "refused", len(hits))      # the store took none of them (gone, forgotten, not this member's)
         return done
     except Exception as exc:  # noqa: BLE001 - a correction never breaks the turn
         logger.warning("value_correction failed user=%s: %s", user_id, type(exc).__name__)
-        return 0
+        return _strict_stop(user_id, "error") if corr.strict and not done else 0
