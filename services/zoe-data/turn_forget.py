@@ -196,6 +196,14 @@ def _is_instruction(t: str) -> bool:
         return False
 
 
+def never_a_target(text: str) -> bool:
+    """May this noted turn NOT be what a forget points at, because it is a forget command itself? The ONE test of every picker
+    (``previous_turn``, ``turns_matching``). It asks ``is_forget_instruction``, which ``forget_route.decide`` asks before it claims
+    anything, so a turn the route claims is always skipped here: "could you forget that?" is noted before it is routed, and was
+    picked as its own target (review of #3172). A retraction inside a longer turn (``is_forget_turn`` alone) is skipped as before."""
+    return is_forget_turn(text) or is_forget_instruction(text)
+
+
 # ── the turn notes ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 def note_user_turn(user_id: Optional[str], text: str, *, now: Optional[float] = None) -> None:
@@ -231,7 +239,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
     for turn in reversed(turns):
         if t - turn.ts > TURN_TTL_S:
             return None
-        if turn.text and is_forget_turn(turn.text):
+        if turn.text and never_a_target(turn.text):
             continue
         return Turn(turn.text, turn.ts, turn.h, turn.tid)
     return None
@@ -247,8 +255,7 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
         return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
-                if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)
-                and not is_forget_instruction(x.text)]
+                if x.text and t - x.ts <= TURN_TTL_S and predicate(x.text) and not never_a_target(x.text)]
     except Exception:  # noqa: BLE001
         return []
 

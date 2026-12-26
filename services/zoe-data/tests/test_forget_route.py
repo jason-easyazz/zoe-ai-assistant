@@ -177,6 +177,50 @@ def test_every_detected_instruction_is_claimed_or_listed():
     assert not [t for t in table if forget_route.decide(t) is not None and not turn_forget.is_forget_instruction(t)]
 
 
+#: about something a card, a keyword or a public answer of the spoken lane also knows
+DOMAIN_WORDS = ["the shopping list", "my calendar", "my reminders", "the weather", "the kitchen lights", "the timer", "my notes", "the news"]
+
+
+@pytest.mark.parametrize("head", ["vetoes", "unavailable"])
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("about", DOMAIN_WORDS)
+def test_no_card_or_keyword_answers_a_forget_first(lanes, monkeypatch, lane, about, head):
+    """"... about the shopping list" was answered by the spoken lane's list card, and nothing was forgotten (review of #3172)."""
+    import semantic_router
+
+    rig, ran = lanes
+    rig.skybridge_reads_the_fake_db()
+    if head == "unavailable":
+        monkeypatch.setattr(semantic_router, "head_verdict", lambda _t: None)
+        monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "0")
+    _by_route(_says(rig, lane, f"forget everything I told you about {about}"), "HANDLER REPLY")
+    assert [(n, u) for n, _s, u in ran] == [("memory_forget_entity", rig.user)]
+
+
+@pytest.mark.parametrize("text", [LIVE, "forget everything I told you about the shopping list", "could you forget that?"])
+@pytest.mark.parametrize("known", [False, True])
+def test_the_scope_gate_still_comes_before_the_forget(lanes, monkeypatch, text, known):
+    from routers import voice_tts as vt
+
+    rig, ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    asked: list = []
+
+    async def challenge(**kw):
+        asked.append(kw["text"])
+        return {"ok": True, "reply": "PIN?", "status": "auth_required"}
+
+    monkeypatch.setattr(vt, "_request_voice_identity_challenge", challenge)
+    monkeypatch.setattr("voice_scope.classify", lambda _t, _i: types.SimpleNamespace(scope="user_scoped", intent_name=None, reason="t"))
+    if known:
+        _by_route(_says(rig, "voice", text), "HANDLER REPLY")
+        assert asked == [] and [u for _n, _s, u in ran] == [rig.user]
+    else:
+        caller = {"source": "device", "user_id": "family-admin", "role": "voice-daemon", "panel_id": rig.panel}
+        out = asyncio.run(vt.voice_command({"text": text, "panel_id": rig.panel, "session_id": "s"}, caller, stream=False, db=rig.db))
+        assert out["reply"] == "PIN?" and asked == [text] and ran == []
+
+
 def test_a_dry_run_and_the_voice_lanes_own_core_erase_nothing(lanes):
     rig, ran = lanes
     for kw in ({"channel": "chat", "allow_writes": False}, {"channel": "voice", "phase": "conversation"},
@@ -278,3 +322,66 @@ def test_a_store_that_is_down_is_never_done_or_not_found(svc, monkeypatch):
         monkeypatch.setattr(svc, name, down, raising=False)
     reply = _ask(LIVE)
     assert "Done" not in reply and "don't have anything" not in reply, reply
+
+
+# ── "forget that" never points at the request itself (chat notes the request before it is routed) ─────────────
+
+TEACH = "my niece Yorrin moved to Lunbridge last year"
+POLITE = [t for t in (f"{a}{b}{c}" for a in ("", "please ", "could you ", "can you ", "could you please ", "can you please ", "would you ", "zoe, ")
+                      for b in ("forget that", "forget what I just said") for c in ("", "?", ", please"))
+          if getattr(forget_route.decide(t), "name", "") == "memory_forget_last"]
+
+
+def test_the_polite_forms_are_really_there():
+    assert len(POLITE) >= 30 and {"could you forget that?", "please forget that", "can you forget that", "forget that"} <= set(POLITE)
+
+
+@pytest.mark.parametrize("ask", [*LAST, *POLITE])
+def test_the_previous_fact_is_forgotten_whatever_the_politeness(svc, ask):
+    """The REAL handler, the REAL store and a turn saved as chat saves it: the fact first, then the request."""
+    _seed(svc, "r-older", "User's cousin Pellam likes rowing", dist=NEAR)
+    _seed(svc, "r-fact", FACT, dist=NEAR, user_turn_id=sorted(turn_forget.extractor_turn_ids(TEACH))[0])
+    turn_forget.note_user_turn(A, TEACH)
+    reply = _ask(ask)
+    assert reply not in (intent_router.FORGET_WHICH_REPLY, intent_router.FORGET_ALREADY_REPLY), reply
+    assert _status(svc, "r-fact") != "approved" and _status(svc, "r-older") == "approved"
+    assert [t.text for t in turn_forget._turns[A]] == ["", ask]                 # the fact's turn is the one retracted, not the request
+
+
+@pytest.mark.parametrize("ask", LAST)
+def test_with_nothing_said_before_it_the_request_is_no_target(svc, ask):
+    _seed(svc, "r-fact", FACT, dist=NEAR)
+    assert _ask(ask) == intent_router.FORGET_WHICH_REPLY and _status(svc, "r-fact") == "approved"
+
+
+def test_every_wording_the_route_claims_is_skipped_by_every_picker():
+    """STRUCTURE: the claim and the skip ask one detector, so no wording can be claimed and then picked as its own target."""
+    table = [*WORDINGS, *LAST, *NO_TARGET, *POLITE]
+    assert table and all(forget_route.decide(t) is not None for t in table)
+    for text in table:
+        turn_forget.reset()
+        turn_forget.note_user_turn(A, TEACH)
+        turn_forget.note_user_turn(A, text)
+        assert turn_forget.previous_turn(A).text == TEACH, text
+        assert [t.text for t in turn_forget.turns_matching(A, lambda _t: True)] == [TEACH], text
+    turn_forget.reset()
+
+
+def test_one_detector_decides_the_claim_and_the_skip(monkeypatch):
+    """Blinding it blinds both; and the pickers ask nothing else."""
+    import inspect
+
+    assert forget_route.decide("could you forget that?") is not None and turn_forget.never_a_target("could you forget that?")
+    monkeypatch.setattr(turn_forget, "is_forget_instruction", lambda _t: False)
+    assert forget_route.decide("could you forget that?") is None and not turn_forget.never_a_target("could you forget that?")
+    for picker in (turn_forget.previous_turn, turn_forget.turns_matching):
+        src = inspect.getsource(picker)
+        assert "never_a_target(" in src and "is_forget_turn(" not in src
+
+
+def test_control_a_turn_that_is_no_forget_is_still_the_target():
+    turn_forget.reset()
+    turn_forget.note_user_turn(A, TEACH)
+    turn_forget.note_user_turn(A, "did you forget what I told you about Yorrin?")
+    assert turn_forget.previous_turn(A).text == "did you forget what I told you about Yorrin?"
+    turn_forget.reset()

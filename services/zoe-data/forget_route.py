@@ -10,7 +10,9 @@ The contract:
   ``turn_forget.is_forget_instruction`` and the reading is ``intent_router.detect_intent`` / ``forget_topic.parse``.
 * ``answer`` runs the EXISTING handlers (``execute_intent``) and always returns a reply for a turn ``decide`` claimed: a handler
   that fails or says nothing becomes the honest unfinished line, a target nobody can name is asked for. Never the brain.
-* Callers: ``fast_tiers.resolve`` (every channel), and the voice lane after its identity gate (``forget_after_scope``).
+* Callers: ``fast_tiers.resolve`` (every channel), and the voice lane after its identity gate (``forget_after_scope``), before any
+  card, keyword or public answer of its own.
+* A turn claimed here is never picked as what a forget points at: ``turn_forget.never_a_target`` asks the same detector.
 
 Not claimed, so routed exactly as before: a dismissal ("forget it", "forget about my day"), a bare "forget about Dana" (the router
 head decides: "forget about dinner" has the same shape and must erase nothing), "delete that" / "scrap that" (they name no
