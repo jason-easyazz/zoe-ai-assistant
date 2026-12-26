@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 
 import pytest
 
@@ -301,14 +302,16 @@ def test_another_members_queued_capture_is_unaffected_by_this_members_erase(db, 
 
 
 def test_every_path_to_apply_is_a_queued_hook():
-    """``apply`` has ONE production caller (``extract_and_ingest``), and every production caller of that is a decorated hook."""
+    """``apply`` has ONE production way in (``extract_and_ingest``, by ``correction_open_relation.apply``), and every production caller of that is a decorated hook."""
     import ast
     from pathlib import Path
 
     svc_dir = Path(__file__).resolve().parents[1]
     files = list(svc_dir.glob("*.py")) + list((svc_dir / "routers").glob("*.py"))
-    callers = sorted(p.relative_to(svc_dir).as_posix() for p in files if "value_correction.apply(" in p.read_text(encoding="utf-8"))
-    assert callers == ["memory_extractor.py"], callers
+    def callers(call):
+        return sorted(p.relative_to(svc_dir).as_posix() for p in files if re.search(call, p.read_text(encoding="utf-8")))
+    assert callers(r"\b(?:value_correction|vc)\.apply\(") == ["correction_open_relation.py"]          # which runs it, and is itself called once
+    assert callers(r"\bcorrection_open_relation\.apply\(") == ["memory_extractor.py"]
     for rel, name in (("routers/chat.py", "_persist_memory_candidates"), ("routers/voice_tts.py", "_run_voice_memory_passes"),
                       ("zoe_agent.py", "_background_memory_save")):
         tree = ast.parse((svc_dir / rel).read_text(encoding="utf-8"))
