@@ -358,6 +358,10 @@ def test_the_streamed_turn_ends_with_the_composed_card_on(lanes, monkeypatch):
     offered: list = []
     monkeypatch.setattr(panel_compose, "offer", lambda **kw: offered.append(kw))
     monkeypatch.setattr(vt, "_compose_viewer_verified", lambda _v, _m, scope_user: scope_user)
+
+    async def sound(_sentence):
+        return b"RIFF"
+    monkeypatch.setattr(vt, "_synthesize_kokoro_sidecar", sound)        # never the speech service of the machine the test runs on
     caller = {"source": "session", "user_id": rig.user, "role": "user", "panel_id": rig.panel}
 
     async def go():

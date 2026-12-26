@@ -1940,7 +1940,7 @@ async def chat_stream_generator(
                 "and remediation steps. Use guarded execution and ask for confirmation before any write/auth step."
             )
 
-        use_intent_fast_path = _INTENT_FAST_PATH_ENABLED
+        use_intent_fast_path = _INTENT_FAST_PATH_ENABLED or _forgot is not None
         if task_class == "research":
             # Research requests must flow through the evidence path, not terse intent handlers.
             use_intent_fast_path = False
@@ -1950,7 +1950,7 @@ async def chat_stream_generator(
             use_intent_fast_path = False
 
         _chat_ctx = _CHAT_CONTEXTS.get(session_id) or _CC()
-        if use_intent_fast_path or _forgot is not None:
+        if use_intent_fast_path:
             # Tier-1.5 channel-agnostic fast path (the SAME core voice uses): answer
             # calendar / lists / weather / time / people / memory sub-second instead
             # of the Pi-hybrid/brain lane below. Threshold-gated in expert_dispatch —
@@ -2808,14 +2808,14 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                 await _save_chat_message(session_id, "assistant", capabilities_text, user_id=user_id)
                 return {"response": capabilities_text, "session_id": session_id}
 
-            use_intent_fast_path = _INTENT_FAST_PATH_ENABLED
+            use_intent_fast_path = _INTENT_FAST_PATH_ENABLED or _forgot is not None
             if task_class == "research":
                 # Keep research prompts on the evidence-producing flow.
                 use_intent_fast_path = False
             if untrusted_content.untrusted_source_in(message_for_processing):
                 use_intent_fast_path = False  # fenced third-party text: the brain only (see the stream path)
 
-            if use_intent_fast_path or _forgot is not None:
+            if use_intent_fast_path:
                 # Tier-1.5 channel-agnostic fast path (the SAME core voice uses): answer
                 # calendar / lists / weather / time / people / memory sub-second instead
                 # of paying ~5s for the Pi-hybrid/brain lane below. Threshold-gated inside
