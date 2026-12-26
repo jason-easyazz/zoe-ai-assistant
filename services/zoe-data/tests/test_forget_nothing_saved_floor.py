@@ -20,6 +20,8 @@ import asyncio
 import os
 import pathlib
 import re
+import threading
+import time
 
 import pytest
 
@@ -413,6 +415,95 @@ def test_the_members_own_pending_row_is_read_by_the_floor(svc, monkeypatch):
     seen = _spy_reads(svc, monkeypatch)
     assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.CANT_TELL_REPLY
     assert any(m.get("user_id") == A for m in seen)
+
+
+# ── the forgotten-row check runs off the event loop and stops at the first survivor (review of 3bcab2162) ─────────────────────────
+
+FILLER = "the shed roof and the long hedge by the lane near the old mill were painted green in spring and looked after all summer "
+#: names the lead, about 400 characters, and names Marlo, who is forgotten
+GONE = "User's neighbour Orlith keeps bees with Marlo; " + FILLER * 3
+KEPT = "User's neighbour Orlith keeps bees; " + FILLER * 3
+
+
+def _forget_marlo(monkeypatch) -> None:
+    _ledger(monkeypatch)
+    asyncio.run(memory_forgotten.add(A, "Marlo"))
+
+
+def _refs(texts) -> list:
+    return [memory_service.MemoryRef(id=f"r{i}", text=t, metadata={"user_id": A, "status": "approved"}) for i, t in enumerate(texts)]
+
+
+def test_five_hundred_long_rows_never_hold_the_event_loop(svc, monkeypatch):
+    """The voice path shares the loop. The worst case: every row names the lead and none survives, so all 500 are checked. The bound is
+    0.3 s: about a quarter of the 1.27 s measured before the fix, and far above the few milliseconds a worker thread's turns with the
+    interpreter lock cost, so a loaded CI box does not trip it. The thread check below is the exact half."""
+    _forget_marlo(monkeypatch)
+    for i in range(500):
+        _seed(svc, f"r-{i:03d}", GONE, dist=FAR)
+    where, real = set(), memory_forgotten.spans_in
+    monkeypatch.setattr(memory_forgotten, "spans_in", lambda *a, **k: (where.add(threading.get_ident()), real(*a, **k))[1])
+
+    async def go():
+        gaps, stop, loop_thread = [], False, threading.get_ident()
+
+        async def tick():
+            last = time.perf_counter()
+            while not stop:
+                await asyncio.sleep(0.002)
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
+        probe = asyncio.create_task(tick())
+        await asyncio.sleep(0.02)
+        said = await forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")
+        stop = True
+        await probe
+        return said, max(gaps), loop_thread
+    said, lag, loop_thread = asyncio.run(go())
+    print(f"loop lag {lag * 1000:.0f} ms")
+    assert said == ""                                                         # all 500 name somebody forgotten
+    assert where and loop_thread not in where
+    assert lag < 0.3, lag
+
+
+@pytest.mark.parametrize("texts", [[KEPT] + [GONE] * 49, [GONE] * 49 + [KEPT], [GONE] * 20 + [KEPT] + [GONE] * 20, [GONE] * 50, [KEPT], []],
+                         ids=["first", "last", "next-chunk", "none", "one", "empty"])
+@pytest.mark.parametrize("wall", ["ledger", "tombstone", "neither"])
+def test_the_quick_answer_equals_the_full_filter(svc, monkeypatch, wall, texts):
+    import memory_tombstones
+    import provenance_answers as pa
+
+    memory_tombstones.clear_all(A)
+    if wall == "ledger":
+        _forget_marlo(monkeypatch)
+    elif wall == "tombstone":
+        memory_tombstones.add(A, "Marlo")
+    rows = _refs(texts)
+    full = asyncio.run(pa._drop_forgotten(A, rows, pa._row_words))
+    assert asyncio.run(pa.any_unforgotten(A, rows, pa._row_words)) is bool(full)
+    assert len(full) == (len(texts) if wall == "neither" else texts.count(KEPT))         # the filter did bite
+    memory_tombstones.clear_all(A)
+
+
+def test_it_stops_at_the_first_survivor(svc, monkeypatch):
+    import provenance_answers as pa
+
+    _forget_marlo(monkeypatch)
+    looked = []
+    assert asyncio.run(pa.any_unforgotten(A, _refs([GONE, KEPT] + [GONE] * 100), lambda r: (looked.append(r.id), r.text)[1]))
+    assert looked == ["r0", "r1"]
+
+
+def test_an_error_in_the_thread_is_never_nothing_saved(svc, monkeypatch):
+    _forget_marlo(monkeypatch)
+    _seed(svc, "r-gone", GONE, dist=FAR)
+    assert _say(ASK).startswith(ENTITY_NOTHING)                                # the control: a healthy check rules the row out
+
+    def broken(*_a, **_k):
+        raise RuntimeError("no match today")
+    monkeypatch.setattr(memory_forgotten, "spans_in", broken)
+    assert asyncio.run(forget_topic.nothing_saved_floor(svc, A, "Orlith saving up")) == forget_topic.RECALL_UNREADABLE
 
 
 # ── something this request already removed is never "nothing removed" ─────────────────────────────────────────────────────────────

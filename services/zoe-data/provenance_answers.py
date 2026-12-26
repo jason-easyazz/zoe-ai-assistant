@@ -687,6 +687,40 @@ async def _drop_forgotten(user_id: str, items: list, text_of: Any) -> list:
     return [i for i in kept if not matching_tombstone(user_id, text_of(i) or "")]
 
 
+#: rows one worker-thread hop of ``any_unforgotten`` checks
+_ANY_CHUNK = 20
+
+
+async def any_unforgotten(user_id: str, items: list, text_of: Any) -> bool:
+    """``bool(await _drop_forgotten(user_id, items, text_of))`` for a caller that needs only the yes / no: the matching (hashing every
+    word run of every row) runs OFF the event loop, a chunk at a time, and stops at the first survivor. What lives on the loop is read
+    there first - the ledger's hashes (an outage RAISES, as there) and the tombstoned names, both immutable snapshots - so a thread sees
+    plain data only; ``text_of`` runs in the thread and must be pure. An error in the thread raises here."""
+    import memory_forgotten
+    from memory_tombstones import live_names, name_in
+
+    items = list(items)
+    if not items:
+        return False
+    ledger = bool(user_id) and memory_forgotten.configured()
+    wanted = await memory_forgotten.active_hashes(user_id, strict=True) if ledger else frozenset()
+    names = live_names(user_id)
+
+    def survives(item: Any) -> bool:
+        text = text_of(item) or ""
+        if wanted and memory_forgotten.spans_in(user_id, text, wanted, near=False)[0]:
+            return False
+        return not name_in(names, text)
+
+    def any_in(chunk: list) -> bool:
+        return any(survives(i) for i in chunk)
+
+    for at in range(0, len(items), _ANY_CHUNK):
+        if await asyncio.to_thread(any_in, items[at:at + _ANY_CHUNK]):
+            return True
+    return False
+
+
 async def gather(user_id: str, *, svc: Any = None) -> Known:
     """The owner's approved rows, sorted into public items (grouped) and private ones (counted by class), plus the people table.
     Own rows only; pasted, instruction-shaped, unverified, recorded-change and forgotten rows are left out. Raises on a store failure

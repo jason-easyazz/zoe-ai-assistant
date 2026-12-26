@@ -1095,11 +1095,11 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: in
         if not lead:
             return ""
         named = await _spend(None, len(rows), rows_naming, user_id, lead, list(rows))
-        if named and await pa._drop_forgotten(user_id, named, pa._row_words):
+        if named and await pa.any_unforgotten(user_id, named, pa._row_words):      # off the loop: a member may have hundreds
             logger.info("forget_topic: user=%s nothing_matched lead_named=%d", user_id, len(named))
             return CANT_TELL_REPLY
         turns = _turns_naming(user_id, lead)
-        if turns and await pa._drop_forgotten(user_id, turns, lambda t: t.text):
+        if turns and await pa.any_unforgotten(user_id, turns, lambda t: t.text):
             logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
             return CANT_TELL_REPLY
     except Exception as exc:  # noqa: BLE001 - never "nothing saved" on a check that did not happen
