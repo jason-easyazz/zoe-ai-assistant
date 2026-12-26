@@ -186,7 +186,9 @@ pull request). Pinned by `tests/test_forget_nothing_saved_floor.py`.
 A topic forget retracts only turns that said the fact, never a forget request (chat notes the request before the forget runs), and
 when only turns match while a row written from one of them is stored in words the topic lacks, nothing is changed and the same
 "couldn't tell" sentence is the reply: "it won't be kept" is said only when no such row is left. A row with no link to its turn (no
-turn id, no excerpt) cannot be told apart. Pinned by `tests/test_forget_false_done.py`.
+turn id, no excerpt) cannot be told apart. The turns' own wall (`turn_forget.wall`) goes up before those rows are read and stays up
+through the retraction, and a write already past it is waited for, so a capture in flight cannot land in between; it comes down
+again when nothing is changed. Pinned by `tests/test_forget_false_done.py`.
 
 ## Calendar events (2026-12-13)
 

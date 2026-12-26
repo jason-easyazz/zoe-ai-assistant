@@ -268,6 +268,23 @@ def retract(user_id: str, turn: Turn, *, now: Optional[float] = None) -> None:
         logger.warning("turn_forget.retract failed", exc_info=True)
 
 
+def wall(user_id: str, turns: list) -> list:
+    """``retract`` each of ``turns`` while a forget looks for the rows they left; the ones THIS call walled, for ``release``."""
+    up = {e.tid for e in _live(user_id, _now(None))}
+    fresh = [t for t in turns if t.tid not in up]
+    for t in fresh:
+        retract(user_id, t)
+    return fresh
+
+
+def release(user_id: str, turns: list) -> None:
+    """Take down the walls ``wall`` put up: the forget changed nothing, so those turns are not retracted after all."""
+    gone = {t.tid for t in turns}
+    with _LOCK:
+        if gone and user_id in _retracted:
+            _retracted[user_id] = [e for e in _retracted[user_id] if e.tid not in gone]
+
+
 def mark_forgotten(user_id: str, turn: Turn) -> None:
     """Every row of the turn is gone: drop its words from the notes (it keeps its slot - it IS still the previous turn)."""
     with _LOCK:

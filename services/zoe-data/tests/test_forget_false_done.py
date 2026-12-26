@@ -19,6 +19,7 @@ import memory_service
 import turn_forget
 from forget_chat_support import chat_forgets, chat_says
 from test_forget_reworded_entity import A, B, FAR, NEAR, _packet, _seed, _status, svc  # noqa: F401  (svc: fixture)
+from test_memory_implicit_supersede import _patch_llm
 from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.ci_safe
@@ -205,6 +206,124 @@ def test_an_error_in_the_thread_is_never_done(svc, monkeypatch):
     monkeypatch.setattr(memory_forgotten, "spans_in", broken)
     reply = chat_says(MONEY, A)
     assert "Done" not in reply and "couldn't reach my notes" in reply and _turns()[0] == TEACH, reply
+
+
+# ── a capture still in flight when the forget runs ───────────────────────────────────────────────────────────────────────────────
+
+def _race(svc, monkeypatch, late, reached, let_go, release: str):
+    """Start ``late()`` (a capture that sets ``reached`` and then waits for ``let_go``), then the member's forget; ``release``: let the capture
+    finish ``checked`` (the moment the rows-left check has answered), ``retracted`` (the moment the turn's words are erased) or ``walled``
+    (as the check starts: the capture is past every wall, about to write). Returns ``(reply, the capture's result)``."""
+    async def go():
+        task = asyncio.create_task(late())
+        await asyncio.wait_for(reached.wait(), 20)
+        name = {"checked": "_rows_left_from_words", "retracted": "_erase_words"}.get(release)
+        real = name and getattr(forget_topic, name)
+
+        async def then_let_go(*a, **k):
+            out = await real(*a, **k)
+            let_go.set()
+            await asyncio.wait_for(asyncio.shield(task), 20)
+            return out
+        if name is None:                                                 # let go by the clock: the forget is waiting for this very write
+            asyncio.get_running_loop().call_later(0.1, let_go.set)
+        else:
+            monkeypatch.setattr(forget_topic, name, then_let_go)
+        return await asyncio.wait_for(chat_forgets(MONEY, A), 30), await task
+    return asyncio.run(go())
+
+
+def _kept(svc) -> list:
+    return [t for t, m in svc._col.rows.values() if m["status"] == "approved"]
+
+
+def _digest(monkeypatch, reached, let_go):
+    """The real digest of the turn, inside the scope chat gives a capture, held in its model call."""
+    import memory_digest
+
+    _patch_llm(monkeypatch, [{"type": "relationship", "fact": ROW}])
+    client = memory_digest.httpx.AsyncClient
+    answer = client.post
+
+    async def post(self, *a, **k):
+        reached.set()
+        await let_go.wait()
+        return await answer(self, *a, **k)
+    monkeypatch.setattr(client, "post", post)
+
+    async def late():
+        with turn_forget.capture_scope(A, TEACH):
+            return await memory_digest.run_turn_digest(A, TEACH, session_id="s")
+    return late
+
+
+@pytest.mark.parametrize("release", ["checked", "retracted"])
+def test_a_capture_that_lands_during_the_forget_is_never_kept(svc, monkeypatch, release):
+    turn_forget.note_user_turn(A, TEACH)
+    reached, let_go = asyncio.Event(), asyncio.Event()
+    reply, late = _race(svc, monkeypatch, _digest(monkeypatch, reached, let_go), reached, let_go, release)
+    assert reply.startswith("Done — I've forgotten what you told me about that, so it won't be kept."), reply
+    assert late["new"] == 0 and _kept(svc) == []
+    assert "pinball" not in _packet(session="sess-later")
+
+
+def test_control_the_same_capture_with_no_forget_is_kept(svc, monkeypatch):
+    turn_forget.note_user_turn(A, TEACH)
+    reached, let_go = asyncio.Event(), asyncio.Event()
+    let_go.set()
+    assert asyncio.run(_digest(monkeypatch, reached, let_go)())["new"] == 1 and _kept(svc) == [ROW]
+
+
+def test_a_capture_already_writing_is_waited_for_and_seen(svc, monkeypatch):
+    """It passed the wall before the forget began: the check waits for the write and finds its row, so nothing is called done."""
+    turn_forget.note_user_turn(A, TEACH)
+    reached, let_go = asyncio.Event(), asyncio.Event()
+    real = svc._recent_paraphrase
+
+    async def held(*a, **k):                                             # under the member's memory lock, every wall behind it
+        reached.set()
+        await let_go.wait()
+        return await real(*a, **k)
+    monkeypatch.setattr(svc, "_recent_paraphrase", held)
+
+    async def late():
+        with turn_forget.capture_scope(A, TEACH):
+            return await svc.ingest(ROW, user_id=A, source="turn_digest", status="approved", source_excerpt=TEACH,
+                                    user_turn_id=LINK["user_turn_id"])
+    reply, ref = _race(svc, monkeypatch, late, reached, let_go, "walled")
+    assert ref is not None and _kept(svc) == [ROW]
+    assert reply.startswith(forget_topic.CANT_TELL_REPLY), reply
+    assert turn_forget._live(A, turn_forget._now(None)) == [] and _turns()[0] == TEACH      # nothing was changed: no wall is left
+
+
+def test_an_edit_already_past_the_first_wall_is_refused_at_the_write(svc, monkeypatch):
+    """The capture's other write: it supersedes an older row with what the turn said."""
+    turn_forget.note_user_turn(A, TEACH)
+    _seed(svc, "r-older", "User's aunt Corlessa collects teapots", dist=FAR)
+    reached, let_go = asyncio.Event(), asyncio.Event()
+    real = svc._authority_refuses
+
+    async def held(*a, **k):
+        reached.set()
+        await let_go.wait()
+        return await real(*a, **k)
+    monkeypatch.setattr(svc, "_authority_refuses", held)
+
+    async def late():
+        with turn_forget.capture_scope(A, TEACH):
+            return await svc.review("r-older", decision="edit", edits=ROW, actor="turn_digest", source_excerpt=TEACH, anchor_text=TEACH)
+    reply, ref = _race(svc, monkeypatch, late, reached, let_go, "checked")
+    assert reply.startswith("Done"), reply
+    assert ref is None and _kept(svc) == ["User's aunt Corlessa collects teapots"]
+
+
+def test_a_forget_that_changes_nothing_takes_only_its_own_wall_down(svc):
+    turn_forget.note_user_turn(A, TEACH)
+    turn_forget.note_user_turn(A, "a remark about the hedge")
+    turn_forget.retract(A, turn_forget.previous_turn(A))                 # an earlier "forget that", still standing
+    _seed(svc, "r-row", ROW, dist=NEAR, **LINK)
+    assert chat_says(MONEY, A).startswith(forget_topic.CANT_TELL_REPLY)
+    assert [e.h for e in turn_forget._live(A, turn_forget._now(None))] == [turn_forget.turn_hash("a remark about the hedge")]
 
 
 # ── real forgets still work with the request noted ───────────────────────────────────────────────────────────────────────────────

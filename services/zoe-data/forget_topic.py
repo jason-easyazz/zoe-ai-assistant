@@ -382,7 +382,7 @@ def _holding(groups: list, entries: list) -> dict:
     return {tid: text for tid, text in entries if row_matches(groups, text or "")}
 
 
-async def _index_hits(user_id: str, groups: list, *, off_loop: bool = False) -> dict:
+async def _index_hits(user_id: str, groups: list, off_loop: bool = False) -> dict:
     """``{turn_id: text}``: the member's PERSISTED exact-words entries that hold the whole topic (the index outlives a restart
     and the in-process recent turns). RAISES when the index cannot be read. ``off_loop``: the match runs in a worker thread."""
     import exact_words
@@ -406,7 +406,7 @@ async def _rows_left_from_words(svc: Any, user_id: str, groups: list) -> bool:
     import turn_forget
 
     said = [(t.text, t.ts) for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
-    said += [(text, None) for text in (await _index_hits(user_id, groups, off_loop=True)).values()]
+    said += [(text, None) for text in (await _index_hits(user_id, groups, True)).values()]
     if not said:
         return False
 
@@ -527,9 +527,14 @@ async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory
     the request when its entry point took one (``execute_intent``); a direct call gets one built HERE, before anything is awaited."""
     if acting is None:
         acting = memory_actor.member(user_id)
+    walled: list = []      # the turns ``_forget`` walled to look for their rows; empty again once it goes on to retract them for good
     try:
-        return await _forget(svc, user_id, topic, acting=acting, also=also)
+        return await _forget(svc, user_id, topic, acting=acting, also=also, walled=walled)
     finally:   # any forget drops the member's pending corrections - AFTER their transcript turns went off the record
+        if walled:
+            import turn_forget
+
+            turn_forget.release(user_id, walled)
         try:   # never raises: a failing clear must not replace the forget's own result or exception
             import correction_marker
 
@@ -538,7 +543,8 @@ async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory
             logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
 
 
-async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None) -> Result:
+async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None,
+                  walled: Optional[list] = None) -> Result:
     res = Result()
     groups = topic_groups(topic)
     if not groups:
@@ -684,6 +690,13 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
 
     if not rows and not resumed:       # only the member's WORDS match: "it won't be kept" must be true before any of them goes
         try:
+            # the turns' own wall FIRST, then the rows: a capture still in flight is refused from here on, so none can land between
+            # this check and the retraction (``forget`` takes the wall down again if nothing is retracted). One that passed the wall
+            # just before it went up holds, or waits for, the member's memory lock: let it finish, and the check sees its row
+            if walled is not None:
+                walled += turn_forget.wall(user_id, turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text)))
+            async with getattr(svc, "_user_locks", {}).setdefault(user_id, asyncio.Lock()):
+                pass
             left = await _rows_left_from_words(svc, user_id, groups)
         except Exception as exc:  # noqa: BLE001 - it could not be shown: nothing is changed, and nothing is confirmed
             logger.info("forget_topic: rows behind the matching turns unreadable (%s) - nothing changed", type(exc).__name__)
@@ -816,6 +829,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     await memory_forget_cascade.owe_derived(user_id)
     try:
         # the words before the rows, like every forget: the in-flight capture of those turns cannot land
+        if walled:
+            walled.clear()       # from here on they are retracted for good
         res.turns_retracted, res.words_erased = await _erase_words(user_id, groups)
     except Exception as exc:  # noqa: BLE001
         plan.failed()
