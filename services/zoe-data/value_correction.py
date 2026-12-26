@@ -375,6 +375,9 @@ _LEAD_AUX = frozenset({"is", "are", "was", "were", "has", "have", "had", "been"}
 #: what may follow the old value in a row; anything else makes it part of a longer thing ("the accordion teacher")
 _AFTER_VALUE = frozenset({"at", "in", "on", "with", "for", "from", "and", "to", "of", "every", "each", "since", "now", "because", "but",
                           "by", "near", "as", "after", "before", "while", "this", "these", "lately", "currently"})
+#: all that may follow the counted (or owned) noun in a row: its end, punctuation that closes the phrase, or one of these prepositions (also
+#: after a comma). Closed on purpose: "eight alpacas and goats", ", goats and sheep", "' owners", "farms" all count something else
+_NOUN_ENDS_RE = re.compile(r"\s*$|\s*[.!?;:)]|\s*,?\s+(?:at|in|on|for|with|from|near|by|to|of\s+the)(?![A-Za-z0-9'’\-])", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'’][A-Za-z0-9]+)*|['’]s(?![A-Za-z])")
 
 
@@ -982,12 +985,9 @@ def _swap_in_row(text: str, corr: Correction, name: str, noun: Optional[str], le
     if noun:
         if not after or _fold_noun(after[0]) != _fold_noun(noun):
             return None
-        last, after = toks[i + k], after[1:]
-    else:
-        last = toks[i + k - 1]
-    # the value (a count: its noun) must END the thing: "eight alpacas' owners" and "eight alpaca farms" count something else
-    if last.group(0).lower().endswith(("'s", "’s")) or re.match(r"['’]", tail[last.end():]) \
-            or (after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[last.end():])):
+        if after[0].endswith("'s") or not _NOUN_ENDS_RE.match(tail[toks[i + k].end():]):
+            return None
+    elif re.match(r"['’]", tail[end:]) or (after and after[0] not in _AFTER_VALUE and re.match(r"\s", tail[end:])):
         return None
     was = tail[toks[i].start():end]
     new = number_like(number_of(corr.new), was) if old_n is not None else corr.new[:1].upper() + corr.new[1:] if was[:1].isupper() else corr.new

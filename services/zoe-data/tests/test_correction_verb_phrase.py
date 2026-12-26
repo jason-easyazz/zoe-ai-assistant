@@ -207,6 +207,21 @@ def test_nothing_changes(store, cid):
     assert not vc._REMEMBERED                           # nor is anything kept that could change a later writer's fact
 
 
+@pytest.mark.parametrize("tail,edited", [
+    ("", True), (".", True), (" at the farm", True), (" in the paddock", True), (", near the creek", True), (" of the old breed", True),
+    (" and goats", False), (" or goats", False), (" plus goats", False), (" & goats", False), (", goats and sheep", False), ("/goats", False),
+    (" farms", False), ("' owners", False), ("'s owners", False), (" daily", False), (" of hers", False), (" in-laws", False),
+])
+def test_only_a_closed_list_may_follow_the_counted_or_owned_noun(store, tail, edited):
+    svc, col = store
+    count, owned = "Abbot looks after {} alpacas" + tail, "Rolf drives a {} ute" + tail
+    _seed(svc, count.format("eight"), owned.format("turquoise"))
+    assert _apply(svc, C2) == int(edited)
+    assert _apply(svc, "actually I mixed that up, Rolf's ute is purple, not turquoise") == int(edited)
+    new = (count.format("six"), owned.format("purple")) if edited else (count.format("eight"), owned.format("turquoise"))
+    assert _approved(col) == sorted(new)
+
+
 @pytest.mark.parametrize("rows", [
     [ACC, "User's cousin Lumessa is learning the harp"],
     [ACC, "User's colleague Lumessa lives in Perth"],
