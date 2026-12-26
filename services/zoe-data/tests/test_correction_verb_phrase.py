@@ -24,6 +24,7 @@ import value_correction as vc
 from routers.memories import _build_memory_prompt_packet
 from test_erase_outruns_digest import _Audit
 from test_memory_implicit_supersede import UID, _flag, _patch_llm, _svc
+from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.ci_safe
 
@@ -778,6 +779,30 @@ def test_a_real_forget_during_the_edit_of_a_queued_capture_leaves_nothing(store,
             await cascade.cascade_forget(UID, "Lumessa")
     assert _edit_held_while(svc, monkeypatch, forget) == 1
     assert _left() == (False, False)
+
+
+@pytest.mark.parametrize("topic,proceeds", [("my aunt's oboe", True), ("my uncle's money", False)], ids=["proceeds", "changes-nothing"])
+def test_a_topic_forget_during_the_edit(store, forget_env, monkeypatch, topic, proceeds):  # noqa: F811
+    """One that goes on to forget clears (and so stamps) the correction memory: nothing is remembered. One that stops in its rows-left check
+    (#3156: the turn holds the topic, its row does not) forgot nothing and stamps nothing: the correction is remembered as if it never ran."""
+    import forget_topic
+    import turn_forget
+
+    svc, col = store
+    monkeypatch.setattr(vc, "_CLEARED", {})
+    turn_forget.reset()
+    said, uncle, got = "my uncle Corvin is putting money aside for a boat", "User's uncle Corvin is saving up for a boat", []
+    turn_forget.note_user_turn(UID, said)
+    asyncio.run(svc.ingest(uncle, user_id=UID, source="turn_digest", status="approved", user_turn_id=min(turn_forget.extractor_turn_ids(said))))
+
+    async def forget(*_a):
+        got.append(await forget_topic.forget(svc, UID, topic))
+        assert bool(vc._CLEARED) is proceeds
+    assert _edit_held_while(svc, monkeypatch, forget) == 1
+    turn_forget.reset()
+    assert not got[0].store_down and bool(getattr(got[0], "rows_left", False)) is not proceeds
+    assert _approved(col) == ([uncle] if proceeds else [KIN + "oboe", uncle])
+    assert _left() == ((False, False) if proceeds else (True, True))
 
 
 @pytest.mark.parametrize("which", ["registry", "words"])

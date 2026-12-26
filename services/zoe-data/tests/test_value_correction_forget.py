@@ -204,6 +204,9 @@ class _Svc:
     async def list_by_status(self, **_k):
         return list(self.rows)
 
+    async def list_own_by_status_strict(self, **_k):      # the forget's owner-only read (#3156)
+        return list(self.rows)
+
     async def search(self, *_a, **_k):
         return list(self.rows)
 
