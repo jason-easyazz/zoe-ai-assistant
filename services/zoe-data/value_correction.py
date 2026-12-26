@@ -1056,18 +1056,27 @@ def _pending_for(row, name: str) -> bool:
     return eid.startswith("slug:") and set(name_tokens(name)) <= set(name_tokens(eid[5:].replace("_", " ")))
 
 
-def _link_stop(rows: list, name: str, on_file: dict) -> bool:
+def _linked_to_carrier(row, name: str, on_file: dict) -> bool:
+    """Is a row linked (a person id, not a pending slug) to somebody on file who carries ``name``? Pure."""
+    from people_graph import name_tokens
+
+    meta = getattr(row, "metadata", None) or {}
+    eid = str(meta.get("entity_id") or "").strip()
+    return (str(meta.get("entity_type") or "").strip().lower() == "person" and eid in on_file
+            and set(name_tokens(name)) <= set(name_tokens(on_file[eid])))
+
+
+def _link_stop(rows: list, name: str, on_file: dict, whole: bool = False) -> bool:
     """Is any of the member's ``rows`` that name ``name`` linked to somebody else? ALL of them are asked, not only those to be edited: a
     second Kevin may be known from a row about his tea. ``on_file``: the member's people, id -> name.
 
-    The name's own links: a person on file who carries it, or the pending slug its writers make of exactly it. Any other person link counts,
-    wherever the name stands in the row: "Quenda likes Kevin", linked to Quenda, stops the edit too (a miss, never a wrong edit). With nobody
-    of the name on file a pending link that contains it ("slug:kevin_moss") counts whatever the row says. Pure."""
+    The name's own links: a person on file who carries it (``whole``: whose name is exactly it), or the pending slug its writers make of
+    exactly it. Any other person link counts, wherever the name stands in the row: "Quenda likes Kevin", linked to Quenda, stops the edit too
+    (a miss, never a wrong edit). A pending link that contains it ("slug:kevin_moss") counts whatever the row says and whoever is on file. Pure."""
     from memory_extractor import _slug_body
     from people_graph import name_tokens
 
     want, slug = set(name_tokens(name)), "slug:" + _slug_body(name)
-    known = any(want <= set(name_tokens(n)) for n in on_file.values())
     for r in rows:
         text, meta = r.text or "", getattr(r, "metadata", None) or {}
         eid = str(meta.get("entity_id") or "").strip()
@@ -1075,16 +1084,17 @@ def _link_stop(rows: list, name: str, on_file: dict) -> bool:
         if not eid or not (eid.startswith("slug:") or kind in ("person", "person_pending")):
             continue
         filed = not eid.startswith("slug:") and kind == "person"
-        if (want <= set(name_tokens(on_file.get(eid, "")))) if filed else eid == slug:
+        theirs = name_tokens(on_file.get(eid, ""))
+        if (theirs == name_tokens(name) if whole else want <= set(theirs)) if filed else eid == slug:
             continue
-        if _subject_re(name).search(text) or (not known and _pending_for(r, name)):
+        if _subject_re(name).search(text) or _pending_for(r, name):
             return True
     return False
 
 
 #: why a row that names the person was left alone, the nearest miss last. With ``_APPLY_STOPS`` the closed set of ``why=`` codes
 _ROW_STOPS = ("no_row", "opener", "relation_differs", "value_unclear", "negated", "other_phrase", "time_mismatch", "follower")
-_APPLY_STOPS = ("unverified", "unidentified", "not_own_words", "opted_out", "too_many", "two_relations", "unknown_person", "relation_unproven",
+_APPLY_STOPS = ("unverified", "unidentified", "not_own_words", "opted_out", "too_many", "two_relations", "unknown_person", "relation_unproven", "person_on_file",
                 "namesake", "linked_elsewhere", "graph_unreadable", "scan_incomplete", "two_people", "refused", "error")
 STRICT_STOPS = frozenset(_ROW_STOPS + _APPLY_STOPS)
 
@@ -1879,11 +1889,15 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
     4. The people on file ("graph_unreadable" when unread). More than one carries the name: no edit. One, whose relationship on file is not
        EXACTLY the one the correction or the row to edit gives ("former boss" is not "boss"), or differs from any other row's:
        "relation_unproven".
-    5. A correction that gives a relation the row to edit does not ("my workmate Kevin" may not be the row's Kevin): somebody filed under
-       exactly that name, or one of their approved rows that says exactly that relation, else "relation_unproven".
+    5. A correction that gives a relation the row to edit does not ("my workmate Kevin" may not be the row's Kevin): one of their approved
+       rows says exactly that relation. Else "person_on_file" when one person of the name is filed, "relation_unproven" when nobody is.
     6. No row that names it is linked to somebody else, to be edited or not (``_link_stop``): else "linked_elsewhere".
-    7. No other sign of two people: a short name two people's names begin with, two surnames (in rows of any status, and on file), two ages
-       (approved rows only: an age that was corrected is history, not a second person): else "two_people".
+    7. No row of any status gives the name a longer form (``_longer_name``: "kevin moss sells tea"), and no other sign of two people: a short
+       name two people's names begin with, two ages (approved rows only: an age that was corrected is history): else "two_people".
+
+    A person on file can stop an edit and does not count for one. The exception is main's own, in the shapes main read and nowhere else (#3168):
+    a row LINKED to the one person on file who carries the name is that person's, though the file has a longer name ("Kevin Moss") or only the
+    correction gives a (listed) relation. In the shapes added since, both are "person_on_file".
 
     Pure: no read here, or in anything it calls."""
     name = _strict_name(corr)
@@ -1910,24 +1924,28 @@ def _strict_decision(corr: Correction, ev: _Evidence) -> tuple:
 
     carriers = [(n, role) for n, role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
     roles = [role for _n, role in carriers]
-    exact = any(name_tokens(n) == name_tokens(name) for n, _role in carriers)       # "Kevin Moss" on file is no proof of who "Kevin" is
     opened = [_allow_kin(r.text or "", name) for r, _new in hits]
     unsaid = bool(corr.kin) and None in opened
+    slot = any(_in_open_slot(r.text or "", name) for r, _new in hits)
     if len(roles) > 1:
-        slot = any(_in_open_slot(r.text or "", name) for r, _new in hits)
         return hits, "unknown_person" if slot else "relation_unproven" if unsaid else "namesake"
     filed = roles[0].strip() if roles else ""
     if filed and (any(k and not _same_relation(k, filed) for k in [corr.kin, *opened])
                   or any(not _same_relation(k, filed) and k != filed.lower().split()[-1] for k in kins)):
         return hits, "relation_unproven"
-    if unsaid and not exact and not any(_same_relation(corr.kin, _allow_kin(r.text or "", name)) for r in ev.approved):
-        return hits, "relation_unproven"
-    if _link_stop(list(every), name, {pid: n for pid, (n, _role) in ev.people.items()}):
+    on_file = {pid: n for pid, (n, _role) in ev.people.items()}
+    added = slot or bool(corr.kin and not _VKIN_RE.match(f"my {corr.kin} {name}"))        # a shape main did not read
+    if (unsaid and not any(_same_relation(corr.kin, _allow_kin(r.text or "", name)) for r in ev.approved)
+            and (added or not all(_linked_to_carrier(r, name, on_file) for r, _new in hits))):
+        return hits, "person_on_file" if roles else "relation_unproven"
+    if _link_stop(list(every), name, on_file):
         return hits, "linked_elsewhere"
+    if added and _link_stop(list(every), name, on_file, whole=True):
+        return hits, "person_on_file"
     if len(hits) > 1 and len(match_tier(name, [n for n, _role in ev.people.values()])[1]) > 1:
         return hits, "two_people"
-    said = [r.text or "" for r in every] + [n for n, _role in ev.people.values() if set(name_tokens(name)) <= set(name_tokens(n))]
-    if len({sn for t in said for m in _subject_re(name).finditer(t) if (sn := _surname_after(t[m.end():]))}) > 1:
+    edited = {r.id for r, _new in hits}
+    if any(_longer_name(r.text or "", name, corr, r.id in edited) for r in every):
         return hits, "two_people"
     plain, linked = _split_linked([r for r in ev.approved if _about(corr, r.text or "")])
     if max(len(linked), _plain_subjects(plain + list(linked.values()), name)) > 1:
@@ -2078,6 +2096,44 @@ def _surname_after(tail: str) -> Optional[str]:
     if w[:1].isupper() or re.match(r"\s*(?:$|[,:(;.])|\s+(?:is|was|turned|aged|turns)\b", rest, re.IGNORECASE):
         return f
     return None
+
+
+#: what may stand straight after a name and is no part of it. Closed on purpose: any other word may be a surname ("moss", "banks", "harding")
+_AFTER_A_NAME = (_NOT_SURNAME - frozenset(_MONTHS) - _DAY_NAMES) | frozenset({
+    "always", "never", "often", "sometimes", "usually", "currently", "lately", "again", "too", "today", "yesterday", "tomorrow", "tonight", "here",
+    "there", "about", "after", "before", "since", "during", "because", "when", "while", "until", "where", "might", "must", "should", "into",
+    "near", "over", "through", "without", "lots", "very"})
+#: common verb forms that are read as verbs after a name, in lower case only. Not here: those that are surnames as well (cooks, banks, reads, walks)
+_VERBS_AFTER_A_NAME = frozenset({
+    "sells", "buys", "grows", "keeps", "makes", "drives", "rides", "owns", "eats", "drinks", "speaks", "teaches", "learns", "studies", "enjoys",
+    "prefers", "collects", "visits", "says", "said", "thinks", "knows", "sings", "runs", "writes", "paints", "looks", "takes", "took", "gets", "got",
+    "gives", "gave", "uses", "used", "wears", "calls", "called", "starts", "started", "stopped", "went", "met", "came", "comes", "left", "moved",
+    "worked", "lived", "loved", "liked", "wanted", "played", "died", "married", "retired", "bought", "sold", "taught", "learned", "learnt", "working",
+    "living", "learning", "teaching", "selling", "playing", "studying", "likes", "loves", "hates", "wants", "needs", "goes", "plays", "swims",
+    "lives", "works", "turns", "turned"})
+_BEFORE_A_VERB = frozenset({"and", "or", "but", "also", "then", "who", "which", "that", "now", "just", "still", "really", "actually", "always", "never",
+                            "often", "sometimes", "usually", "currently", "lately"})
+_FINITE = frozenset(v for v in _VERBS_AFTER_A_NAME if v.endswith("s")) | {"is", "was", "has"}
+
+
+def _longer_name(text: str, name: str, corr: Correction, edited: bool) -> bool:
+    """STOP-reader: may a row give ``name`` a longer form, a sign of a second person ("Kevin Moss", "kevin moss sells tea", "kevin harding")? The
+    word straight after any mention, in any case. It is no part of the name when it is a known word (``_AFTER_A_NAME``), a common verb in lower
+    case, or a form of the verb the correction itself says; and none of these when a finite verb follows it ("kevin will sells tea", "kevin
+    works sells tea"). A word that could be a surname or a verb and cannot be told counts: "kevin repairs clocks" stops the edit, a miss, never
+    a wrong edit. ``edited``: the first mention is left out, the row test has read every word between it and the old value. Pure."""
+    from memory_authority import _stem
+
+    said = set((corr.lead or ())[1:])
+    for m in list(_subject_re(name).finditer(text or ""))[1 if edited else 0:]:
+        w = re.match(r"\s+([^\W\d_][\w'’\-]*)(?:\s+([^\W\d_]+))?", text[m.end():])
+        if not w:
+            continue
+        word, following = w.group(1).lower(), (w.group(2) or "").lower()
+        known = word in _AFTER_A_NAME or (w.group(1)[:1].islower() and (word in _VERBS_AFTER_A_NAME or _stem(word) in said))
+        if not known or (following in _FINITE and word not in _BEFORE_A_VERB):
+            return True
+    return False
 
 
 def _plain_subjects(texts: list, subject: str) -> int:
