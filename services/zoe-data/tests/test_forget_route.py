@@ -1,0 +1,280 @@
+"""A forget instruction is answered by the forget route, never by the brain (#3156).
+
+Live, 4 of 4: "forget everything I told you about <Name>" matched neither forget pattern, became an ordinary brain turn, and the model
+said the notes were gone with nothing removed. Pinned here, on the REAL lanes (``lane_parity_rig``: typed stream, typed non-stream,
+spoken) down to the brain's transport: every forget wording x resolvable / unresolvable target ends at tier ``forget_route`` and the
+brain is not entered; every wording that is deliberately NOT a command goes where it went before. Invented people and facts only."""
+from __future__ import annotations
+
+import asyncio
+import types
+
+import pytest
+
+import fast_tiers
+import forget_route
+import forget_topic
+import intent_router
+import memory_service
+import turn_forget
+from lane_parity_rig import Rig
+from test_forget_reworded_entity import A, B, FAR, NEAR, _packet, _seed, _status, svc  # noqa: F401  (svc: fixture)
+from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
+
+pytestmark = pytest.mark.ci_safe
+
+LIVE = "forget everything I told you about Yorrin"
+FACT = "User's niece Yorrin moved to Lunbridge last year"
+LANES = ("chat", "chat_ns", "voice")
+VETO = {"domain": "chat", "gated": True, "reason": "chat_top", "head_top": "chat", "head_conf": 0.9}
+
+#: wording -> the slot that carries what is forgotten
+WORDINGS = {
+    LIVE: "name",
+    "forget all I told you about Yorrin": "name",
+    "forget anything I said about Yorrin": "name",
+    "please forget everything that I’ve ever told you about Yorrin.": "name",
+    "forget everything you have about Yorrin": "name",
+    "delete everything I mentioned about Yorrin": "name",
+    "forget what I told you about Yorrin": "name",
+    "forget everything about Yorrin": "name",
+    "can you forget everything I told you about Yorrin?": "name",
+    "could you forget what I mentioned about my niece Yorrin?": "topic",
+    "forget everything I told you about my niece Yorrin": "topic",
+    "forget everything I told you about the garden shed": "topic",
+    "forget everything I told you about Yorrin, please": "name",
+    "forget that Yorrin moved to Lunbridge": "topic",
+    "forget everything I told you about the best flights to compare": "topic",     # reads as research on its own
+}
+LAST = ["forget that", "please forget what I just said", "could you forget that?", "no, don't remember that! forget that"]
+NO_TARGET = {
+    "forget everything about her": forget_route.WHO_REPLY,
+    "forget what I said about him": forget_route.WHO_REPLY,
+    "forget everything I told you": forget_route.EVERYTHING_REPLY,
+    "forget everything about me": forget_route.EVERYTHING_REPLY,
+    "can you forget everything you know about me?": forget_route.EVERYTHING_REPLY,
+}
+#: deliberately not a command for this route: routed exactly as before
+NOT_COMMANDS = [
+    "forget it", "forget about it", "forget all about it", "forget about my day", "never mind", "forget about dinner", "forget about Yorrin",
+    "delete that", "scrap that", "oh forget that, what's the weather",
+    "don't forget to call Yorrin", "don't forget what I told you about Yorrin",
+    "did you forget what I told you about Yorrin?", "what did you forget about Yorrin", "can you forget things?",
+    "how do I make you forget something?", "I forgot what I told you about Yorrin",
+    "I keep forgetting everything I told you about Yorrin", "my mum said forget everything about Yorrin",
+    "don't let me forget everything I told you about Yorrin",
+    "forget the milk", "remove the milk from the shopping list", "delete the reminder about Yorrin", "cancel that",
+    "forget my voice", "forget Yorrin", "forget everything",
+]
+
+
+@pytest.fixture
+def lanes(monkeypatch):
+    """The real lanes over the rig; the forget handlers are recorded stand-ins and the router head vetoes every keyword claim."""
+    rig = Rig(user="demo_forget_route").install(monkeypatch, flags={"ZOE_INTENT_ROUTER_GATE": "1"})
+    ran: list = []
+    real = intent_router.execute_intent
+
+    async def execute(intent, user_id, **kw):
+        if intent.name in forget_route._FORGET_INTENTS:
+            ran.append((intent.name, dict(intent.slots or {}), user_id))
+            return "HANDLER REPLY"
+        return await real(intent, user_id, **kw)
+
+    from routers import chat as chat_mod
+
+    import semantic_router
+
+    monkeypatch.setattr(intent_router, "execute_intent", execute)
+    monkeypatch.setattr(chat_mod, "execute_intent", execute)
+    monkeypatch.setattr(semantic_router, "head_verdict", lambda _t: VETO)
+    return rig, ran
+
+
+def _says(rig, lane, text):
+    return asyncio.run(getattr(rig, lane)(text))
+
+
+def _by_route(out, reply) -> None:
+    assert out.reply == reply and not out.brain_reached, out
+    if out.lane != "voice":                                  # the spoken lane answers after its scope gate, outside fast_tiers.resolve
+        assert out.stage.startswith("tier:forget_route:"), out.stage
+    else:
+        assert out.stage.startswith("voice:expert:memory:memory_forget_"), out.stage
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text", list(WORDINGS))
+def test_a_forget_instruction_reaches_the_handler_not_the_brain(lanes, lane, text):
+    rig, ran = lanes
+    _by_route(_says(rig, lane, text), "HANDLER REPLY")
+    assert [(n, set(s), u) for n, s, u in ran] == [("memory_forget_entity", {WORDINGS[text]}, rig.user)]
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text", LAST)
+def test_a_retraction_reaches_the_handler_not_the_brain(lanes, lane, text):
+    rig, ran = lanes
+    _by_route(_says(rig, lane, text), "HANDLER REPLY")
+    assert ran == [("memory_forget_last", {}, rig.user)]
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text", list(NO_TARGET))
+def test_a_forget_that_names_nothing_is_asked_about_and_changes_nothing(lanes, lane, text):
+    rig, ran = lanes
+    _by_route(_says(rig, lane, text), NO_TARGET[text])
+    assert ran == []
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("broken", ["raises", "says nothing"])
+def test_a_handler_that_fails_is_said_and_never_falls_to_the_brain(lanes, monkeypatch, lane, broken):
+    rig, _ran = lanes
+
+    async def execute(*_a, **_k):
+        if broken == "raises":
+            raise RuntimeError("down")
+        return None
+
+    monkeypatch.setattr(intent_router, "execute_intent", execute)
+    _by_route(_says(rig, lane, LIVE), forget_topic.UNFINISHED_REPLY)
+
+
+@pytest.mark.parametrize("why", ["a tier before it raises", "the experts are switched off"])
+def test_a_broken_or_switched_off_core_still_answers_a_forget(lanes, monkeypatch, why):
+    rig, ran = lanes
+    if why.startswith("a tier"):
+        async def boom(*_a, **_k):
+            raise RuntimeError("tier")
+
+        monkeypatch.setattr(fast_tiers, "_pull_tier", boom)
+    else:
+        monkeypatch.setattr("expert_dispatch.is_enabled", lambda: False)
+    _by_route(_says(rig, "chat", LIVE), "HANDLER REPLY")
+    assert len(ran) == 1
+
+
+@pytest.mark.parametrize("text", NOT_COMMANDS)
+def test_what_is_not_a_command_is_not_claimed(text):
+    assert forget_route.decide(text) is None
+
+
+def test_the_brain_is_still_reached_by_a_turn_that_is_not_a_command(lanes):
+    """The control for every "the brain was not entered" above."""
+    rig, ran = lanes
+    for lane in LANES:
+        assert _says(rig, lane, "did you forget what I told you about Yorrin?").brain_reached
+    assert ran == []
+
+
+def test_every_detected_instruction_is_claimed_or_listed():
+    """STRUCTURE: over this file's whole table the detector and the route agree, but for the shapes named here."""
+    before = {"forget about it", "forget all about it", "forget about my day", "forget about dinner", "forget about Yorrin", "delete that", "scrap that",
+              "oh forget that, what's the weather"}
+    table = [*WORDINGS, *LAST, *NO_TARGET, *NOT_COMMANDS]
+    assert {t for t in table if turn_forget.is_forget_instruction(t) and forget_route.decide(t) is None} == before
+    assert not [t for t in table if forget_route.decide(t) is not None and not turn_forget.is_forget_instruction(t)]
+
+
+def test_a_dry_run_and_the_voice_lanes_own_core_erase_nothing(lanes):
+    rig, ran = lanes
+    for kw in ({"channel": "chat", "allow_writes": False}, {"channel": "voice", "phase": "conversation"},
+               {"channel": "voice", "phase": "domain"}):
+        assert asyncio.run(fast_tiers.resolve(LIVE, rig.user, "s", **kw)) is None
+    assert ran == []
+    assert asyncio.run(fast_tiers.resolve(LIVE, rig.user, "s", channel="telegram")).tier == "forget_route" and len(ran) == 1
+
+
+def test_a_voice_the_gate_refused_erases_nothing(lanes):
+    _rig, ran = lanes
+    out = asyncio.run(forget_route.answer(LIVE, A, speaker_verified=False))
+    assert "couldn't tell who was speaking" in out.reply and ran == []
+    assert asyncio.run(forget_route.answer(LIVE, A, speaker_verified=True)).reply == "HANDLER REPLY" and len(ran) == 1
+
+
+def test_an_unidentified_voice_never_forgets_as_a_member(lanes):
+    from routers import voice_tts as vt
+
+    rig, ran = lanes
+    caller = {"source": "device", "user_id": "family-admin", "role": "voice-daemon", "panel_id": rig.panel}
+    before = rig.seam_calls
+    asyncio.run(vt.voice_command({"text": LIVE, "panel_id": rig.panel, "session_id": "s"}, caller, stream=False, db=rig.db))
+    assert {u for _n, _s, u in ran} <= {"guest"} and rig.seam_calls == before
+
+
+# ── the words are never mined back ─────────────────────────────────────────
+
+@pytest.mark.parametrize("text,mined", [(LIVE, 0), ("could you forget what I mentioned about my niece Yorrin?", 0),
+                                        ("my niece Yorrin moved to Lunbridge last year", 1)])
+def test_the_spoken_command_is_not_mined(monkeypatch, text, mined):
+    from routers import voice_tts as vt
+
+    seen: list = []
+
+    async def spy(*a, **_k):
+        seen.append(a)
+
+    for path in ("memory_extractor.extract_and_ingest", "memory_digest.run_turn_digest", "person_extractor.process_text",
+                 "person_extractor_llm.process_text_llm", "latent_intent_detector.detect_and_store"):
+        monkeypatch.setattr(path, spy)
+    asyncio.run(vt._run_voice_memory_passes(text, "ok", A, "s"))
+    assert bool(seen) is bool(mined)
+
+
+# ── the live shape against the real store ──────────────────────────────────
+
+def _ask(text, user=A):
+    turn_forget.note_user_turn(user, text)
+    out = asyncio.run(forget_route.answer(text, user))
+    assert out.tier == "forget_route"
+    return out.reply
+
+
+def test_the_live_request_forgets_that_persons_facts_and_nothing_else(svc):
+    _seed(svc, "r-yorrin", FACT, dist=NEAR)
+    _seed(svc, "r-other", "User's cousin Pellam moved to Lunbridge last year", dist=NEAR)
+    _seed(svc, "r-theirs", FACT, owner=B, dist=NEAR)
+    assert "Yorrin" in _packet()
+    reply = _ask(LIVE)
+    assert "I've forgotten 1 thing about Yorrin" in reply, reply
+    assert _status(svc, "r-yorrin") != "approved" and "Yorrin" not in _packet()
+    assert _status(svc, "r-other") == _status(svc, "r-theirs") == "approved"
+
+
+def test_the_live_request_says_exactly_what_the_routed_wording_says(svc):
+    for text in (FACT, None):
+        replies = []
+        for i, ask in enumerate((LIVE, "forget what I told you about Yorrin")):
+            if text:
+                _seed(svc, f"r-{i}", text, dist=NEAR)
+            replies.append(_ask(ask))
+        assert replies[0] == replies[1], replies
+
+
+def test_two_people_of_one_name_are_treated_as_the_routed_wording_treats_them(svc):
+    """No new reach and no new question: whatever main does for "what I told you about Yorrin" is done here."""
+    seen = []
+    for i, ask in enumerate((LIVE, "forget what I told you about Yorrin")):
+        for rel in ("niece", "colleague"):
+            _seed(svc, f"r-{rel}-{i}", f"User's {rel} Yorrin likes rowing", dist=NEAR)
+        reply = _ask(ask)
+        seen.append((reply, _status(svc, f"r-niece-{i}"), _status(svc, f"r-colleague-{i}")))
+    assert seen[0] == seen[1], seen
+
+
+def test_a_name_that_matches_nothing_is_the_honest_not_found(svc):
+    _seed(svc, "r-other", "User's cousin Pellam likes rowing", dist=FAR)
+    reply = _ask(LIVE)
+    assert "don't have anything saved about Yorrin" in reply and "Done" not in reply, reply
+    assert _status(svc, "r-other") == "approved"
+
+
+def test_a_store_that_is_down_is_never_done_or_not_found(svc, monkeypatch):
+    async def down(*_a, **_k):
+        raise memory_service.MemoryServiceError("down")
+
+    for name in ("search", "list_by_status", "list_own_by_status_strict"):
+        monkeypatch.setattr(svc, name, down, raising=False)
+    reply = _ask(LIVE)
+    assert "Done" not in reply and "don't have anything" not in reply, reply

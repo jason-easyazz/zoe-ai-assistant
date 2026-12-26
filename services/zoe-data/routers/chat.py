@@ -1115,6 +1115,19 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         memory_capture_stats.completed(user_id, ok=ok)
 
 
+def _turn_task_class(message: str) -> str:
+    """``classify_query``, except that a forget instruction is never research: "forget everything I told you about the best flights
+    to compare" gets the forget route, not a research brief (whose path skips the fast tiers and ends at the brain)."""
+    try:
+        import forget_route
+
+        if forget_route.decide(message) is not None:
+            return "general"
+    except Exception:  # noqa: BLE001
+        pass
+    return classify_query(message)
+
+
 def _capture_words(user_message: str) -> str:
     """The user's own words of a turn (the voice-mode lane appends its spoken-reply instructions to the message)."""
     words = user_message or ""
@@ -1200,6 +1213,9 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
             from intent_router import _execute_forget_last
             await _execute_forget_last(user_id)
             return True
+        import forget_route as _fr
+        if _fr.decide(_own) is not None:
+            return True          # the polite and target-less forms the anchored patterns above do not read ("could you forget ...")
     except Exception:
         pass  # never let the guard break extraction itself
     # The mirror case: an EXPLICIT "remember/note that …" utterance clears any
@@ -1832,7 +1848,7 @@ async def chat_stream_generator(
             )
 
         lc = message_for_processing.lower().strip()
-        task_class = classify_query(message_for_processing)
+        task_class = _turn_task_class(message_for_processing)
         response_text = ""
         if task_class == "research":
             missing = missing_brief_fields(message_for_processing)
@@ -2742,7 +2758,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                 message_for_processing = approved.get("request_text") or message_for_processing
 
             lc = message_for_processing.lower().strip()
-            task_class = classify_query(message_for_processing)
+            task_class = _turn_task_class(message_for_processing)
             if task_class == "research":
                 missing = missing_brief_fields(message_for_processing)
                 if missing:

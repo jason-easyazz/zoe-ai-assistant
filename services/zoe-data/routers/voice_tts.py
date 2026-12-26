@@ -3863,6 +3863,14 @@ async def _run_voice_memory_passes(
                 return
         except Exception:  # noqa: BLE001
             pass
+        # Mirror of the chat-lane guard: a forget instruction is never mined back into the thing it forgot.
+        try:
+            import forget_route
+
+            if forget_route.decide(user_text) is not None:
+                return
+        except Exception:  # noqa: BLE001
+            pass
         # Mirror of the chat-lane guard: an EXPLICIT "remember/note that …"
         # spoken turn clears any forget tombstone it names, whichever lane
         # answers (see routers/chat.py::_persist_memory_candidates).
@@ -6223,6 +6231,14 @@ async def voice_command(
             )
         except Exception as _scope_exc:
             logger.debug("voice/command scope gate failed (non-fatal): %s", _scope_exc)
+
+    # A forget instruction is the forget route's, never the brain's (forget_route). HERE because it erases: the step-up and the
+    # scope gate above have run, and it acts only for the member they settled on (nobody = a guest, who has nothing stored).
+    import forget_route as _forget_route
+
+    _forget_result = await _forget_route.answer(text, _scope_identity_user or "guest", speaker_verified=_speaker_verified, lane="voice")
+    if _forget_result is not None:
+        return await _answer_from_tier(_forget_result)
 
     # Forward to chat pipeline.
     reply_text = ""

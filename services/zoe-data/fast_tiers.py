@@ -111,6 +111,8 @@ CHANNEL_PROFILES: dict[str, dict[str, Any]] = {
     "chat":     {"run_tier0": True,  "allow_writes": False, "identity_tier": True, "calendar_reask": True},
     "voice":    {"run_tier0": True,  "allow_writes": True,
                  "defer_domains": frozenset({"people", "memory"}),
+                 # a forget needs the member: this lane answers it itself, after its scope gate (routers/voice_tts.py, forget_route)
+                 "forget_after_scope": True,
                  "tier0_defer_intents": _VOICE_TIER0_DEFER_INTENTS},
     # livekit's fast tier neither persists the assistant reply nor runs the intent
     # lane's follow-up matchers, so a queued question ("is X the same person?")
@@ -864,7 +866,7 @@ async def resolve(
         import expert_dispatch as _xd
 
         if not _xd.is_enabled():
-            return None
+            return await _forget_tier(text, user_id, prof, channel, extra_ctx, dry=dry, phase=phase)
 
         if phase != "domain":
             cq = await _conversation_quality_tier(
@@ -897,8 +899,15 @@ async def resolve(
                 text, user_id, session_id, (extra_ctx or {}).get("speaker_verified"), dry=dry)
             if atr is not None:
                 return atr
+
+            # A forget instruction is the forget route's, never a domain expert's or the brain's (forget_route).
+            fgt = await _forget_tier(text, user_id, prof, channel, extra_ctx, dry=dry, phase=phase)
+            if fgt is not None:
+                return fgt
             if phase == "conversation":
                 return None
+        if prof.get("forget_after_scope") and not dry and _is_forget(text):
+            return None                 # no router, no expert: the lane's own scope gate, then the forget route
 
         # Tier-0 — deterministic regex read shortcut (opt-in per channel).
         # `tier0_defer_intents` (from the channel profile) names read intents this
@@ -977,6 +986,32 @@ async def resolve(
         return res
     except Exception as exc:  # never let the fast path break a turn
         logger.warning("fast_tiers.resolve failed (non-fatal): %s", exc)
+        # an earlier tier broke: a forget is still answered by the forget route, never left to the brain
+        return await _forget_tier(text, user_id, prof, channel, extra_ctx, dry=dry, phase=phase)
+
+
+def _is_forget(text: str) -> bool:
+    """Does the forget route own this turn (``forget_route.decide``)? NEVER raises."""
+    try:
+        import forget_route
+
+        return forget_route.decide(text) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _forget_tier(text: str, user_id: str, prof: dict, channel: Optional[str], extra_ctx: Optional[dict], *, dry: bool,
+                       phase: Optional[str] = None):
+    """``forget_route.answer`` for this turn, or None. Dry runs (the replay harness) erase nothing; a channel whose profile says
+    ``forget_after_scope`` calls the route itself once it knows the member; ``phase="domain"`` already had its turn. NEVER raises."""
+    if dry or phase == "domain" or prof.get("forget_after_scope"):
+        return None
+    try:
+        import forget_route
+
+        return await forget_route.answer(text, user_id, speaker_verified=(extra_ctx or {}).get("speaker_verified"), lane=channel or "")
+    except Exception as exc:  # never let the tier break a turn
+        logger.warning("fast_tiers forget tier failed (non-fatal): %s", type(exc).__name__)
         return None
 
 
