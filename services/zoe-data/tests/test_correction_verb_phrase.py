@@ -37,7 +37,7 @@ KIN, BARE, COMPACT = "User's aunt Lumessa is learning the ", "Lumessa is learnin
 
 @pytest.fixture
 def graph(monkeypatch):
-    """The member's people table (empty until a test calls it with ``[(id, name[, member[, deleted]])]``): real SQLite, opened per lookup as the
+    """The member's people table (empty until a test calls it with ``[(id, name[, member[, deleted[, relationship]]])]``): real SQLite, opened per lookup as the
     service borrows a pooled connection. ``None``: no connection to be had. "no table": the read itself fails."""
     now = {"people": []}
 
@@ -46,9 +46,9 @@ def graph(monkeypatch):
             return None, False
         db = await aiosqlite.connect(":memory:")
         if now["people"] != "no table":
-            await db.execute("CREATE TABLE people (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, deleted INTEGER NOT NULL)")
+            await db.execute("CREATE TABLE people (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, deleted INTEGER NOT NULL, relationship TEXT)")
             for pid, name, *rest in now["people"]:
-                await db.execute("INSERT INTO people VALUES (?, ?, ?, ?)", (pid, (rest + [UID])[0], name, rest[1] if len(rest) > 1 else 0))
+                await db.execute("INSERT INTO people VALUES (?, ?, ?, ?, ?)", (pid, (rest + [UID])[0], name, *(rest[1:] + [0, None][len(rest[1:]):])))
         return db, True
     monkeypatch.setattr(person_extractor, "_ensure_db", ensure)
     return lambda people: now.update(people=people)
@@ -1068,6 +1068,7 @@ def test_new_shapes_never_push_an_older_one_out_of_the_bounded_memory(store):
 
 KEV, KEV2 = "correction: Kevin sells pumpkins, not beetroot", "actually I mixed that up, Kevin is learning the bassoon, not banjo"
 SELLS, LEARNS = "User's {} Kevin sells beetroot at the weekend market", "User's {} Kevin is learning the banjo"
+ONE = [("p-kev", "Kevin")]
 UNLISTED = ["grandad", "granddad", "nanna", "pop", "grandson", "granddaughter", "stepdad", "step-mum", "great-aunt", "mother-in-law", "godfather",
             "teacher", "coach", "workmate", "carer", "landlord", "missus", "ex"]
 
@@ -1085,24 +1086,27 @@ def log(caplog):
 
 
 @pytest.mark.parametrize("rel", UNLISTED)
-def test_shape_a_the_only_row_has_a_relation_word_no_list_holds(store, log, rel):
+def test_shape_a_the_only_row_has_a_relation_word_no_list_holds(store, graph, log, rel):
     svc, col = store
+    graph(ONE)
     _seed(svc, SELLS.format(rel))
     assert _apply(svc, KEV) == 1 and _approved(col) == [SELLS.format(rel).replace("beetroot", "pumpkins")]
     assert "beetroot" not in _packet(svc) and _why(log) == []
 
 
 @pytest.mark.parametrize("rel", UNLISTED)
-def test_shape_b_a_compact_row_beside_a_relation_worded_row(store, rel):
+def test_shape_b_a_compact_row_beside_a_relation_worded_row(store, graph, rel):
     svc, col = store
+    graph(ONE)
     _seed(svc, LEARNS.format(rel), "Kevin: learning the banjo")
     assert _apply(svc, KEV2) == 2
     assert _approved(col) == sorted([LEARNS.format(rel).replace("banjo", "bassoon"), "Kevin: learning the bassoon"])
     assert "banjo" not in _packet(svc)
 
 
-def test_shape_c_another_persons_same_fact_is_untouched(store):
+def test_shape_c_another_persons_same_fact_is_untouched(store, graph):
     svc, col = store
+    graph(ONE)
     other = "User's workmate Quenda sells beetroot at the weekend market"
     _seed(svc, SELLS.format("grandad"), other)
     assert _apply(svc, KEV) == 1
@@ -1116,8 +1120,9 @@ def test_shape_c_another_persons_same_fact_is_untouched(store):
     "User met grandad Kevin sells beetroot", "Quenda's grandad Kevin sells beetroot", "grandad Kevin sells beetroot",
     "User's grandad kevin sells beetroot",                                                                         # not written as a name
 ])
-def test_what_the_open_slot_does_not_take(store, log, row):
+def test_what_the_open_slot_does_not_take(store, graph, log, row):
     svc, col = store
+    graph(ONE)
     _seed(svc, row)
     assert _apply(svc, KEV) == 0 and _approved(col) == [row] and _why(log) == ["opener"]
 
@@ -1154,8 +1159,9 @@ def test_two_relation_words_of_one_name_stop_the_edit_listed_or_not(store, effec
 
 
 @pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad", "User's grandad knows Kevin", "Kevin likes tea"])
-def test_control_the_same_word_or_none_is_one_person(store, other):
+def test_control_the_same_word_or_none_is_one_person(store, graph, other):
     svc, col = store
+    graph(ONE)
     _seed(svc, SELLS.format("grandad"), other)
     assert _apply(svc, KEV) == 1 and other in _approved(col)
 
@@ -1170,7 +1176,7 @@ def test_two_people_with_the_same_slot_word_stop_the_edit(store, graph, effects,
     next(m for d, m in col.rows.values() if "beetroot" in d).update(entity_type="person", entity_id="p-2")
     graph([("p-1", "Kevin")])
     assert _apply(svc, KEV) == 0
-    assert _approved(col) == rows and _why(log) == ["namesake", "linked_elsewhere"] and effects == []
+    assert _approved(col) == rows and _why(log) == ["unknown_person", "linked_elsewhere"] and effects == []
 
 
 @pytest.mark.parametrize("said,row,want", [
@@ -1178,11 +1184,118 @@ def test_two_people_with_the_same_slot_word_stop_the_edit(store, graph, effects,
     ("correction: my workmate Kevin sells pumpkins, not beetroot", "grandad", "relation_differs"), ("correction: my uncle Kevin sells pumpkins, not beetroot", "grandad", "relation_differs"),
     ("correction: my old Kevin sells pumpkins, not beetroot", "grandad", 0), ("correction: my retired workmate Kevin sells pumpkins, not beetroot", "workmate", 0),
 ])
-def test_the_relation_word_said_in_the_correction(store, log, said, row, want):
+def test_the_relation_word_said_in_the_correction(store, graph, log, said, row, want):
     svc, col = store
+    graph(ONE)
     _seed(svc, SELLS.format(row))
     assert _apply(svc, said) == (1 if want == 1 else 0)
     assert ("pumpkins" in _approved(col)[0]) is (want == 1) and _why(log) == ([want] if isinstance(want, str) else [])
+
+
+# ── a capital letter is no evidence of a person, and an unsaid relation is no evidence of the same one (review of b5989a8e1) ─────
+
+SHOP, SHOP_SAID = "User's shop Amazon sells beetroot", "correction: Amazon sells pumpkins, not beetroot"
+MATE_SAID = "correction: my workmate Kevin sells pumpkins, not beetroot"
+TWO = [("p-kev", "Kevin"), ("p-2", "Kevin Moss")]
+
+
+def _on_file(role, name="Kevin"):
+    return [("p-kev", name, UID, 0, role)]
+
+
+@pytest.mark.parametrize("row,said,people,why", [
+    (SHOP, SHOP_SAID, [], "unknown_person"), (SHOP, SHOP_SAID, ONE, "unknown_person"),                      # the reviewer's first example
+    (SHOP, SHOP_SAID, [("p-a", "Amazon", "member-b")], "unknown_person"), (SHOP, SHOP_SAID, [("p-a", "Amazon", UID, 1)], "unknown_person"),
+    (SHOP, SHOP_SAID, None, "graph_unreadable"), (SHOP, SHOP_SAID, "no table", "graph_unreadable"),
+    ("User's shop Amazon's logo is orange", "actually I mixed that up, Amazon's logo is purple, not orange", [], "unknown_person"),
+    (SELLS.format("workmate"), KEV, [], "unknown_person"), (SELLS.format("workmate"), KEV, TWO, "unknown_person"),
+    (SELLS.format("workmate"), MATE_SAID, [], "unknown_person"),                                              # the same word twice proves no person
+    (SELLS.format("workmate"), KEV, _on_file("grandad"), "relation_unproven"),                                # the one on file is another Kevin
+    ("Kevin sells beetroot", MATE_SAID, [], "relation_unproven"), ("Kevin: sells beetroot", MATE_SAID, [], "relation_unproven"),     # the second
+    ("Kevin sells beetroot", MATE_SAID, TWO, "relation_unproven"), ("Kevin sells beetroot", MATE_SAID, _on_file("grandad"), "relation_unproven"),
+    ("Kevin sells beetroot", MATE_SAID.replace("workmate", "uncle"), [], "relation_unproven"),              # a listed word is no better evidence
+    ("Kevin sells beetroot", MATE_SAID, None, "graph_unreadable"), ("Kevin sells beetroot", MATE_SAID, "no table", "graph_unreadable"),
+])
+def test_without_one_known_person_the_row_is_left_alone(store, graph, effects, log, row, said, people, why):
+    svc, col = store
+    _seed(svc, row)
+    graph(people)
+    assert _apply(svc, said) == 0 and _approved(col) == [row]
+    assert _why(log) == [why] and effects == [] and not vc._REMEMBERED
+
+
+@pytest.mark.parametrize("row,said,people", [
+    (SELLS.format("workmate"), KEV, ONE), (SELLS.format("workmate"), KEV, [("p-kev", "Kevin Moss")]), (SELLS.format("workmate"), MATE_SAID, ONE),
+    (SELLS.format("workmate"), KEV, _on_file("Workmate")), (SELLS.format("workmate"), KEV, _on_file("")),
+    ("Kevin sells beetroot", MATE_SAID, ONE), ("Kevin: sells beetroot", MATE_SAID, _on_file("workmate")),
+    ("Kevin sells beetroot", KEV, []), (SELLS.format("nephew"), KEV, []), (SELLS.format("nephew"), KEV, _on_file("grandad")),     # as on main
+])
+def test_control_one_known_person_or_a_row_that_needs_none_is_edited(store, graph, log, row, said, people):
+    svc, col = store
+    _seed(svc, row)
+    graph(people)
+    assert _apply(svc, said) == 1 and _approved(col) == [row.replace("beetroot", "pumpkins")] and _why(log) == []
+
+
+@pytest.mark.parametrize("other", ["User's grandad Kevin lives in Perth", "Kevin is the user's grandad"])
+def test_a_row_that_calls_him_something_else_leaves_the_relation_unproven(store, graph, log, other):
+    svc, col = store
+    rows = sorted(["Kevin sells beetroot", other])
+    _seed(svc, *rows)
+    graph(ONE)
+    assert _apply(svc, MATE_SAID) == 0 and _approved(col) == rows and _why(log) == ["two_relations"]
+
+
+# ── does the people graph know somebody who was only ever talked about? The live shape, through the real post-turn person writers ───
+
+@pytest.fixture
+def people_db(monkeypatch, store):
+    """One people table that lives through the turns, and a model that extracts the sentence perfectly."""
+    import brain_slot_guard
+    import person_extractor_llm
+
+    async def opened():
+        return await aiosqlite.connect(":memory:")
+    db = asyncio.run(opened())
+
+    async def ensure(_db):
+        return db, False
+    monkeypatch.setattr(person_extractor, "_ensure_db", ensure)
+
+    async def make():
+        await db.execute("CREATE TABLE people (id TEXT PRIMARY KEY, user_id TEXT, name TEXT, relationship TEXT, circle TEXT, context TEXT,"
+                         " visibility TEXT, is_partial INTEGER, deleted INTEGER DEFAULT 0)")
+    asyncio.run(make())
+
+    async def turn(text, fact_type, value):
+        async def model(*_a, **_k):
+            return json.dumps([{"name": "Kevin", "fact_type": fact_type, "value": value, "confidence": 1.0}])
+        monkeypatch.setattr(brain_slot_guard, "run_background", model)
+        await person_extractor.process_text(text, user_id=UID, session_id="s1")
+        stored = await person_extractor_llm.process_text_llm(text, user_id=UID, session_id="s1")
+        rows = await (await db.execute("SELECT name FROM people WHERE user_id = ? AND deleted = 0", (UID,))).fetchall()
+        return stored, [r[0] for r in rows]
+    yield turn
+    asyncio.run(db.close())
+
+
+def test_a_person_only_talked_about_is_on_no_file_so_the_correction_is_a_logged_miss(store, people_db, log):
+    svc, col = store
+    stored, people = asyncio.run(people_db("my grandad Kevin sells beetroot at the weekend market", "preference", "sells beetroot at the weekend market"))
+    assert stored == 1 and people == []                      # the fact is kept, under a pending name; nobody is put on file
+    links = [(m["entity_type"], m["entity_id"]) for _d, m in col.rows.values()]
+    assert links == [("person_pending", "slug:kevin")]
+    _seed(svc, SELLS.format("grandad"))
+    before = _approved(col)
+    assert _apply(svc, KEV) == 0 and _approved(col) == before and _why(log) == ["unknown_person"]
+
+
+def test_control_a_turn_that_does_put_him_on_file_lets_the_correction_through(monkeypatch, store, people_db, log):
+    monkeypatch.setenv("ZOE_PERSON_BIRTHDAY_CAPTURE_ENABLED", "true")
+    svc, col = store
+    assert asyncio.run(people_db("Kevin's birthday is 7 August 1950", "birthday", "7 August 1950"))[1] == ["Kevin"]
+    _seed(svc, SELLS.format("grandad"))
+    assert _apply(svc, KEV) == 1 and SELLS.format("grandad").replace("beetroot", "pumpkins") in _approved(col) and _why(log) == []
 
 
 def _refuse(svc, monkeypatch, how):
@@ -1198,7 +1311,8 @@ STOPS = {
     "time_mismatch": ["Kevin used to sell beetroot"], "follower": ["Kevin sells beetroot seedlings"],
     "too_many": ["Kevin sells beetroot", "Kevin sells beetroot at the market", "Kevin: sells beetroot", "User's grandad Kevin sells beetroot"],
     "two_relations": [SELLS.format("grandad"), "User's workmate Kevin likes tea"], "two_people": ["Kevin sells beetroot", "Kevin Tandry is 41", "Kevin Moss is 40"],
-    "namesake": [SELLS.format("grandad")], "linked_elsewhere": [SELLS.format("grandad")], "graph_unreadable": [SELLS.format("grandad")],
+    "unknown_person": ["User's shop Kevin sells beetroot"], "relation_unproven": ["Kevin sells beetroot"],
+    "namesake": [SELLS.format("nephew")], "linked_elsewhere": [SELLS.format("grandad")], "graph_unreadable": [SELLS.format("grandad")],
     "unverified": [SELLS.format("grandad")], "unidentified": [SELLS.format("grandad")],
     "not_own_words": [SELLS.format("grandad")], "opted_out": [SELLS.format("grandad")], "refused": [SELLS.format("grandad")], "error": [SELLS.format("grandad")],
 }
@@ -1218,7 +1332,7 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
     svc, col = store
     _seed(svc, *STOPS[why])
     caplog.clear()
-    said = "correction: my grandad Kevin sells pumpkins, not beetroot" if why == "relation_differs" else KEV
+    said = "correction: my grandad Kevin sells pumpkins, not beetroot" if why in ("relation_differs", "relation_unproven") else KEV
     own = "" if why == "not_own_words" else said
     if why == "opted_out":
         async def out(_uid):
@@ -1228,12 +1342,12 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
         _refuse(svc, monkeypatch, why)
     if why == "linked_elsewhere":
         next(iter(col.rows.values()))[1].update(entity_type="person", entity_id="p-9")
-    graph({"namesake": [("p-1", "Kevin"), ("p-2", "Kevin")], "graph_unreadable": None}.get(why, []))
+    graph({"namesake": [("p-1", "Kevin"), ("p-2", "Kevin")], "graph_unreadable": None, "unknown_person": [], "relation_unproven": []}.get(why, ONE))
     who = "guest" if why == "unidentified" else UID
     assert asyncio.run(vc.apply(said, who, "s2", svc=svc, own=own, speaker_verified=False if why == "unverified" else None)) == 0
     assert _approved(col) == sorted(STOPS[why]) and _why(caplog) == [why] and effects == [] and not vc._REMEMBERED
     lines = [r.getMessage() for r in caplog.records if r.name == vc.logger.name]
-    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "refused": 1}.get(why, 0)
+    rows = {"too_many": 4, "two_relations": 1, "two_people": 1, "unknown_person": 1, "relation_unproven": 1, "namesake": 1, "linked_elsewhere": 1, "graph_unreadable": 1, "refused": 1}.get(why, 0)
     assert lines[-1] == f"VALUE_CORRECTION_STRICT_STOP user={who} rows={rows} why={why}"
     assert not [w for line in lines for w in ("kevin", "beetroot", "pumpkin", "grandad", "workmate") if w in line.lower()]
 

@@ -1001,10 +1001,18 @@ def _opens_on(head: str, name_as_written: str, listed: Optional[str]) -> bool:
     return bool(slot and _open_kin(slot.group("kin")) and name_as_written[:1].isupper())
 
 
+def _in_open_slot(row_text: str, name: str) -> bool:
+    """Does a row ``_opens_on`` accepted open on a word no list holds? "User's shop Amazon" reads as "User's workmate Kevin" does, so only
+    the people graph can say that the name is a person (``_strict_person_stop``). Pure."""
+    m = _subject_re(name).search(row_text or "")
+    head = row_text[:m.start()] if m else ""
+    return bool(head.strip()) and not (_listed_kin(row_text, name) and _ROW_KIN_RE.match(head))
+
+
 #: why a row that names the person was left alone, the nearest miss last. With ``_APPLY_STOPS`` the closed set of ``why=`` codes
 _ROW_STOPS = ("no_row", "opener", "relation_differs", "value_unclear", "negated", "other_phrase", "time_mismatch", "follower")
-_APPLY_STOPS = ("unverified", "unidentified", "not_own_words", "opted_out", "too_many", "two_relations", "namesake", "linked_elsewhere",
-                "graph_unreadable", "two_people", "refused", "error")
+_APPLY_STOPS = ("unverified", "unidentified", "not_own_words", "opted_out", "too_many", "two_relations", "unknown_person", "relation_unproven",
+                "namesake", "linked_elsewhere", "graph_unreadable", "two_people", "refused", "error")
 STRICT_STOPS = frozenset(_ROW_STOPS + _APPLY_STOPS)
 
 
@@ -1727,14 +1735,19 @@ async def _distinct_people(rows: list, subject: str, user_id: str) -> int:
     return max(len(ids), 1)
 
 
-async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
+async def _strict_person_stop(rows: list, name: str, user_id: str, said_kin: Optional[str] = None, kins: frozenset = frozenset()) -> str:
     """Why a ``strict`` correction (#3166) about ``name`` must not edit ``rows``, or "" when it may. The member's people graph is ALWAYS
     asked, whatever the rows' links: one linked row says nothing about a namesake who has no row yet. More than one person carries the
     name: "namesake". One person, or nobody, and a row is linked to somebody else: "linked_elsewhere". The graph cannot be read:
     "graph_unreadable". Nobody of that name and only unlinked rows: "" - a fact may be taught before its person is on file, and with no
     second person on file nothing suggests one. A PENDING link (``person_pending`` / ``slug:<name>``, filed before the person is on file)
     is a link too: it must be exactly the slug its writers make of ``name``. "Lumessa Finch" may be her or a namesake, and an id of any
-    other form names nobody: "linked_elsewhere". "my aunt" is no name to look up: "". Never raises."""
+    other form names nobody: "linked_elsewhere". "my aunt" is no name to look up: "".
+
+    Two kinds of row need EXACTLY ONE person of that name on file, nobody is not enough: one that opens on an unlisted word
+    (``_in_open_slot``: a capital letter is no evidence of a person), else "unknown_person"; and one that gives the name no relation when the
+    correction does (``said_kin``: "my workmate Kevin" may not be the row's Kevin), else "relation_unproven". That person's relationship on
+    file must also be blank or the one word the correction and the rows use (``kins``), else "relation_unproven". Never raises."""
     if re.match(r"(?i)^(?:the|my|our|a|an)\s", name or ""):
         return ""
     try:
@@ -1743,16 +1756,25 @@ async def _strict_person_stop(rows: list, name: str, user_id: str) -> str:
         from memory_extractor import _slug_body
 
         pending = "slug:" + _slug_body(name)
+        slot = any(_in_open_slot(r.text or "", name) for r in rows)
+        bare = bool(said_kin) and any(_row_kin(r.text or "", name) is None for r in rows)
+        role = ""
         db, opened = await pe._ensure_db(None)
         if db is None:
             return "graph_unreadable"
         try:
             people = set(await people_graph.people_named(db, user_id, name))
+            if (slot or bare) and len(people) == 1:
+                role = (await people_graph.role_on_file(db, user_id, next(iter(people)))).lower()
         finally:
             if opened:
                 await db.close()
     except Exception:  # noqa: BLE001 - never "nobody else" on a read that failed
         return "graph_unreadable"
+    if slot and len(people) != 1:
+        return "unknown_person"
+    if (bare and len(people) != 1) or (role and kins - {role}):
+        return "relation_unproven"
     if len(people) > 1:
         return "namesake"
     for r in rows:
@@ -2031,7 +2053,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         if corr.strict:
             if not 0 < len(hits) <= MAX_ROWS:       # no row of this person says the old value (#3166): nothing is changed, registered or remembered
                 return _strict_stop(user_id, "too_many" if hits else row_stop, len(hits))
-            why = "two_relations" if len(kins) > 1 else await _strict_person_stop([r for r, _t in hits], strict_name, user_id)
+            why = "two_relations" if len(kins) > 1 else await _strict_person_stop(
+                [r for r, _t in hits], strict_name, user_id, corr.kin, frozenset(kins))
             if why:
                 return _strict_stop(user_id, why, len(hits))
         if len(hits) > 1:
