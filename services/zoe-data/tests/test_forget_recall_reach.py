@@ -936,7 +936,10 @@ def test_discovered_hidden_history_goes_downstream_one_batch_per_attempt(svc, mo
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     assert not forget_topic._RESUME
     again = asyncio.run(forget_topic.forget(svc, A, TOPIC))      # truly nothing left: still says so
-    assert forget_topic.reply(again, TOPIC) == "I couldn't find anything saved about that, so nothing was changed.", again
+    # "nothing saved" has one producer now (#3156): the formatter says nothing for this result, and the producer, asked as
+    # ``_general`` asks it, gives the sentence (nothing left names "favourite")
+    assert forget_topic._nothing_found(again) and forget_topic.reply(again, TOPIC) == "", again
+    assert asyncio.run(forget_topic.nothing_saved_reply(svc, A, TOPIC)) == (forget_topic.NOTHING_FOUND_REPLY, True)
 
 
 def test_a_forget_already_begun_is_never_refused_midway(svc):

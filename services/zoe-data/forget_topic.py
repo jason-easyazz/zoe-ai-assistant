@@ -977,6 +977,155 @@ async def read_back(svc: Any, user_id: str, words: str) -> str:
     return CLOSE_REPLY
 
 
+# -- the truth floor under "nothing saved" (#3156) ----------------------------------------------------------------------------------
+# A forget whose words matched nothing, and whose words recall does not serve anything near, still must not say nothing is saved
+# while the member HAS saved (or just said) something naming what they named: "forget what I said about Orlith saving up" against
+# "User's neighbour Orlith is secretly saving for a wooden boat" (invented). Nothing is removed on that alone and nothing of it is
+# quoted: one fixed sentence. Every "nothing saved" reply of the chat forget asks ``nothing_saved_floor`` first
+# (``tests/test_forget_nothing_saved_floor.py`` pins the inventory).
+
+#: the ONE sentence for "the words matched nothing, but something saved names it": no memory's words, no count
+CANT_TELL_REPLY = ("I couldn't tell which memory you mean, so I haven't removed anything. You can see everything I've saved about "
+                   "you under \"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
+#: the statuses a floor row may have: the rows a forget would reach (archived / rejected are already hidden)
+_FLOOR_STATUSES = ("approved", "pending", "disputed", "superseded")
+_WORD_RE = re.compile(r"[^\W\d_][\w'’-]*", re.UNICODE)
+_POSSESSIVE_TAIL_RE = re.compile(r"['’]s?$")
+
+
+def lead_words(words: str) -> str:
+    """The LEADING part of a forget's words that names someone or something: the run of capitalised words it starts with ("Orlith"
+    of "Orlith saving up", "Mary Jane" of "Mary Jane's bike"), else its first content word ("neighbour" of "my neighbour saving up").
+    Leading stop words are skipped ("my", "the"); a trailing possessive is dropped. "" when there is no content word. Pure."""
+    toks = [t for t in _WORD_RE.findall((words or "").replace("’", "'")) if t]
+    while toks and _stem(toks[0]) in _STOP:
+        toks.pop(0)
+    if not toks:
+        return ""
+    run = []
+    for t in toks:
+        if not t[0].isupper() or _stem(t) in _STOP:
+            break
+        run.append(t)
+        if _POSSESSIVE_TAIL_RE.search(t):
+            break
+    lead = " ".join(run) if run else toks[0]
+    return _POSSESSIVE_TAIL_RE.sub("", lead).strip(" -'")
+
+
+def _row_texts(r: Any) -> tuple:
+    md = getattr(r, "metadata", {}) or {}
+    return tuple(s for s in (getattr(r, "text", "") or "", str(md.get("source_excerpt") or ""), str(md.get("retire_quote") or "")) if s)
+
+
+def rows_naming(user_id: str, lead: str, rows: list, statuses: tuple = _FLOOR_STATUSES) -> list:
+    """The member's OWN rows (status in ``statuses``) whose text, the member's own words (``source_excerpt``) or a retired quote name
+    ``lead`` as a whole word or phrase (the entity forget's own matcher, ``memory_forgotten.name_pattern``). Pure."""
+    if not lead:
+        return []
+    import memory_forgotten
+
+    pat = memory_forgotten.name_pattern(lead)
+    out, seen = [], set()
+    for r in rows:
+        md = getattr(r, "metadata", {}) or {}
+        rid = getattr(r, "id", "") or ""
+        if not rid or rid in seen or (md.get("user_id") or md.get("wing")) != user_id:
+            continue
+        if str(md.get("status") or "approved").lower() not in statuses:
+            continue
+        if any(pat.search(s) for s in _row_texts(r)):
+            seen.add(rid)
+            out.append(r)
+    return out
+
+
+def _turns_naming(user_id: str, lead: str) -> list:
+    """The member's recent noted turns (``turn_forget``: in process, not forget commands) naming ``lead``: said, maybe not filed yet."""
+    import memory_forgotten
+    import turn_forget
+
+    pat = memory_forgotten.name_pattern(lead)
+    return turn_forget.turns_matching(user_id, lambda t: bool(pat.search(t)) and not turn_forget.is_forget_instruction(t))
+
+
+async def _floor_rows(svc: Any, user_id: str) -> list:
+    """Every row OWNED by the member (``user_id`` in the query: ``MemoryService.list_own_by_status_strict``, never another member's
+    row in their wing) in each of ``_FLOOR_STATUSES``: ONE store read per status. RAISES when any of them cannot be read.
+
+    An OLDER row may still have a blank owner, which that query cannot see, until the one-time owner backfill has given it one. So it
+    must be known to have completed (a full scan found no such row): this process saw it (``memory_service.owner_backfill_done``), or
+    its done-marker on disk is current (``zoe_agent.owner_backfill_marker_current``: with the provenance answers off no process looks).
+    Neither - running, failed, stale, unknown - RAISES. This only READS: the backfill writes rows, so it is never started or waited
+    for from here (start-up decides that, by flag)."""
+    import memory_service as _ms
+
+    def marker_current() -> bool:       # a file read (and maybe a first import): off the loop
+        import zoe_agent
+
+        return zoe_agent.owner_backfill_marker_current()
+
+    if not _ms.owner_backfill_done() and not await asyncio.to_thread(marker_current):
+        raise RuntimeError("the one-time owner backfill has not finished, so an older row could be missed")
+    out: list = []
+    for status in _FLOOR_STATUSES:
+        out.extend(await svc.list_own_by_status_strict(user_id=user_id, status=status, include_expired=True))
+    return out
+
+
+async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: int = 0) -> str:
+    """May a forget of ``words`` that matched nothing (and whose recall read-back found nothing near) say "nothing saved"? ``""``: it
+    may. ``CANT_TELL_REPLY``: one of the member's recent turns, or one of their own not-forgotten rows in ANY status a forget
+    reaches (``_FLOOR_STATUSES``: approved, pending, disputed, superseded - read here, every status, never a caller's partial
+    listing), names the LEADING part of the words (``lead_words``) - something is saved or on its way, so "nothing saved" would be
+    false. ``RECALL_UNREADABLE`` when that could not be checked: EVERY status AND the forget ledger are read before any of these answers
+    is chosen, so a failed read is never covered up by a turn that names the lead, nor by a lead that is empty or matches nothing. ``removed``: rows this request already erased (the
+    entity forget's sweep of pending / older rows holding the words): something WAS removed whatever the store holds now, so the
+    answer is the entity forget's own removed sentence. Removes nothing, quotes nothing; counts only are logged. Never raises."""
+    if removed > 0:
+        return f"Okay — I've forgotten {removed} {'thing' if removed == 1 else 'things'} about {words}."
+    try:
+        import memory_forgotten
+        import provenance_answers as pa
+
+        rows = await _floor_rows(svc, user_id)      # all of them, first: a failed read decides the reply whatever else is known
+        if memory_forgotten.configured():           # ... and the forget ledger, whether or not anything below matches (with no
+            await memory_forgotten.active_hashes(user_id, strict=True)      # salt there is no ledger to read, as every reader has it)
+        lead = lead_words(words)
+        if not lead:
+            return ""
+        named = await _spend(None, len(rows), rows_naming, user_id, lead, list(rows))
+        if named and await pa.any_unforgotten(user_id, named, pa._row_words):      # off the loop: a member may have hundreds
+            logger.info("forget_topic: user=%s nothing_matched lead_named=%d", user_id, len(named))
+            return CANT_TELL_REPLY
+        turns = _turns_naming(user_id, lead)
+        if turns and await pa.any_unforgotten(user_id, turns, lambda t: t.text):
+            logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
+            return CANT_TELL_REPLY
+    except Exception as exc:  # noqa: BLE001 - never "nothing saved" on a check that did not happen
+        logger.info("forget_topic: the nothing-saved floor could not check (%s)", type(exc).__name__)
+        return RECALL_UNREADABLE
+    return ""
+
+
+#: the topic forget's "nothing saved": said ONLY by ``nothing_saved_reply`` (pinned: no other reference, no other such literal)
+NOTHING_FOUND_REPLY = "I couldn't find anything saved about that, so nothing was changed."
+#: the entity forget's "nothing saved" (``{name}``): said ONLY by ``nothing_saved_reply``
+ENTITY_NOTHING_REPLY = "I don't have anything saved about {name}."
+
+
+async def nothing_saved_reply(svc: Any, user_id: str, words: str, *, entity: bool = False, removed: int = 0) -> tuple:
+    """THE one producer of a chat forget's "nothing saved": the floor's answer (``nothing_saved_floor``) when it has one, else the
+    sentence (``ENTITY_NOTHING_REPLY`` naming ``words`` with ``entity``, else ``NOTHING_FOUND_REPLY``). Call it only once the forget
+    found and changed nothing and the recall read-back found nothing near. ``(reply, nothing)``: ``nothing`` is True only when the
+    reply IS the "nothing saved" sentence. ``removed``: see the floor. The shape is pinned: the floor call is the FIRST statement,
+    its answer is returned at once, and no other code may touch the two sentences. Never raises."""
+    floor = await nothing_saved_floor(svc, user_id, words, removed=removed)
+    if floor:
+        return floor, False
+    return (ENTITY_NOTHING_REPLY.format(name=words) if entity else NOTHING_FOUND_REPLY), True
+
+
 def reply(res: Result, topic: str) -> str:
     """The honest sentence for a ``Result``."""
     if res.store_down and getattr(res, "walk_incomplete", False):
@@ -994,7 +1143,7 @@ def reply(res: Result, topic: str) -> str:
             # ``walk_incomplete`` without ``store_down``: the last attempt of a resumed forget, whose earlier attempts archived (and
             # this one may have erased) its rows: something WAS changed, never "nothing was changed"
             return "Done — I've forgotten what you told me about that, so it won't be kept. Nothing else was changed."
-        return "I couldn't find anything saved about that, so nothing was changed."
+        return ""      # nothing found: never said from here - the caller asks ``nothing_saved_reply`` (#3156)
     if res.failed and not res.forgotten:
         return ("I found it but couldn't remove it just now, so it's still saved. "
                 "Say it again in a minute and I'll finish.")
@@ -1027,7 +1176,7 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
     return (await _general(svc, user_id, topic, acting=acting))[0]
 
 
-async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting") -> tuple:
+async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", removed: int = 0) -> tuple:
     """A general topic forget (no note named): ``(reply, nothing)``. ``nothing`` is True only when the forget found and changed
     nothing, no note of the member's mentions it, AND recall serves the member nothing near those words (``read_back``): the one
     case "nothing saved" is true. When recall does serve something the reply reads it back instead (nothing erased)."""
@@ -1039,10 +1188,14 @@ async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.
     res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
     tail = await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
     if _nothing_found(res):
+        if removed:          # the caller already erased rows for this request: the removed reply, never a "nothing" one (#3156)
+            said, _ = await nothing_saved_reply(svc, user_id, topic, removed=removed)
+            return said + tail, False
         back = await read_back(svc, user_id, topic)
         if back:
             return back + tail, False
-        return reply(res, topic) + tail, not tail
+        said, nothing = await nothing_saved_reply(svc, user_id, topic)       # something saved names it: never "nothing saved" (#3156)
+        return said + tail, nothing and not tail
     return reply(res, topic) + tail, False
 
 
@@ -1055,7 +1208,8 @@ def is_possessive_thing(name: str) -> bool:
     return bool(_POSSESSIVE_THING_RE.match((name or "").strip()))
 
 
-async def forget_reworded(user_id: str, name: str, *, acting: "Optional[memory_actor.Acting]" = None) -> Optional[str]:
+async def forget_reworded(user_id: str, name: str, *, acting: "Optional[memory_actor.Acting]" = None,
+                          removed: int = 0) -> Optional[str]:
     """The ENTITY forget of a possessive phrase ("forget everything about Marlo's savings") found no row naming it (#3115: the fact
     was stored in Zoe's words, "Marlo is saving up for a kayak"): the same words as a TOPIC forget (its stemming: "savings" =
     "saving"), owner-scoped as every topic forget. The reply, or None when the topic forget, the member's notes AND recall all find
@@ -1070,7 +1224,7 @@ async def forget_reworded(user_id: str, name: str, *, acting: "Optional[memory_a
         logger.info("forget_topic: service unavailable for the reworded forget (%s)", type(exc).__name__)
         return reply(Result(store_down=True), name)
     try:
-        text, nothing = await _general(svc, user_id, name, acting=acting)
+        text, nothing = await _general(svc, user_id, name, acting=acting, removed=removed)
     except Exception as exc:  # noqa: BLE001 - never "nothing saved" on a forget that did not finish
         logger.warning("forget_topic: reworded forget failed (%s)", type(exc).__name__)
         return reply(Result(store_down=True), name)

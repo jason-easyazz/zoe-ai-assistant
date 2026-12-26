@@ -171,6 +171,18 @@ word-match sweep also removes their reworded siblings (with their history and so
 read as "nothing served" (the forget path searches with `strict=True`). A true name keeps the strict entity forget; when it
 matches nothing its reply is checked against recall the same way, and so is the voice "forget that I ..." (`memories_voice`). Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
 
+## The truth floor under "nothing saved" (2026-12-23, #3156)
+
+What happened, by shape (invented wording): "my neighbour Orlith is secretly saving for a wooden boat" was stored in Zoe's words;
+"forget what I said about Orlith saving up" routed as an ENTITY forget of the whole phrase, which no row holds, and recall ranked the
+row past its near bar (squared L2 about 0.93), so the reply was "I don't have anything saved about Orlith saving up" while the row
+stayed served. Now the two "nothing saved" sentences have ONE producer, `forget_topic.nothing_saved_reply`, which first asks
+`nothing_saved_floor`: a not-forgotten row of the member's own in any status a forget reaches (approved, pending, disputed,
+superseded), or a recent turn of theirs, naming the leading part of the words gets one fixed sentence (could not tell which memory,
+nothing removed, the Memories page), never "nothing saved"; a read that fails says it could not check. That read has the owner in the query (`user_id` equality, no wing branch): another member's row in the member's wing is never read. An older row whose owner is still blank is invisible to it, so until the one-time owner backfill is known to have completed (this process saw it, `memory_service.owner_backfill_done()`, or its done-marker on disk is current, `zoe_agent.owner_backfill_marker_current()`; running, failed, stale or unknown is not done) the reply is "could not check". A request that already erased a row (the entity sweep of pending or older rows holding its words) answers with the removed sentence, never "nothing removed". Nothing is removed on that
+alone: the reach is unchanged, a reworded description is still not forgotten by those words (the one-row forget follows in its own
+pull request). Pinned by `tests/test_forget_nothing_saved_floor.py`.
+
 ## Calendar events (2026-12-13)
 
 - **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and

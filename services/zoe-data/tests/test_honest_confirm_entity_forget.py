@@ -56,6 +56,10 @@ class _FakeSvc:
         rows = [r for r in self.rows if r.metadata.get("status") == status]
         return rows[offset:offset + limit]
 
+    async def list_own_by_status_strict(self, *, user_id, status, include_expired=False):
+        """The owner-in-the-query read the forget's truth floor uses (#3156)."""
+        return [r for r in self.rows if r.metadata.get("status") == status and r.metadata.get("user_id") == user_id]
+
     async def review(self, mem_id, *, decision, actor, edits=None, note=None, **_kw):
         assert decision == "archive", "entity forget must soft-archive, never delete"
         self.archived.append(mem_id)

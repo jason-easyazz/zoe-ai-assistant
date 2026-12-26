@@ -3500,6 +3500,19 @@ class MemoryService:
         except Exception as exc:
             raise MemoryServiceError(f"list_all_by_status_strict failed: {exc}") from exc
 
+    async def list_own_by_status_strict(self, *, user_id: str, status: str,
+                                        include_expired: bool = False) -> list[MemoryRef]:
+        """Every row whose stored ``user_id`` IS ``user_id``, in ``status`` (no page limit), in ONE store read. The owner is in the
+        QUERY (``user_id`` equality, no ``wing`` branch): another member's row that sits in this member's wing is never read, not
+        even to be filtered out after (``list_by_status`` reads ``user_id`` OR ``wing`` and leaves ownership to its callers). A row
+        with a blank owner is not this member's here. A storage failure RAISES ``MemoryServiceError``. ``include_expired`` as
+        ``list_all_by_status_strict``."""
+        self._require(user_id, "user_id is required")
+        try:
+            return list(await self._run_sync(self._list_own_by_status_sync, user_id, status, include_expired))
+        except Exception as exc:
+            raise MemoryServiceError(f"list_own_by_status_strict failed: {type(exc).__name__}") from exc
+
     async def list_all_rows_strict(self, *, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
         """Every row of ``user_id`` WHATEVER its status - a missing or unexpected status included (no page limit); a storage
         failure RAISES ``MemoryServiceError``. For a forget's history walk: a row of the member's with no status, or one no list
@@ -5869,6 +5882,19 @@ class MemoryService:
             for rid, doc, meta in zip(ids, docs, metas)
         ]
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
+        return rows
+
+    def _list_own_by_status_sync(self, user_id: str, status: str, include_expired: bool = False) -> list[MemoryRef]:
+        result = self._collection().get(where={"$and": [{"user_id": user_id}, {"status": status}]},
+                                        include=["documents", "metadatas"])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        rows = []
+        for rid, doc, meta in zip(result.get("ids") or [], result.get("documents") or [], result.get("metadatas") or []):
+            md = dict(meta) if isinstance(meta, dict) else {}
+            expires = md.get("expires_at")
+            if expires and not include_expired and _memory_expired(expires, now):
+                continue
+            rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
         return rows
 
     def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
