@@ -2,6 +2,7 @@ import json
 import logging
 from log_redaction import utterance_tag as _utag  # logs carry a tag, never fact/turn text
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -12,8 +13,12 @@ from push import broadcaster
 from ui_orchestrator import (
     ACTION_STATES,
     ALLOWED_ACTION_TYPES,
+    VOICE_PANEL_SERVE_S,
     enqueue_ui_action,
     append_ledger,
+    served_to_poll_params,
+    served_to_poll_sql,
+    update_ui_actions,
 )
 
 logger = logging.getLogger(__name__)
@@ -30,6 +35,8 @@ router = APIRouter(prefix="/api/ui", tags=["ui"])
 # BOTH the read-side gate (``_authorize_panel``) and the atomic upsert guard
 # (``_guest_conflict_guard``) so the check and the write agree on "stale".
 _PANEL_RECLAIM_STALE_AFTER_S = 300
+
+# How long another person's marked voice row stays servable to a panel's poll: ui_orchestrator.served_to_poll_sql.
 
 # SQL predicate (Postgres): the panel's registered owner has gone stale.
 # ``last_seen_at`` is stored as TEXT (``NOW()::TEXT`` ISO string, see the
@@ -242,98 +249,143 @@ async def create_ui_action(
     return {"status": "ok", "action": result}
 
 
+def _own_identity(user: Optional[dict]) -> str:
+    """The member this caller IS by its own sign-in, else "": a guest, a degraded sign-in, a header-less promotion and a panel's
+    device token (a principal carrying ``panel_id`` is the DEVICE, whoever it is bound to) are nobody, so own no rows."""
+    u = user or {}
+    if is_guest_user(u) or u.get("auth_degraded") or u.get("unauthenticated_override") or u.get("panel_id"):
+        return ""
+    return str(u.get("user_id") or "")
+
+
+async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
+    """THE decision for every read, acknowledgement, expiry and supersede of ``panel_id``'s queued actions:
+    ``(own, credential, guest_rows)`` for ``ui_orchestrator.served_to_poll_sql``.
+      * ``own`` - the caller's OWN authenticated identity ("" for none). Never anyone chosen on the caller's behalf: who is
+        signed in at the panel is not consulted, so no proof ever grants another member's ordinary rows.
+      * proof of being the panel only ADDS rows addressed to it: any proof the guest rows (``guest_rows``), credential proof
+        (its device token or kiosk credential) also the voice rows marked for it (``credential``)."""
+    try:
+        import panel_principal
+
+        # the ONLY source of proof: request_proof (the public-tunnel check first, for every kind; a device token's panel_id
+        # counts only through it, never on its own)
+        how = await panel_principal.request_proof(request, panel_id, db, user)
+    except Exception:  # noqa: BLE001 - fail closed: the caller's own rows only
+        how = ""
+    return _own_identity(user), how == "credential", how in ("credential", "address")
+
+
 @router.get("/actions/pending")
 async def get_pending_ui_actions(
     panel_id: str = Query(...),
     limit: int = Query(20, ge=1, le=100),
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+    request: Request = None,
 ):
     await require_feature_access(db, user, feature="ui_actions", action="read")
     await _authorize_panel(db, user, panel_id)
-    # Resolve the panel's registered user_id from ui_panel_sessions.
-    # Actions are stored under the panel's user (who polls for them), which may differ
-    # from the caller's user_id when actions are queued by OpenClaw/API on behalf of the panel.
-    panel_cursor = await db.execute(
-        "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-        (panel_id,),
-    )
-    panel_row = await panel_cursor.fetchone()
-    # Fall back to the caller's user_id if the panel has no registered session yet.
-    panel_user_id = panel_row["user_id"] if panel_row else user["user_id"]
-
-    # A guest may reach here for a panel whose non-guest owner is stale but not yet
-    # reclaimed (bind normally reclaims first, but a direct poll can precede it). A
-    # guest must never READ a real user's queued actions, so serve only the guest
-    # queue for that panel — the owner's queue is off-limits until a bind reclaim
-    # rewrites the row to guest-owned. Post-reclaim this is a no-op (owner=guest).
-    if is_guest_user(user) and panel_user_id != "guest":
-        panel_user_id = "guest"
+    own, credential, guest_rows = await _poll_scope(db, user, panel_id, request)
+    # the owners whose OWN rows this poll may tidy (expire / supersede): exactly the owners it may read
+    _tidy = ([own] if own else []) + (["guest"] if guest_rows else [])
 
     # Auto-expire queued actions older than 1 hour — these are stale (e.g. ack
     # was lost during page navigation) and should not be re-delivered on boot.
     # Use CURRENT_TIMESTAMP (not NOW()) because _adapt_params rewrites NOW() →
     # NOW()::text, which makes "NOW()::text - INTERVAL '1 hour'" invalid SQL.
     # Cast created_at to timestamptz for comparison (column may be TEXT).
-    await db.execute(
-        """UPDATE ui_actions
-           SET status = 'failed', error_code = 'stale',
-               error_message = 'Auto-expired: queued >1 hour without ack',
-               updated_at = NOW()
-           WHERE user_id = ? AND panel_id = ? AND status = 'queued'
-             AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'""",
-        (panel_user_id, panel_id),
-    )
+    # Every write here is partitioned by OWNER (ui_orchestrator.update_ui_actions): it changes only the caller's OWN
+    # rows (and the panel's guest rows, with proof), never another person's - even a marked voice card this poll is served.
+    for _owner in _tidy:
+        await update_ui_actions(
+            db, "status = 'failed', error_code = 'stale', error_message = 'Auto-expired: queued >1 hour without ack', "
+                "updated_at = NOW()",
+            owner=_owner,
+            where_sql="panel_id = ? AND status = 'queued' AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'",
+            where_params=(panel_id,),
+        )
     await db.commit()
 
-    # Skybridge voice cards are state replacement, not a backlog. If a page
-    # reload or lost ack leaves older cards queued, skip everything except the
-    # newest card for this panel so the surface cannot visually rewind.
-    await db.execute(
-        """UPDATE ui_actions
-           SET status = 'skipped', error_code = 'superseded',
-               error_message = 'Superseded by newer Skybridge voice card',
-               updated_at = NOW()
-           WHERE user_id = ? AND panel_id = ?
-             AND requested_by = 'voice'
-             AND action_type = 'show_card'
-             AND status IN ('queued', 'running')
-             AND payload::jsonb->>'source' = 'voice:skybridge'
-             AND created_at::timestamptz < (
-                 SELECT MAX(created_at::timestamptz)
-                 FROM ui_actions
-                 WHERE user_id = ? AND panel_id = ?
-                   AND requested_by = 'voice'
-                   AND action_type = 'show_card'
-                   AND status IN ('queued', 'running')
-                   AND payload::jsonb->>'source' = 'voice:skybridge'
-             )""",
-        (panel_user_id, panel_id, panel_user_id, panel_id),
-    )
+    # Skybridge voice cards are state replacement, not a backlog. If a page reload or lost ack leaves older cards queued, the
+    # mailbox's OWN older cards are skipped (its own newest wins); another person's card is never written to. Which card the
+    # screen shows when several are served is decided below, at serve time, without touching anyone's row.
+    for _owner in _tidy:
+        await update_ui_actions(
+            db, "status = 'skipped', error_code = 'superseded', error_message = 'Superseded by newer Skybridge voice card', "
+                "updated_at = NOW()",
+            owner=_owner,
+            where_sql="""panel_id = ?
+                 AND requested_by = 'voice'
+                 AND action_type = 'show_card'
+                 AND status IN ('queued', 'running')
+                 AND payload::jsonb->>'source' = 'voice:skybridge'
+                 AND created_at::timestamptz < (
+                     SELECT MAX(created_at::timestamptz)
+                     FROM ui_actions
+                     WHERE user_id = ? AND panel_id = ?
+                       AND requested_by = 'voice'
+                       AND action_type = 'show_card'
+                       AND status IN ('queued', 'running')
+                       AND payload::jsonb->>'source' = 'voice:skybridge'
+                 )""",
+            where_params=(panel_id, _owner, panel_id),
+        )
     await db.commit()
 
+    # "Newest wins" is decided IN SQL over the WHOLE servable set, before the limit: per newest-wins kind (a voice Skybridge /
+    # weather card, a voice navigate - _NEWEST_WINS_KIND_SQL) only the newest row is in this poll's window; the older ones are
+    # not written and do not count against the limit (they stay queued for their owner's mailbox). Every other row keeps
+    # today's oldest-first order. Ties on created_at break by id, so the choice is deterministic. Postgres-only (the
+    # scenario harness's SQLite store never runs the poll route).
     cursor = await db.execute(
-        """SELECT id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
+        """WITH served AS (
+               SELECT id, user_id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
+                      confirmation_token, retry_count, max_retries, created_at, updated_at,
+                      """ + _NEWEST_WINS_KIND_SQL + """ AS nw_kind
+               FROM ui_actions
+               WHERE """ + served_to_poll_sql(credential) + """
+                 AND status IN ('queued', 'running')
+           ), ranked AS (
+               SELECT served.*,
+                      CASE WHEN nw_kind IS NULL THEN 1
+                           ELSE ROW_NUMBER() OVER (PARTITION BY nw_kind ORDER BY created_at::timestamptz DESC, id DESC) END
+                      AS nw_rank
+               FROM served
+           )
+           SELECT id, user_id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
                   confirmation_token, retry_count, max_retries, created_at, updated_at
-           FROM ui_actions
-           WHERE user_id = ? AND panel_id = ? AND status IN ('queued', 'running')
-           ORDER BY created_at ASC
+           FROM ranked
+           WHERE nw_rank = 1
+           ORDER BY created_at ASC, id ASC
            LIMIT ?""",
-        (panel_user_id, panel_id, limit),
+        (*served_to_poll_params(panel_id, own, credential, guest_rows), limit),
     )
     rows = await cursor.fetchall()
     actions = []
     for r in rows:
         item = dict(r)
         item["payload"] = json.loads(item["payload"] or "{}")
+        owner_of_row = item.pop("user_id", None)
+        if isinstance(item["payload"], dict):
+            item["payload"].pop("_voice_panel", None)   # the poll's own routing key, not the page's
         item["requires_confirmation"] = bool(item.get("requires_confirmation", 0))
-        if item.get("action_type") == "panel_announce" and not await _scoped_announce_ok(db, item, panel_id):
+        if item.get("action_type") == "panel_announce" and not await _scoped_announce_ok(db, item, panel_id, owner_of_row):
             continue
         actions.append(item)
     return {"actions": actions, "count": len(actions)}
 
 
-async def _scoped_announce_ok(db, item: dict, panel_id: str) -> bool:
+# The "newest wins" kind of a VOICE row (one screen shows one current card / page), as SQL over a ui_actions row: a Skybridge or
+# weather card (by its source, else its type) or a voice navigate. NULL = not state replacement (every one is served).
+_NEWEST_WINS_KIND_SQL = """CASE
+    WHEN requested_by = 'voice' AND action_type = 'panel_navigate' THEN 'navigate'
+    WHEN requested_by = 'voice' AND action_type = 'show_card'
+        THEN 'card:' || COALESCE(NULLIF(payload::jsonb->>'source', ''), NULLIF(payload::jsonb->>'type', ''), '')
+    ELSE NULL END"""
+
+
+async def _scoped_announce_ok(db, item: dict, panel_id: str, owner: Optional[str] = None) -> bool:
     """A member-scoped ``panel_announce`` (``scope_member``, set by mcp_server's announce tool) is re-checked at DELIVERY: it
     can wait up to an hour in the queue. The member still fresh on THIS panel = their text; otherwise the household-safe line
     when the caller gave one, else the row is skipped. Presence unreadable = not there (fail closed). The scope keys never
@@ -355,12 +407,9 @@ async def _scoped_announce_ok(db, item: dict, panel_id: str) -> bool:
         payload["message"] = str(safe)
         return True
     try:
-        await db.execute(
-            """UPDATE ui_actions SET status = 'skipped', error_code = 'presence_lapsed',
-                   error_message = 'Member no longer at the panel', updated_at = NOW()
-               WHERE id = ?""",
-            (item.get("id"),),
-        )
+        await update_ui_actions(db, "status = 'skipped', error_code = 'presence_lapsed', "
+                                    "error_message = 'Member no longer at the panel', updated_at = NOW()",
+                                owner=str(owner or ""), row_id=item.get("id"))
         await db.commit()
     except Exception:  # noqa: BLE001 - still never delivered
         pass
@@ -374,9 +423,9 @@ async def ack_ui_action(
     payload: dict,
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+    request: Request = None,
 ):
     await require_feature_access(db, user, feature="ui_actions", action="ack")
-    user_id = user["user_id"]
     status = payload.get("status")
     if not status or status not in ACTION_STATES:
         # Unknown or missing status — treat as a no-op ack to be idempotent.
@@ -384,25 +433,33 @@ async def ack_ui_action(
 
     panel_id = str((payload or {}).get("panel_id") or "").strip()
 
-    # Accept ack by DB uuid (id) OR by idempotency_key. Kiosk pages can reload
-    # between polling and acking, but panel-targeted cross-user acks are only
-    # accepted from a user currently registered on that panel.
-    cursor = await db.execute(
-        """SELECT id, user_id, panel_id, status FROM ui_actions
-           WHERE (id = ? OR idempotency_key = ?)
-             AND (
-               user_id = ?
-               OR (
-                 ? != '' AND panel_id = ?
-                 AND EXISTS (
-                   SELECT 1 FROM ui_panel_sessions
-                   WHERE panel_id = ? AND user_id = ?
-                 )
-               )
-             )""",
-        (action_id, action_id, user_id, panel_id, panel_id, panel_id, user_id),
-    )
-    existing = await cursor.fetchone()
+    # Accept ack by DB uuid (id) OR by idempotency_key. An ack is a DELIVERY acknowledgement ("the screen showed it / ran it"):
+    # the row's owner may ack it at any time; a panel's poller may ack exactly the rows that poll may be SERVED
+    # (ui_orchestrator.served_to_poll_sql - the one rule the poll's select / expire / supersede use), never anyone else's.
+    # Nothing about a card's content (confirm, edit, undo, act) is decided here: those routes keep the card owner's rule.
+    # the row's OWNER: a real authenticated identity only - "guest" is the shared mailbox, nobody's own (a bare guest owns nothing)
+    existing = None
+    own = _own_identity(user)
+    if own:
+        cursor = await db.execute(
+            """SELECT id, user_id, panel_id, status FROM ui_actions
+               WHERE (id = ? OR idempotency_key = ?) AND user_id = ?""",
+            (action_id, action_id, own),
+        )
+        existing = await cursor.fetchone()
+    if not existing and panel_id:
+        try:
+            await _authorize_panel(db, user, panel_id)
+            own, credential, guest_rows = await _poll_scope(db, user, panel_id, request)
+        except HTTPException:
+            own, credential, guest_rows = None, False, False   # not this panel's poller: nothing to acknowledge here
+        if own is not None:
+            cursor = await db.execute(
+                """SELECT id, user_id, panel_id, status FROM ui_actions
+                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(credential),
+                (action_id, action_id, *served_to_poll_params(panel_id, own, credential, guest_rows)),
+            )
+            existing = await cursor.fetchone()
     if not existing:
         # Action doesn't exist (stale/already-processed) — return 200 to be idempotent.
         # The SSE client may retry acks for actions that were already cleaned up.
@@ -423,13 +480,11 @@ async def ack_ui_action(
     retries = payload.get("retry_count")
     should_set_acked_at = status in {"success", "failed", "blocked"}
 
-    await db.execute(
-        """UPDATE ui_actions
-           SET status = ?, error_code = ?, error_message = ?, retry_count = COALESCE(?, retry_count),
-               updated_at = NOW(),
-               acked_at = CASE WHEN CAST(? AS boolean) THEN NOW() ELSE acked_at END
-           WHERE id = ? AND user_id = ?""",
-        (status, error_code, error_message, retries, should_set_acked_at, real_id, action_user_id),
+    await update_ui_actions(
+        db, "status = ?, error_code = ?, error_message = ?, retry_count = COALESCE(?, retry_count), updated_at = NOW(), "
+            "acked_at = CASE WHEN CAST(? AS boolean) THEN NOW() ELSE acked_at END",
+        (status, error_code, error_message, retries, should_set_acked_at),
+        owner=action_user_id, row_id=real_id,           # the row the owner / served-rule read above found, by its own owner
     )
     # Handler-reported real outcome (additive, P-W2.3): e.g. panel_announce's
     # honest TTS result ({"tts": "played"|"http_401"|...}). Bounded so a rogue
@@ -563,6 +618,8 @@ async def retry_ui_action(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="retry")
     user_id = user["user_id"]
+    if is_guest_user(user):
+        raise HTTPException(status_code=404, detail="Action not found")   # "guest" is the shared mailbox: nobody's own rows
     cursor = await db.execute(
         """SELECT id, panel_id, status, retry_count, max_retries
            FROM ui_actions
@@ -576,16 +633,8 @@ async def retry_ui_action(
     if item["retry_count"] >= item["max_retries"]:
         raise HTTPException(status_code=409, detail="Retry limit reached")
 
-    await db.execute(
-        """UPDATE ui_actions
-           SET status='queued',
-               retry_count = retry_count + 1,
-               error_code = NULL,
-               error_message = NULL,
-               updated_at = NOW()
-           WHERE id = ?""",
-        (action_id,),
-    )
+    await update_ui_actions(db, "status='queued', retry_count = retry_count + 1, error_code = NULL, error_message = NULL, "
+                                "updated_at = NOW()", owner=user_id, row_id=action_id)
     await append_ledger(
         db,
         action_id=action_id,
@@ -616,6 +665,8 @@ async def requeue_stale_actions(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="requeue")
     user_id = user["user_id"]
+    if is_guest_user(user):
+        return {"status": "ok", "requeued": 0, "action_ids": []}          # "guest" owns no rows to requeue
     cursor = await db.execute(
         """SELECT id, panel_id, retry_count, max_retries
            FROM ui_actions
@@ -628,12 +679,7 @@ async def requeue_stale_actions(
     rows = await cursor.fetchall()
     action_ids = [r["id"] for r in rows]
     for r in rows:
-        await db.execute(
-            """UPDATE ui_actions
-               SET status='queued', retry_count=retry_count+1, updated_at=NOW()
-               WHERE id=?""",
-            (r["id"],),
-        )
+        await update_ui_actions(db, "status='queued', retry_count=retry_count+1, updated_at=NOW()", owner=user_id, row_id=r["id"])
         await append_ledger(
             db,
             action_id=r["id"],

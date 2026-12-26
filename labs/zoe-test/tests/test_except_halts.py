@@ -79,7 +79,8 @@ def scan() -> list[dict]:
 
 
 def test_the_scan_reads_every_module_of_the_instrument():
-    each(modules(), lambda p: p.name in {"checks.py", "halts.py", "live.py", "runner.py", "stats.py"}, exactly=5,
+    each(modules(), lambda p: p.name in {"checks.py", "halts.py", "live.py", "runner.py", "statecount.py",
+                                         "stats.py"}, exactly=6,
          what="instrument modules")
 
 
@@ -167,7 +168,8 @@ def direct_output(source: str, filename: str) -> list[tuple[str, str, int]]:
 
 
 def test_every_write_to_stdout_or_stderr_goes_through_the_one_writer():
-    files = each([LAB / "runner.py", LAB / "live.py"], lambda p: p.exists(), exactly=2, what="scanned files")
+    files = each([LAB / "runner.py", LAB / "live.py", LAB / "statecount.py"], lambda p: p.exists(), exactly=3,
+                 what="scanned files")
     hits = [h for p in files for h in direct_output(p.read_text(), p.name)]
     assert hits == [], f"direct output outside live.say: {hits}"
     assert "def say(" in (LAB / "live.py").read_text() and "say(" in (LAB / "runner.py").read_text()

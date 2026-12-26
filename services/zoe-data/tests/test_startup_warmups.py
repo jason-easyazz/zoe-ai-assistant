@@ -174,3 +174,108 @@ def test_safety_patterns_are_built_by_the_start_up_warm_not_the_first_turn():
     assert medical_safety._sa_present_re.cache_info().currsize == 1, "the self-assessment pattern was not built by the warm"
     src = inspect.getsource(main)
     assert "asyncio.to_thread(startup_warmups.warm_safety_patterns)" in src
+
+
+# -- the registered-address report: a stalled database never holds start-up ----------------------------------------------------
+
+def _hang_the_pool(monkeypatch):
+    import contextlib
+
+    import db_pool
+
+    asked = []
+
+    @contextlib.asynccontextmanager
+    async def hanging():
+        asked.append(1)
+        await asyncio.sleep(3600)                                    # a pool that never hands out a connection
+        yield None
+    monkeypatch.setattr(db_pool, "get_db_ctx", hanging)
+    return asked
+
+
+def _main_report_block():
+    """The exact ``try`` block main's lifespan runs for the report (compiled from main.py, so the test follows the code)."""
+    import ast
+
+    tree = ast.parse((SERVICE / "main.py").read_text(encoding="utf-8"))
+    life = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan")
+    blocks = [n for n in life.body if isinstance(n, ast.Try) and "_pp_start" in ast.dump(n)]
+    assert len(blocks) == 1, "main's lifespan runs the registered-address report in exactly one block"
+    return blocks[0]
+
+
+def _run_as_lifespan(block):
+    """``async def`` around the block, so an ``await`` in it would really be awaited."""
+    import ast
+    import logging
+
+    fn = ast.parse("async def go():\n    pass").body[0]
+    fn.body = [block]
+    ns = {"logger": logging.getLogger("startup-test")}
+    exec(compile(ast.fix_missing_locations(ast.Module([fn], [])), "main-lifespan-excerpt", "exec"), ns)
+    return ns["go"]
+
+
+def test_a_hanging_pool_never_holds_startup_and_the_address_report_gives_up_with_a_code(monkeypatch, caplog):
+    import logging
+
+    import panel_principal
+
+    asked = _hang_the_pool(monkeypatch)
+    monkeypatch.setattr(panel_principal, "_REPORT_TIMEOUT_S", 0.3)
+    startup = _run_as_lifespan(_main_report_block())
+
+    async def go():
+        t0 = time.monotonic()
+        await startup()
+        took = time.monotonic() - t0
+        tasks = list(panel_principal._report_tasks)
+        assert len(tasks) == 1 and not tasks[0].done()               # held by a strong reference, still running
+        await asyncio.gather(*tasks)
+        await asyncio.sleep(0)
+        return took
+
+    with caplog.at_level(logging.WARNING, logger="panel_principal"):
+        took = asyncio.run(go())
+    assert took < 0.2, took                                          # start-up went on without it
+    assert asked == [1] and panel_principal._report_tasks == set()
+    assert [r.getMessage() for r in caplog.records if r.name == "panel_principal"] == [
+        "panel_principal: startup address report gave up reason=timeout"]
+
+
+def test_negative_control_awaiting_the_address_report_would_hold_startup(monkeypatch):
+    import ast
+
+    _hang_the_pool(monkeypatch)
+    old = ast.parse("async def f():\n    import panel_principal as _pp_start\n    await _pp_start.log_registered_addresses()").body[0]
+    block = ast.Try(body=old.body, handlers=[], orelse=[], finalbody=[ast.Pass()])
+
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_run_as_lifespan(block)(), 0.3)   # the previous shape: still waiting on the pool
+    asyncio.run(go())
+
+
+def test_the_address_report_timeout_is_two_seconds_or_less_and_a_failure_is_a_code(monkeypatch, caplog):
+    import contextlib
+    import logging
+
+    import db_pool
+    import panel_principal
+
+    assert 0 < panel_principal._REPORT_TIMEOUT_S <= 2.0
+
+    @contextlib.asynccontextmanager
+    async def broken():
+        raise ConnectionError("secret detail")
+        yield None
+    monkeypatch.setattr(db_pool, "get_db_ctx", broken)
+
+    async def go():
+        assert panel_principal.start_registered_address_report() is True
+        await asyncio.gather(*panel_principal._report_tasks)
+    with caplog.at_level(logging.WARNING, logger="panel_principal"):
+        asyncio.run(go())
+    assert [r.getMessage() for r in caplog.records if r.name == "panel_principal"] == [
+        "panel_principal: startup address report failed reason=ConnectionError"]

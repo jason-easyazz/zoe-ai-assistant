@@ -264,8 +264,9 @@ def test_the_touch_link_needs_this_members_pin_at_that_panel(link, monkeypatch):
     Panel(link.broker, "p1", link.clock, [])
     signed_in = {"p1": None}
 
-    async def fresh(pid):
-        return signed_in.get(pid)
+    async def fresh(pid, only_user=None):
+        who = signed_in.get(pid)
+        return who if only_user in (None, who) else None       # a keyed read matches only that member's row
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", fresh)
     link.as_(ANN)
     r = link.client.post("/api/omi/my-pendant/link", json={"panel_id": "p1", "notice_ack": True})
