@@ -277,7 +277,7 @@ def _seed_linked(svc, col, row, **meta):
     ([("p-aunt", "Lumessa"), ("p-two", "Lumessa Finch")], LINKED, "namesake"),        # a whole-name hit does not hide her
     ([("p-aunt", "Lumessa"), ("p-two", "lumessa")], {}, "namesake"),                  # an unlinked row
     ([("p-two", "Lumessa")], LINKED, "linked_elsewhere"),                                 # the one Lumessa on file is not the row's person
-    ([], LINKED, "linked_elsewhere"),
+    ([], LINKED, "linked_elsewhere"), ([("p-aunt", "Lumessa Finch")], LINKED, "person_on_file"),       # the link carries a longer name
     (None, LINKED, "graph_unreadable"), (None, {}, "graph_unreadable"), ("no table", {}, "graph_unreadable"),
 ])
 def test_the_people_graph_stops_the_edit(store, graph, effects, caplog, people, link, why):
@@ -293,7 +293,7 @@ def test_the_people_graph_stops_the_edit(store, graph, effects, caplog, people, 
 
 
 @pytest.mark.parametrize("people,link", [
-    ([("p-aunt", "Lumessa")], LINKED), ([("p-aunt", "Lumessa Finch")], LINKED),       # one person, and the row is hers
+    ([("p-aunt", "Lumessa")], LINKED),                                                # one person, and the row is hers
     ([("p-aunt", "Lumessa")], {}), ([("p-aunt", "Lumessa")], {"entity_type": "person", "entity_id": "slug:lumessa"}),
     ([], {}),                                                                         # taught before anyone of that name is on file
     ([("p-aunt", "Lumessa"), ("p-x", "Lumessana"), ("p-y", "Corvin")], LINKED),       # a longer name is not hers
@@ -1397,9 +1397,9 @@ PAST = "2026-01-01T00:00:00Z"
 BRANCHES = {        # rows, correction, people on file, rows edited when nothing stops it
     "listed-nobody": ([SELLS.format("nephew")], KEV, [], 1), "listed-filed": ([SELLS.format("nephew")], KEV, ONE, 1),
     "unlisted-own-rows": ([MARKET], KEV, [], 1), "unlisted-filed": ([MARKET], KEV, ONE, 1),
-    "said-own-rows": (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, [], 1),
-    "said-filed": (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, ONE, 1),
-    "bare-nobody": (["Kevin sells beetroot"], KEV, [], 1), "bare-filed": (["Kevin sells beetroot"], KEV, ONE, 1),
+    "said-and-given-by-own-row-nobody-filed": (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, [], 1),
+    "said-and-given-by-own-row-one-filed": (["User's workmate Kevin lives in Perth", "Kevin sells beetroot"], MATE_SAID, ONE, 1),
+    "bare-no-relation-said-nobody-filed": (["Kevin sells beetroot"], KEV, [], 1), "bare-no-relation-said-one-filed-no-conflict": (["Kevin sells beetroot"], KEV, ONE, 1),
 }
 
 
@@ -1653,16 +1653,16 @@ def test_no_spare_word_before_a_listed_relation(store, log, rows, said, why):
 
 #: a second row about the name, and whether it may be another person's
 LONGER = [
-    "kevin moss sells tea", "Kevin Moss sells tea", "KEVIN MOSS sells tea", "kevin moss is 41", "Kevin Moss likes tea", "User met kevin moss", "User met Kevin moss today",
-    "User's grandad kevin moss likes tea", "kevin harding sells tea", "Kevin Reed likes tea", "kevin jones sells tea", "kevin banks at the market", "kevin o'dell likes tea",
-    "kevin will sells tea", "kevin an sells tea", "kevin works sells tea", "Kevin Sells likes tea", "kevin may likes tea", "Quenda knows Kevin and kevin moss",
-    "kevin de moss likes tea", "Kevin Ångmoss likes tea",
-    "kevin repairs clocks",                                                              # a verb, but no list knows it: it cannot be told from a surname, a miss
+    "Kevin Moss sells tea", "KEVIN MOSS sells tea", "Kevin Moss is 41", "Kevin Reed likes tea", "Kevin Sells likes tea", "Kevin Ångmoss likes tea", "User met Kevin Moss",
+    "Quenda knows Kevin and Kevin Moss", "User's grandad Kevin Moss likes tea",
+    # the name in lower case: a row that was never normalised, any word after it may be a surname
+    "kevin moss sells tea", "kevin moss is 41", "User met kevin moss", "User's grandad kevin moss likes tea", "Quenda knows Kevin and kevin moss", "kevin repairs clocks", "kevin likes tea",
 ]
 NOT_LONGER = [
-    "kevin likes tea", "Kevin: likes tea", "Kevin is 41", "kevin was married in Perth", "Kevin has a dog", "Kevin went to Perth", "Kevin lives in Perth", "kevin still sells tea",
-    "Kevin and Quenda like tea", "Quenda took Kevin to Perth", "User met Kevin yesterday", "User met Kevin", "Kevin's brother likes tea", "Kevin, who sells tea, is kind",
-    "Kevin sells tea", "Kevin sold tea",
+    "Kevin repairs clocks", "Kevin cooks pasta", "Kevin likes tea", "Kevin: likes tea", "Kevin is 41", "Kevin was married in Perth", "Kevin has a dog",
+    "Kevin and Quenda like tea", "Quenda took Kevin to Perth", "User met Kevin yesterday", "User met Kevin", "User met kevin", "Kevin's brother likes tea",
+    "Kevin, who sells tea, is kind", "User met Kevin. Moss grows on the shed", "User met Kevin, Quenda and Corvin", "Kevin sold tea",
+    "Kevin moss sells tea",         # the accepted residue: ruled a RIGHT edit of the beetroot row, though "moss" may be a surname (review of 59ab2cf41)
 ]
 
 
@@ -1688,13 +1688,14 @@ def test_a_longer_name_stops_whatever_the_status_of_its_row_and_the_kind_of_the_
 
 def test_control_a_correction_that_gives_the_longer_name_itself(store, log):
     svc, col = store
-    _seed(svc, "Moss sells beetroot", "moss likes tea")
+    _seed(svc, "Moss sells beetroot", "Moss likes tea")
     assert _apply(svc, KEV.replace("Kevin", "Moss")) == 1 and _why(log) == []
 
 
 @pytest.mark.parametrize("row,said,name,why", [
-    (MARKET, KEV, "Kevin", None), (MARKET, KEV, "Kevin Moss", "person_on_file"),               # a shape this change added: the link proves only the whole name
-    ("User's nephew Kevin sells beetroot", KEV, "Kevin Moss", None), ("Kevin sells beetroot", KEV, "Kevin Moss", None),             # as on main (#3168)
+    (MARKET, KEV, "Kevin", None), ("User's nephew Kevin sells beetroot", KEV, "Kevin", None), ("Kevin sells beetroot", KEV, "Kevin", None),
+    (MARKET, KEV, "Kevin Moss", "person_on_file"), ("User's nephew Kevin sells beetroot", KEV, "Kevin Moss", "person_on_file"),
+    ("Kevin sells beetroot", KEV, "Kevin Moss", "person_on_file"),
 ])
 def test_a_row_linked_to_a_longer_name_on_file(store, graph, log, row, said, name, why):
     svc, col = store
@@ -1706,18 +1707,47 @@ def test_a_row_linked_to_a_longer_name_on_file(store, graph, log, row, said, nam
 NEPHEW_SAID = MATE_SAID.replace("workmate", "nephew")
 
 
-@pytest.mark.parametrize("said,filed,link,why", [
-    (NEPHEW_SAID, ONE, KEV_LINK, None), (NEPHEW_SAID, _on_file("nephew"), KEV_LINK, None),                                                 # as on main (#3168)
-    (NEPHEW_SAID, [("p-kev", "Kevin Moss")], KEV_LINK, None),
-    (NEPHEW_SAID, _on_file("uncle"), KEV_LINK, "relation_unproven"), (NEPHEW_SAID, [], KEV_LINK, "relation_unproven"),
-    (NEPHEW_SAID, ONE, {}, "person_on_file"), (NEPHEW_SAID, ONE, _pending("slug:kevin"), "person_on_file"),                                # no link of his own
-    (MATE_SAID, ONE, KEV_LINK, "person_on_file"), (MATE_SAID, _on_file("workmate"), KEV_LINK, "person_on_file"),                           # a word main never read
+@pytest.mark.parametrize("link", [{}, _pending("slug:kevin"), KEV_LINK], ids=["unlinked", "pending", "linked"])
+@pytest.mark.parametrize("said,filed,why", [
+    (NEPHEW_SAID, ONE, "person_on_file"), (NEPHEW_SAID, _on_file("nephew"), "person_on_file"), (NEPHEW_SAID, [("p-kev", "Kevin Moss")], "person_on_file"),
+    (MATE_SAID, ONE, "person_on_file"), (MATE_SAID, _on_file("workmate"), "person_on_file"),
+    (NEPHEW_SAID, _on_file("uncle"), "relation_unproven"), (NEPHEW_SAID, [], "relation_unproven"),
 ])
-def test_a_relation_only_the_correction_gives_and_the_rows_own_link(store, graph, log, said, filed, link, why):
+def test_a_relation_only_the_correction_gives_is_never_proved_by_the_file_or_a_link(store, graph, log, said, filed, link, why):
+    """The rows must give it: an own approved row, or the row itself (the ``said-and-given-by-own-row`` lines of BRANCHES)."""
     svc, col = store
     _seed_linked(svc, col, "Kevin sells beetroot", **link)
     graph(filed)
-    assert _apply(svc, said) == (0 if why else 1) and _why(log) == ([why] if why else [])
+    assert _apply(svc, said) == 0 and _approved(col) == ["Kevin sells beetroot"] and _why(log) == [why]
+
+
+def test_the_people_file_never_turns_a_miss_into_an_edit():
+    """The rule as a property of the pure decision: whatever is edited with somebody on file (and rows linked to them) is edited, the same rows to
+    the same words, when nobody is on file and nothing is linked. And with one person of exactly the name, nothing else known, it IS edited."""
+    import itertools
+    from types import SimpleNamespace
+
+    def ev(texts, link, people):
+        rows = tuple(SimpleNamespace(id=str(i), text=t, metadata={"status": "approved", **link}) for i, t in enumerate(texts))
+        return vc._Evidence(rows, (), people, True)
+
+    def decide(corr, *a):
+        rows, why = vc._strict_decision(corr, ev(*a))
+        return None if why else [new for _r, new in rows]
+    texts = [BARE_KEV, "Kevin: sells beetroot", SELLS.format("nephew"), SELLS.format("workmate"), "my uncle Kevin sells beetroot"]
+    seconds = [None, "Kevin likes tea", "User's nephew Kevin likes tea", "User's workmate Kevin likes tea", "Kevin Moss likes tea", "kevin moss likes tea"]
+    files = [{"p-kev": (n, r)} for n in ("Kevin", "Kevin Moss") for r in ("", "nephew", "workmate", "friend")] + [{"p-kev": ("Kevin", ""), "p-2": ("Kevin", "")}]
+    links = [{}, _pending("slug:kevin"), _pending("slug:kevin_moss"), KEV_LINK, ELSEWHERE]
+    edits = misses = 0
+    for text, second, said, people, link in itertools.product(texts, seconds, (KEV, NEPHEW_SAID, MATE_SAID), files, links):
+        corr = vc.read(said, said)
+        rows = [t for t in (text, second) if t]
+        alone, filed = decide(corr, rows, {}, {}), decide(corr, rows, link, people)
+        assert filed is None or filed == alone, (rows, said, people, link)
+        edits, misses = edits + (filed is not None), misses + (filed is None and alone is not None)
+        if people == {"p-kev": ("Kevin", "")} and link in ({}, KEV_LINK):
+            assert filed == alone, (rows, said, link)
+    assert edits > 100 and misses > 100
 
 
 @pytest.mark.parametrize("people", [[], ONE], ids=["nobody", "filed"])
@@ -1836,7 +1866,7 @@ def test_another_members_row_proves_nothing(store, graph, log):
 
 
 @pytest.mark.parametrize("rel,people", [("workmate", ONE), ("nephew", ONE), ("nephew", []), ("workmate", []), (None, ONE), (None, [])],
-                         ids=["unlisted-filed", "listed-filed", "listed-nobody", "own-rows-only", "bare-filed", "bare-nobody"])
+                         ids=["unlisted-filed", "listed-filed", "listed-nobody", "own-rows-only", "bare-no-relation-said-one-filed-no-conflict", "bare-no-relation-said-nobody-filed"])
 @pytest.mark.parametrize("other,link,stops", [
     ("User's {} Kevin likes tea", ELSEWHERE, True), ("User went to Perth with user's {} Kevin", ELSEWHERE, True),
     ("User's {} Kevin likes tea", _pending("slug:kevin_moss"), True),
