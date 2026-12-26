@@ -834,6 +834,76 @@ def test_a_digest_in_flight_follows_a_value_corrected_twice(store, monkeypatch, 
     assert _approved(col) == [KIN + last]
 
 
+@pytest.mark.parametrize("said,now", [
+    ([TO_CAN, "actually Rolf is Australian, not Canadian"], "Rolf is Australian"),                  # new, then an older shape: back again
+    ([TO_CAN, "actually Rolf is Finnish, not Canadian"], "Rolf is Finnish"),                        # ... or on
+    ([TO_CAN_OLD, MIX + "Rolf is Finnish, not Canadian"], "Rolf is Finnish"),                       # older, then new
+    ([TO_CAN, "actually Rolf is Finnish, not Canadian", MIX + "Rolf is Danish, not Finnish"], "Rolf is Danish"),       # a chain of three
+    ([TO_CAN_OLD, "actually Rolf is Finnish, not Canadian", MIX + "Rolf is Danish, not Finnish"], "Rolf is Danish"),
+    ([TO_CAN, "actually Rolf is Finnish, not Canadian", "actually Rolf is Danish, not Finnish"], "Rolf is Danish"),
+])
+def test_a_digest_in_flight_follows_corrections_of_both_kinds(store, monkeypatch, said, now):
+    svc, col = store
+    _seed(svc, AUS)
+    assert _digest_in_flight(monkeypatch, svc, "my mate Rolf is Australian", [AUS], said) == [1] * len(said)
+    assert _approved(col) == [now]
+
+
+@pytest.mark.parametrize("rows,last", [
+    (["Rolf is short"], "actually Rolf is tall, not short"),                                         # another value of his
+    (["Corvin is Canadian"], "actually Corvin is Finnish, not Canadian"),                            # another person, the same value
+    (["Rolf was Canadian"], "actually Rolf was Finnish, not Canadian"),                              # the past
+])
+def test_an_older_correction_of_something_else_does_not_join_the_chain(store, monkeypatch, rows, last):
+    import correction_apply as ca
+
+    svc, _col = store
+    turn = "my mate Rolf is Australian"
+    _seed(svc, AUS, *rows)
+    assert all(n >= 1 for n in _digest_in_flight(monkeypatch, svc, turn, ["the bins go out on Monday"], [TO_CAN, last]))
+    assert len(ca._PENDING[ca._pending_key(UID, "s")]) == 2                        # both are noted
+    assert ca.correct_fact(UID, "s", AUS, turn).fact == "Rolf is Canadian"
+
+
+def test_a_new_shape_naming_the_first_older_value_is_still_followed(store, monkeypatch):
+    import correction_apply as ca
+
+    svc, _col = store
+    turn = "my mate Rolf is Australian"
+    _seed(svc, AUS, "Rolf is Canadian")
+    said = [TO_CAN_OLD, "actually Rolf is Finnish, not Canadian"]
+    _digest_in_flight(monkeypatch, svc, turn, ["the bins go out on Monday"], said)
+    ca.note_correction(UID, "s", "Danish", "Canadian", MIX + "Rolf is Danish, not Canadian", [turn],
+                       fix=lambda fact: "Rolf is Danish" if fact == "Rolf is Canadian" else None)
+    assert ca.correct_fact(UID, "s", AUS, turn).fact == "Rolf is Danish"
+
+
+def test_the_same_number_in_another_fact_does_not_join_the_chain(store, monkeypatch):
+    import correction_apply as ca
+
+    svc, _col = store
+    _seed(svc, "Abbot looks after eight alpacas", "Abbot is six")
+    assert _digest_in_flight(monkeypatch, svc, C1, ["the bins go out on Monday"], [C2, "actually Abbot is nine, not six"]) == [1, 1]
+    assert ca.correct_fact(UID, "s", "Abbot looks after eight alpacas", C1).fact == "Abbot looks after six alpacas"
+
+
+@pytest.mark.parametrize("unrelated", [False, True], ids=["no-new-shape", "with-an-unrelated-new-one"])
+def test_older_shapes_among_themselves_are_noted_as_on_main(store, monkeypatch, unrelated):
+    """The expected values are what main's own ``correct_fact`` returned for the same notes (run beside this branch): it does not follow a
+    second older correction, and this change leaves that as it is."""
+    import correction_apply as ca
+
+    svc, _col = store
+    turn = "my mate Rolf is Australian"
+    _seed(svc, AUS, ACC)
+    said = [TO_CAN_OLD, "actually Rolf is Finnish, not Canadian"] + ([T2] if unrelated else [])
+    assert _digest_in_flight(monkeypatch, svc, turn, ["the bins go out on Monday"], said) == [1] * len(said)
+    assert ca.correct_fact(UID, "s", AUS, turn) == ("Rolf is Canadian", TO_CAN_OLD, "Australian", "Canadian")
+    assert ca.correct_fact(UID, "s", "Rolf is Canadian", "Rolf is Canadian") is None
+    back = ca.correct_fact(UID, "s", "Rolf is Canadian", turn)
+    assert back is None                                                            # the turn never said that value
+
+
 def test_no_row_no_note_and_the_digest_in_flight_stores_what_was_said(store, monkeypatch):
     import correction_apply as ca
 

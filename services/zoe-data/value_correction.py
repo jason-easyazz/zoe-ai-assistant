@@ -1931,7 +1931,10 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
                 from memory_extractor import _load_recent_user_messages
 
                 earlier = await _load_recent_user_messages(user_id, session_id, user_message)
-                note_correction(user_id, session_id, corr.new, corr.old, user_message, list(earlier or []))
+                # ... and a value a new shape (#3166) put in is followed through this one: the same phrase, matched as those are
+                as_new = corr._replace(strict=True, lead=_said_lead(corr, user_message))
+                note_correction(user_id, session_id, corr.new, corr.old, user_message, list(earlier or []),
+                                link=lambda fact: rewrite(fact, as_new))
             except Exception:  # noqa: BLE001
                 pass
         # Remembered whether or not a row was rewritten: the corrected-away fact may still be waiting in an earlier session's idle

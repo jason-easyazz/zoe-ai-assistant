@@ -938,6 +938,7 @@ class _PendingCorrection:
     earlier: tuple[str, ...]          # the owner's earlier user turns of the session, normalised (the turns it may correct)
     at: float
     fix: Any = None                   # #3166: ``fact -> corrected fact or None``, one person's one phrase; None: any fact holding ``old``
+    link: Any = None                  # an older shape's: as ``fix``, asked only to follow a value another correction has just put in
 
 
 _PENDING: "dict[tuple[str, str], list[_PendingCorrection]]" = {}
@@ -960,9 +961,10 @@ def _live_pending(user_id: str, session_id: str, now: Optional[float] = None) ->
     return keep
 
 
-def note_correction(user_id: str, session_id: str, new: str, old: str, utterance: str, earlier: "list[str]", *, fix: Any = None) -> None:
+def note_correction(user_id: str, session_id: str, new: str, old: str, utterance: str, earlier: "list[str]", *,
+                    fix: Any = None, link: Any = None) -> None:
     """Remember a member's correction for the rest of the window (in process; a restart forgets it - the window is minutes).
-    ``fix`` (pure): the only change it may make to a fact (``_PendingCorrection.fix``); without it, a swap of ``old`` for ``new``."""
+    ``fix`` (pure): the only change it may make to a fact (``_PendingCorrection.fix``); without it, a swap of ``old`` for ``new``. ``link``: see there."""
     import time
 
     if not user_id or not session_id or _is_unidentified(user_id):
@@ -971,7 +973,7 @@ def note_correction(user_id: str, session_id: str, new: str, old: str, utterance
     entries = _live_pending(user_id, session_id)
     recent = [e for e in earlier if (e or "").strip()][:FIX_TURNS]      # newest first: the turns this correction follows
     entries.append(_PendingCorrection(new, old, " ".join((utterance or "").split()),
-                                      tuple(_norm(e) for e in recent), time.time(), fix))
+                                      tuple(_norm(e) for e in recent), time.time(), fix, link))
     _PENDING[key] = entries[-8:]
     while len(_PENDING) > _PENDING_MAX_KEYS:
         _PENDING.pop(next(iter(_PENDING)))
@@ -994,8 +996,8 @@ def _swap_phrase(text: str, old: str, new: str) -> str:
 def correct_fact(user_id: str, session_id: Optional[str], fact: str, turn_text: str) -> Optional[FactCorrection]:
     """``FactCorrection(corrected_fact, correcting_utterance, old, new)`` when THIS member corrected, later in the SAME session, a value the fact holds
     and ``turn_text`` (the user turn the fact was mined from) is one of the turns that correction followed; else None. Pure
-    apart from the in-process registry. Newest correction wins; a value ``fix`` corrections then
-    corrected again (or back) is followed to where it stands now."""
+    apart from the in-process registry. Newest correction wins. A value corrected again, or
+    back, is followed to where it stands now when a ``fix`` correction is among those that moved it; else the first one's value stands."""
     if not user_id or not session_id or _is_unidentified(user_id) or not fact or not turn_text:
         return None
     live = _live_pending(user_id, session_id)
@@ -1009,12 +1011,19 @@ def correct_fact(user_id: str, session_id: Optional[str], fact: str, turn_text: 
             out = _swap_phrase(fact, p.old, p.new) if rx.search(fact) and rx.search(turn_text) else None
         if out is None:
             continue
-        said, new = p.utterance, p.new
+        result = at = FactCorrection(out, p.utterance, p.old, p.new)
+        scoped = p.fix is not None
         for later in live[i + 1:]:
-            again = later.fix(out) if later.fix is not None else None
-            if again is not None:
-                out, said, new = again, later.utterance, later.new
-        return FactCorrection(out, said, p.old, new)
+            step = later.fix or later.link
+            again = step(at.fact) if step is not None else None
+            if again is None and later.fix is not None:
+                again = later.fix(result.fact)      # it names the value the older shapes alone would have left
+            if again is None:
+                continue
+            at, scoped = FactCorrection(again, later.utterance, p.old, later.new), scoped or later.fix is not None
+            if scoped:
+                result = at
+        return result
     return None
 
 
