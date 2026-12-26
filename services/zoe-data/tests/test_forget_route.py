@@ -221,6 +221,183 @@ def test_the_scope_gate_still_comes_before_the_forget(lanes, monkeypatch, text, 
         assert out["reply"] == "PIN?" and asked == [text] and ran == []
 
 
+DEVICE = {"source": "device", "user_id": "family-admin", "role": "voice-daemon"}
+DENIED = ("memory_forget_entity", "memory_forget_last")
+
+
+def _role_denies_forgetting(rig, monkeypatch) -> None:
+    """The stored matrix of EVERY role denies both forget intents; the real policy code reads it."""
+    import json
+
+    import guest_policy
+
+    real, matrix = rig.db.execute, json.dumps({"voice_intents": {i: False for i in DENIED}})
+
+    def execute(sql, *args):
+        if "role_capability_matrix" in sql:
+            class Row:
+                async def fetchone(self):
+                    return {"matrix_json": matrix}
+
+            async def one():
+                return Row()
+            return one()
+        return real(sql, *args)
+
+    monkeypatch.setattr(rig.db, "execute", execute)
+    for role in ("user", "admin"):
+        for intent in DENIED:
+            assert asyncio.run(guest_policy.can_use_voice_intent(rig.db, {"user_id": rig.user, "role": role}, intent)) is False
+    assert asyncio.run(guest_policy.can_use_voice_intent(rig.db, {"user_id": rig.user, "role": "user"}, "note_create")) is True
+
+
+@pytest.fixture
+def denied(lanes, monkeypatch):
+    """The scope gate on, a role that may not forget, and the PIN challenge recorded."""
+    from routers import voice_tts as vt
+
+    rig, ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    _role_denies_forgetting(rig, monkeypatch)
+    asked: list = []
+
+    async def challenge(**kw):
+        asked.append(kw["text"])
+        return {"ok": True, "reply": "PIN?", "status": "auth_required"}
+
+    monkeypatch.setattr(vt, "_request_voice_identity_challenge", challenge)
+    return rig, ran, asked
+
+
+CLAIMED = [LIVE, "could you forget that?", "forget everything I told you about the shopping list"]
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text", CLAIMED)
+def test_no_role_setting_blocks_a_members_forget(denied, lane, text):
+    rig, ran, asked = denied
+    _by_route(_says(rig, lane, text), "HANDLER REPLY")
+    assert [u for _n, _s, u in ran] == [rig.user] and asked == []
+
+
+@pytest.mark.parametrize("text", CLAIMED)
+def test_a_voice_nobody_can_place_still_gets_the_pin(denied, text):
+    from routers import voice_tts as vt
+
+    rig, ran, asked = denied
+    out = asyncio.run(vt.voice_command({"text": text, "panel_id": rig.panel, "session_id": "s"}, {**DEVICE, "panel_id": rig.panel},
+                                       stream=False, db=rig.db))
+    assert out["status"] == "auth_required" and asked == [text] and ran == []
+
+
+@pytest.mark.parametrize("text", CLAIMED)
+def test_a_refused_speaker_verdict_still_refuses(denied, monkeypatch, text):
+    """The member's PIN sign-in is fresh, and the speaker gate says the voice is not theirs. (At a panel with nobody signed in: the PIN.)"""
+    from provenance_answers import UNVERIFIED_SPEAKER_REPLY
+    from routers import voice_tts as vt
+
+    rig, ran, asked = denied
+
+    async def signed_in(_panel, _db, *, only_user=None):
+        return rig.user if only_user in (None, rig.user) else None
+
+    monkeypatch.setattr(vt, "_resolve_recent_panel_session_user", signed_in)
+    for verdict, done in ((False, 0), (None, 1)):                    # None: the same turn with nothing said against the voice
+        monkeypatch.setattr(vt, "_speaker_verdict", lambda *_a, _v=verdict, **_k: _v)
+        out = asyncio.run(vt.voice_command({"text": text, "panel_id": rig.panel, "session_id": "s"}, {**DEVICE, "panel_id": rig.panel},
+                                           stream=False, db=rig.db))
+        assert out["reply"] == ("HANDLER REPLY" if done else UNVERIFIED_SPEAKER_REPLY) and len(ran) == done and asked == []
+
+
+def test_control_the_role_still_blocks_what_is_no_forget(denied, monkeypatch):
+    """The same gate, the same policy: only a turn the forget route claims goes past it."""
+    rig, ran, _asked = denied
+    monkeypatch.setattr(forget_route, "decide", lambda _t: None)
+    out = _says(rig, "voice", LIVE)
+    assert "blocked for this role" in out.reply and ran == []
+
+
+# ── the words of a forget are not written to the miss log ──────────────────────
+
+def _misses() -> list:
+    import local_text_logs as ltl
+
+    path = ltl.log_path(ltl.INTENT_MISSES)
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text", [*WORDINGS, *LAST, *NO_TARGET])
+def test_a_claimed_forget_leaves_no_miss(lanes, monkeypatch, lane, text):
+    rig, _ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    before = _misses()
+    _says(rig, lane, text)
+    assert _misses() == before
+
+
+def test_control_a_spoken_turn_nothing_matches_is_one_miss(lanes, monkeypatch):
+    rig, _ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    before, said = _misses(), "quokkas often look rather cheerful in photographs"
+    assert _says(rig, "voice", said).brain_reached
+    new = _misses()[len(before):]
+    assert len(new) == 1 and "quokkas" in new[0]
+
+
+# ── the refactor of the scope gate left nothing behind ─────────────────────────
+
+def test_the_streamed_turn_ends_with_the_composed_card_on(lanes, monkeypatch):
+    """The end of the streamed path names the turn's member; with ``ZOE_PANEL_COMPOSE`` off that line never runs."""
+    import json
+
+    import panel_compose
+    from routers import voice_tts as vt
+
+    rig, _ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    monkeypatch.setenv("ZOE_PANEL_COMPOSE", "local")
+    assert panel_compose.enabled()
+    offered: list = []
+    monkeypatch.setattr(panel_compose, "offer", lambda **kw: offered.append(kw))
+    monkeypatch.setattr(vt, "_compose_viewer_verified", lambda _v, _m, scope_user: scope_user)
+    caller = {"source": "session", "user_id": rig.user, "role": "user", "panel_id": rig.panel}
+
+    async def go():
+        res = await vt.voice_command({"text": "tell me about quokkas", "panel_id": rig.panel, "session_id": rig.voice_session}, caller,
+                                     stream=True, db=rig.db)
+        raw = [x async for x in res.body_iterator]
+        return [json.loads(x) for x in raw if x.startswith(b"{")]                      # the other chunks are the sound
+
+    lines = asyncio.run(go())
+    assert not [x for x in lines if "error" in x] and lines[-1].get("done") is True, lines
+    assert [o["viewer_verified"] for o in offered] == [rig.user]
+
+
+def test_every_name_the_voice_module_reads_exists():
+    """STRUCTURE, from the compiler's own symbol tables: a name read in any function is bound in it, in one around it, or in the module. A
+    name moved into a helper and still read outside it is none of these. And nothing outside ``_scope_gate`` reads a local of it."""
+    import builtins
+    import symtable
+    from pathlib import Path
+
+    from routers import voice_tts as vt
+
+    top = symtable.symtable(Path(vt.__file__).read_text(encoding="utf-8"), vt.__file__, "exec")
+    known = {s.get_name() for s in top.get_symbols() if s.is_assigned() or s.is_imported() or s.is_namespace()} | set(dir(builtins)) | set(vars(vt))
+    missing, seen = [], []
+
+    def walk(table):
+        seen.append(table.get_name())
+        for s in table.get_symbols():
+            if table is not top and s.is_global() and s.is_referenced() and s.get_name() not in known:
+                missing.append((table.get_name(), table.get_lineno(), s.get_name()))
+        for child in table.get_children():
+            walk(child)
+    walk(top)
+    assert missing == [] and "_scope_gate" in seen and "_generate_voice_stream" in seen
+
+
 def test_a_dry_run_and_the_voice_lanes_own_core_erase_nothing(lanes):
     rig, ran = lanes
     for kw in ({"channel": "chat", "allow_writes": False}, {"channel": "voice", "phase": "conversation"},

@@ -5217,11 +5217,12 @@ async def voice_command(
     # ── Pass 3 B3/B4: scope gate + PIN challenge ─────────────────────────────
     _UNREAD_INTENT = object()
 
-    async def _scope_gate(scope_intent: Any = _UNREAD_INTENT) -> Optional[dict]:
-        """The reply that ends the turn when its speaker may not have what it asks for (blocked role, PIN challenge), else None."""
+    async def _scope_gate(scope_intent: Any = _UNREAD_INTENT, *, forget: str = "") -> Optional[dict]:
+        """The reply that ends the turn when its speaker may not have what it asks for (blocked role, PIN challenge), else None.
+        ``forget``: the intent the forget route has claimed the turn as. WHO is asking is settled as for anything personal (nobody known = the PIN
+        challenge), but no role setting is asked: a person can always forget their own things, and that is all the route reaches."""
         # Check if this utterance needs a known user. If so, and we have none,
         # challenge via panel_auth rather than leaking personal data to guest.
-        _ident_for_scope = _scope_identity_user
         if os.environ.get("ZOE_VOICE_IDENT", "").strip() in ("1", "true"):
             # outside the `try` below: a gate that cannot load ends the turn, it is never skipped
             from guest_policy import can_use_voice_intent as _can_use_voice_intent, record_policy_decision as _record_guest_policy
@@ -5231,11 +5232,15 @@ async def voice_command(
             try:
                 from voice_scope import classify as _vscope, ScopeDecision as _SD
                 from intent_router import detect_intent as _detect_scope
-                _scope_intent = _detect_scope(text) if scope_intent is _UNREAD_INTENT else scope_intent
-                _scope: _SD = _vscope(text, _scope_intent)
+                if forget:
+                    _scope = _SD("user_scoped", "forget", forget)
+                else:
+                    # log_miss=False: this turn's miss, if it is one, is written once, by the keyword matcher above
+                    _scope_intent = _detect_scope(text, log_miss=False) if scope_intent is _UNREAD_INTENT else scope_intent
+                    _scope = _vscope(text, _scope_intent)
                 _scope_action = _scope.intent_name or "text"
                 _scope_allowed = True
-                if _scope.intent_name:
+                if _scope.intent_name and not forget:
                     # Detached-task safety: dedicated connection, not the released request db.
                     try:
                         from db_pool import get_db_ctx as _get_db_ctx
@@ -5252,9 +5257,9 @@ async def voice_command(
                 logger.info(
                     "voice/scope panel=%s scope=%s intent=%s allowed=%s ident=%s policy_role=%s",
                     panel_id, _scope.scope, _scope.intent_name, _scope_allowed,
-                    _ident_for_scope, _voice_policy_user.get("role"),
+                    _scope_identity_user, _voice_policy_user.get("role"),
                 )
-                if _scope.intent_name and not _scope_allowed and not (_scope.scope == "user_scoped" and not _ident_for_scope):
+                if _scope.intent_name and not _scope_allowed and not (_scope.scope == "user_scoped" and not _scope_identity_user):
                     _record_guest_policy(
                         "blocked",
                         surface="voice",
@@ -5271,7 +5276,7 @@ async def voice_command(
                         "audio_base64": base64.b64encode(_blocked_audio.body).decode("ascii"),
                         "content_type": _blocked_audio.media_type,
                     }
-                if _scope.scope == "user_scoped" and not _ident_for_scope:
+                if _scope.scope == "user_scoped" and not _scope_identity_user:
                     _record_guest_policy(
                         "auth_required",
                         surface="voice",
@@ -5287,7 +5292,7 @@ async def voice_command(
                         reason="Voice command needs identity. Enter your PIN to continue.",
                     )
                 _record_guest_policy(
-                    "guest_allowed" if not _ident_for_scope else "auth_ok",
+                    "guest_allowed" if not _scope_identity_user else "auth_ok",
                     surface="voice",
                     resource="scope_gate",
                     action=_scope_action,
@@ -5298,9 +5303,11 @@ async def voice_command(
 
     # A forget instruction is the forget route's (forget_route): never the brain's, and never a card's or a keyword's either ("forget
     # everything I told you about the shopping list" is no list question). So it is answered BEFORE all of them, and after the
-    # step-up and the scope gate because it erases: it acts only for the member they settled on (nobody = a guest, who has nothing).
-    if _forget_route.decide(text) is not None:
-        _scope_answer = await _scope_gate()
+    # step-up and the identity half of the scope gate because it erases: it acts only for the member they settled on (nobody = a guest,
+    # who has nothing). No role setting can block it.
+    _forget_claim = _forget_route.decide(text)
+    if _forget_claim is not None:
+        _scope_answer = await _scope_gate(forget=_forget_claim.name)
         if _scope_answer is not None:
             return _scope_answer
         _forget_result = await _forget_route.answer(text, _scope_identity_user or "guest", speaker_verified=_speaker_verified, lane="voice")
@@ -6762,7 +6769,7 @@ async def voice_command(
                         _panel_compose.offer(
                             panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
                             routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
-                            viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope),
+                            viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _scope_identity_user),
                             degraded=(final_reply == _FALLBACK_PHRASE),
                         )
                     try:
