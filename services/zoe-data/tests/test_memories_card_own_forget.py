@@ -1,4 +1,4 @@
-"""The memories card's Forget buttons ask no role: a person can always forget their own things (owner rule). The real endpoint over a real
+"""Forget on the memories card and on the phone / touch Memories page asks no role: a person can always forget their own things (owner rule). The real endpoints over a real
 ``MemoryService``; the account is a child's unless a test says otherwise. Whose note it is, the lock on a note a grown-up added, the card's
 sign-in and the role behind a correction are as before. Invented people and facts only."""
 from __future__ import annotations
@@ -7,7 +7,7 @@ import pytest
 
 import memories_voice as mv
 import panel_review_cards as prc
-from test_memories_voice import ME, OTHER as CHILD, PANEL, _curate, approved, env, put, row_id, tap  # noqa: F401  (env: fixture)
+from test_memories_voice import ME, OTHER as CHILD, PANEL, H, _curate, _phone, approved, env, put, row_id, tap  # noqa: F401  (env: fixture)
 
 pytestmark = pytest.mark.ci_safe
 
@@ -89,3 +89,52 @@ def test_forgetting_a_person_asks_the_pin_and_no_role(env, card, monkeypatch):  
     out = tap(env, token, "it", "forget_person", "yes")
     assert out.status_code == 200 and "forgotten 1 thing about Yorrin" in out.json()["note"]
     assert ran == [("memory_forget_entity", {"name": "Yorrin"}, CHILD)]
+
+
+# ── the phone / touch Memories page: POST /api/memories/mine/{id}/forget ──────────────────────
+def _page(role="child", user=CHILD):
+    return _phone({"user_id": user, "role": role})
+
+
+@pytest.mark.parametrize("role", ["child", "restricted-role"])
+def test_the_page_forgets_the_members_own_note_whatever_their_role(env, role):  # noqa: F811
+    put(env, "I like jazz.", user=CHILD)
+    put(env, "I like jazz.")                                                    # the same words, another member's
+    out = _page(role).post(f"/api/memories/mine/{row_id(env, 'jazz', CHILD)}/forget", headers=H)
+    assert out.status_code == 200 and out.json() == {"forgotten": True}
+    assert approved(env, CHILD) == [] and approved(env) == ["I like jazz."]
+
+
+def test_the_page_refuses_someone_elses_note_a_locked_note_and_no_sign_in(env):  # noqa: F811
+    put(env, "I like jazz.")
+    put(env, "Grandma picks you up on Tuesdays", user=CHILD)
+    put(env, "I like tea.", user=CHILD)
+    locked, own = row_id(env, "Grandma", CHILD), row_id(env, "tea", CHILD)
+    _curate(env, locked)
+    assert _page().post(f"/api/memories/mine/{row_id(env, 'jazz')}/forget", headers=H).status_code == 404
+    assert _page().post(f"/api/memories/mine/{locked}/forget", headers=H).status_code == 409
+    assert _page().post(f"/api/memories/mine/{own}/forget").status_code == 401                   # no session
+    assert _page("guest").post(f"/api/memories/mine/{own}/forget", headers=H).status_code == 403
+    assert approved(env) == ["I like jazz."] and len(approved(env, CHILD)) == 2
+    assert _page().post(f"/api/memories/mine/{own}/forget", headers=H).status_code == 200        # control: their own, signed in
+
+
+def test_a_page_correction_still_asks_the_role(env):  # noqa: F811
+    put(env, "Swimming is on Friday", user=CHILD)
+    url = f"/api/memories/mine/{row_id(env, 'Swimming', CHILD)}/correct"
+    body = {"text": "Swimming is on Monday"}
+    assert _page().post(url, json=body, headers=H).status_code == 403
+    assert approved(env, CHILD) == ["Swimming is on Friday"]
+    assert _page("user").post(url, json=body, headers=H).status_code == 200     # control: a role that may
+    assert approved(env, CHILD) == ["Swimming is on Monday"]
+
+
+def test_the_page_is_told_it_may_offer_forget_but_not_a_correction(env, monkeypatch):  # noqa: F811
+    import guest_policy
+
+    matrix = guest_policy.default_capability_matrix()
+    matrix["guest"]["features"]["memories"]["read"] = True      # a household that lets this role look at the page, not correct it
+    monkeypatch.setattr(guest_policy, "default_capability_matrix", lambda: matrix)
+    out = _page().get("/api/memories/mine/actions", headers=H)
+    assert out.status_code == 200 and out.json() == {"forget": True, "correct": False}
+    assert _page("user").get("/api/memories/mine/actions", headers=H).json() == {"forget": True, "correct": True}      # control

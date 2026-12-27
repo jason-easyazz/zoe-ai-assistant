@@ -987,7 +987,7 @@ def test_phone_actions_follow_the_role_capabilities(seeded, monkeypatch):
     monkeypatch.setattr(rm, "require_feature_access", fake)
     c = _phone({"user_id": ME, "role": "user"})
     denied.add("review")
-    assert c.get("/api/memories/mine/actions", headers=H).json() == {"forget": False, "correct": False}
+    assert c.get("/api/memories/mine/actions", headers=H).json() == {"forget": True, "correct": False}
     denied.add("read")
     assert c.get("/api/memories/mine/actions", headers=H).status_code == 403
 
