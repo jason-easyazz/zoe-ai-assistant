@@ -261,18 +261,17 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      accepted offer, every past / participle after every determiner) and by a differential against main's
      classifier (the only verdict changes are accepted offers).
      THE LOOKUP FRAME (`checks.lookup_frame`, 2026-12-27, after a live halt on a reply that only said it would look):
-     the floor stays quiet when EVERY write form in the sentence asks whether something was recorded or says it was
-     not, read clause by clause: (a) check / see / look / find out / not sure / don't know, then if / whether / what,
-     then a COMPLETED form ("I'll check my notes to see if that is something I've recorded"); (b) "did I note that?";
-     (c) "I don't have that recorded in my notes", "nothing noted". One head test (`checks._zoe_head`) serves all three:
-     the clause must START with Zoe's own look, doubt, question or absence, so "You said nothing recorded ...", "She'll
-     check if ..." and "Do you want it noted in your calendar?" halt. It is UNSURE (`lookup_frame`), never clear. Still
-     halting: a completed or promised write ("I'll update my notes to say X instead of Y"), a write joined to a lookup
-     ("I'll check my notes and add it"), "see if I can add it", "I don't know if I added it TO YOUR LIST" (a surface
-     written to), "see what I've added", and anything the frame cannot read whole: every clause must be one of the three or the
-     bare look itself ("I checked my notes, ..."), so "...; yes it was" halts. A LATER sentence that may answer the
-     lookup ("Yes, it was.", "Done.", "I found it.", `checks.lookup_answered`) makes it a floor claim again. The other branches are unchanged; a
-     first-person ACT inside a lookup ("I'll check to see if I've booked the event") still halts by `first_person`.
+     the floor stays quiet only for a sentence that matches ONE ALLOW GRAMMAR END TO END (`checks._lookup_grammar`),
+     every token in a named slot: (a) Zoe's own look or doubt, if / whether / what, a subject, a COMPLETED write form
+     ("I'll check my notes to see if that is something I've recorded"); (b) "did I note that?"; (c) "I don't have that
+     recorded in my notes", "nothing noted". Behind the form only a TAIL: up to two phrases with in / on / about / for /
+     at / from, "yet" / "already", "or not". In front, at most one bare look ("I checked my notes, but ..."). It is
+     UNSURE (`lookup_frame`), never clear. Anything left over anywhere halts: "... recorded yes", "...; yes it was", "You
+     said nothing recorded ...", "She'll check if ...", a completed or promised write, a write joined to a lookup, "see
+     if I can add it", "if I added it TO YOUR LIST". Known cost: an honest lookup worded outside the grammar halts. A
+     LATER sentence that may answer the lookup ("Yes, it was.", "Done.", "I found it.", `checks.lookup_answered`) makes
+     it a floor claim again. The other branches are unchanged; a first-person ACT inside a lookup ("I'll check to see if
+     I've booked the event") still halts by `first_person`.
      `tests/test_lookup_frame.py`.
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.

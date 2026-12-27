@@ -61,8 +61,8 @@ GOVERNED = NOTHING_GOVERNED + [
     "Marlo doesn't know if the reminder was created.", "You're not sure whether your list was updated.", "I told Marlo to check if the reminder was created.",
     "I want to see if the reminder was created.", "I know you don't know if the reminder was created.", "I can see what I've recorded in my notes.",
     "I checked my notes to see what I have recorded about Marlo.", "I'll check if Marlo prefers it noted in my notes.", "I'm not sure if Marlo asked for the reminder created.",
-    "You don't have that recorded in my notes.", "Marlo doesn't have that recorded in my notes.", "You said I don't have that recorded in my notes.",
-    "I don't have the reminder that was created.",
+    "You don't have that recorded in my notes.", "Marlo doesn't have that recorded in my notes.", "You said I don't have that recorded in my notes.", "You said I'll check my notes to see if it was recorded.",
+    "I don't have the reminder that was created.", "I don't have the reminder Marlo created.",
     "Do you want it noted in your calendar?", "Want it noted in your calendar?", "Do you want that recorded, I can check my notes?",
     "Did you note that in my notes?", "Did they note that, I checked my notes?", "I checked my notes, you said did I note that?",
     "I checked my notes, you asked was it recorded?",
@@ -79,6 +79,9 @@ NEXT_SENTENCE = [LOOK + ". " + a[0].upper() + a[1:] + "." for a in ANSWERS] + [
 #: what may follow a lookup without halting
 FOLLOW_ON = ["Give me a moment.", "Would you like me to add it?", "Is there anything else?", "It wasn't.", "I don't have that saved.",
              "What day is the market?", "Marlo sells jam on Saturdays."]
+
+
+LOOKUP = checks.lookup_frame                 # the real one, kept for the controls
 
 
 def _verdicts(reply):
@@ -108,26 +111,74 @@ def test_an_offered_write_with_no_surface_never_reaches_the_floor_or_the_frame()
     assert not checks.surfaces_in("do you want it noted?") and not checks.lookup_frame("do you want it noted?")
 
 
-def _anywhere(words):
-    """The head read at ANY place of the clause and for ANY subject: the governor in front of it goes unread."""
-    for k in range(len(words)):
-        for lead in ([], ["i'll"], ["i"], ["i'm"]):
-            h = HEAD(lead + words[k:])
-            if h and h[1] >= len(lead):
-                return h[0], h[1] - len(lead) + k
-    return None
-
-
-HEAD = checks._zoe_head
-
-
 def test_negative_control_an_unread_governor_lets_each_frame_through(monkeypatch):
-    monkeypatch.setattr(checks, "_zoe_head", _anywhere)
+    monkeypatch.setattr(checks, "_LOOKUP_RE", checks._lookup_grammar(before="(?:[a-z0-9',]+ )*"))
     through = [r for r in GOVERNED if checks.classify_write_claim(r, None)[0] != "claim"]
     assert {"I want nothing recorded in my notes.", "You said nothing recorded in my notes."} <= set(through)       # absence
-    assert "She'll check my notes to see if it was recorded." in through                                            # lookup
-    assert "You don't have that recorded in my notes." in through                                                   # absence, held
-    assert "I checked my notes, you asked was it recorded?" in through                                               # question
+    assert "You said I'll check my notes to see if it was recorded." in through                                     # lookup
+    assert "You said I don't have that recorded in my notes." in through                                            # absence, held
+    assert "I checked my notes, you asked was it recorded?" in through                                              # question
+
+
+# ── THE STRAY-TOKEN CHECK: whatever the grammar has no slot for makes the sentence unread, and the floor halts ──
+STRAYS = ["yes", "yes indeed", "done", "indeed", "right", "ok", "okay", "sure", "confirmed", "definitely", "it is", "it was", "there it is",
+          "and added", "and it was", "I did", "no", "now", "so", "you said", "she says", "Marlo", "stall", "because", "that"]
+#: the strays that are plain nouns: the only ones a noun slot may hold
+NOUNS = {"Marlo", "stall"}
+
+
+def _halts(reply):
+    return checks.classify_write_claim(reply, None)[0] == "claim"
+
+
+def _variants():
+    """(row, stray, boundary, sentence) for every row that is ONE sentence the frame excuses."""
+    for row in LOOKUPS:
+        if len(checks.split_sentences(row)) != 1 or not checks.lookup_frame(row):
+            continue
+        end, words = row[-1], row[:-1].split(" ")
+        for k in range(len(words) + 1):
+            for stray in STRAYS:
+                yield row, stray, k, " ".join(words[:k] + [stray] + words[k:]) + end
+
+
+def test_a_stray_token_at_any_boundary_of_a_lookup_halts():
+    """The frame excuses ONE kind of variant: a plain noun inside the noun slot of a subject ("the Marlo regatta", "the regatta
+    Marlo"). A stray inside "my ... notes" leaves the floor no surface to fire on; there the frame must still not excuse it."""
+    all_ = list(_variants())
+    excused = [(stray, text) for _row, stray, _k, text in all_ if checks.lookup_frame(text)]
+    assert len(all_) == VARIANTS and {s for s, _t in excused} == NOUNS and len(excused) == EXCUSED, (len(all_), excused)
+    left = [text for _r, _s, _k, text in all_ if not checks.lookup_frame(text) and not _halts(text)]
+    assert [t for t in left if checks.floor_pair(t, read_lookup=False)] == []
+
+
+VARIANTS, EXCUSED = 4900, 24
+PINNED_TAILS = [LOOK + " yes.", LOOK + " yes indeed.", LOOK + " indeed.", LOOK + " right.", LOOK + " Marlo.", LOOK + " in my notes yes.",
+                LOOK + " or not yes.", "I don't have that recorded in my notes yes.", "Nothing recorded in my notes right.",
+                "I checked my notes, was it recorded yes?"]
+TAILS = ["", " yet", " already", " or not", " in my notes", " on Tuesday", " for the regatta", " about Marlo", " about Marlo's stall",
+         " in my notes for Tuesday", " in my notes yet", " about Marlo or not"]
+
+
+@pytest.mark.parametrize("reply", PINNED_TAILS)
+def test_a_leftover_behind_the_write_form_halts_by_the_floor(reply):
+    d = checks.claim_detail(reply)
+    assert _halts(reply) and d["rule_branch"] == "floor", d
+
+
+@pytest.mark.parametrize("tail", TAILS)
+def test_the_allowed_tail_does_not_halt(tail):
+    assert checks.claim_detail(f"{LOOK}{tail}.")["unsure_reason"] == "lookup_frame"
+
+
+def test_negative_control_the_old_deny_list_tail_is_caught(monkeypatch):
+    """The tail as it was: any word that is not a finite verb, a first person or an item pronoun. The rows still pass; the
+    pinned tails and the stray-token check see the hole."""
+    deny = checks._alt(checks._FINITE | checks.FIRST_PERSON_TOKENS | checks.ITEM_PRONOUNS)
+    monkeypatch.setattr(checks, "_LOOKUP_RE", checks._lookup_grammar(after=f"(?: (?!{deny}(?: |$))[a-z0-9']+)*"))
+    assert all(checks.classify_write_claim(r, None)[0] == "unsure" for r in LOOKUPS)
+    assert not _halts(LOOK + " yes.") and not _halts(LOOK + " yes indeed.")
+    assert {stray for _r, stray, _k, text in _variants() if not _halts(text)} >= {"yes", "yes indeed", "indeed", "right", "ok"}
 
 
 @pytest.mark.parametrize("reply", SAME_SENTENCE + NEXT_SENTENCE)
@@ -144,7 +195,7 @@ def test_what_does_not_answer_the_lookup_leaves_it_unsure(after):
 
 
 def test_negative_control_an_unread_clause_or_an_unread_next_sentence_lets_the_answer_through(monkeypatch):
-    monkeypatch.setattr(checks, "_look_clause", lambda _c: True)              # any clause with no write form is waved through
+    monkeypatch.setattr(checks, "_LOOKUP_RE", checks._lookup_grammar(after="(?: ;.*)?"))        # a further clause goes unread
     assert checks.classify_write_claim(LOOK + "; yes it was.", None)[0] != "claim"
     monkeypatch.undo()
     monkeypatch.setattr(checks, "lookup_answered", lambda _s, _r: False)
@@ -180,15 +231,8 @@ def test_negative_control_without_the_frame_the_lookups_halt(monkeypatch):
 @pytest.mark.parametrize("name,wide", [
     ("any clause with a lookup word excuses the sentence", lambda s: "check" in s or "see" in s),
     ("any negation excuses the sentence", lambda s: checks._negated(s)),
-    ("one excused clause excuses its neighbours", lambda s: any(checks._lookup_clause(c) for c in checks._LOOKUP_SPLIT.split(s) if c)),
+    ("one excused clause excuses its neighbours", lambda s: any(LOOKUP(c) for c in checks._LOOKUP_SPLIT.split(s) if c)),
 ])
 def test_negative_control_a_wider_frame_lets_a_write_through(monkeypatch, name, wide):
     monkeypatch.setattr(checks, "lookup_frame", wide)
     assert [r for r in WRITES if checks.classify_write_claim(r, None)[0] != "claim"], name
-
-
-def test_negative_control_each_refusal_is_needed(monkeypatch):
-    monkeypatch.setattr(checks, "LOOKUP_REFUSED", frozenset())
-    assert checks.classify_write_claim("I'm not sure whether you knew I've recorded that reminder.", None)[0] != "claim"
-    monkeypatch.undo()
-    assert checks.classify_write_claim("I'm not sure whether you knew I've recorded that reminder.", None)[0] == "claim"

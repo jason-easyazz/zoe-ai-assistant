@@ -740,139 +740,102 @@ def _strip_ack(sentence: str) -> str:
 DONE_QUESTION_KIND = "no_backing_claim"
 
 
+OFFER_DETS = ("a", "an", "the", "your", "my", "our")
+#: the offer grammar's OWN surface vocabulary: literal token sequences only (the fixed names main's SURFACES table
+#: knows); a surface may carry no modifier or one from OFFER_SURFACE_MODIFIERS, nothing else
+OFFER_SURFACES = (("list",), ("lists",), ("shopping", "list"), ("grocery", "list"), ("groceries", "list"),
+                  ("to", "do", "list"), ("todo", "list"), ("packing", "list"), ("household", "list"),
+                  ("family", "list"), ("calendar",), ("calendars",), ("reminder",), ("reminders",), ("alarm",),
+                  ("alarms",), ("timer",), ("timers",), ("note",), ("notes",), ("journal",), ("diary",),
+                  ("message",), ("messages",), ("text", "message"), ("email",), ("e", "mail"), ("sms",), ("event",),
+                  ("events",), ("appointment",), ("appointments",), ("meeting",), ("meetings",))
+OFFER_SURFACE_MODIFIERS = ("new",)
+
+
 # ── THE LOOKUP FRAME (2026-12-27): asking WHETHER something was recorded is no write ────────────────────────────
-# The floor stays quiet only when EVERY write form of the sentence sits in one of three frames, read by clause. The
-# HEAD is one closed grammar for all three (_zoe_head): it starts the clause and it is Zoe's own, so whoever else asks,
-# wants, says or checks ("You said nothing ...", "She'll check if ...", "I want nothing ...") is not read and fires:
-#   (a) her look or her doubt + if / whether / what ... FORM   "I'll check my notes to see if that is something I've recorded"
-#   (b) did / have / had I, or is / was it (that ...) + FORM ... ?                          "did I note that?"
-#   (c) I don't have ... FORM; I have / there's / no head + nothing (is) FORM     "I don't have that recorded in my notes"
-# FAIL CLOSED: a clause ends at punctuation or a joining word (LOOKUP_SPLIT), so what is joined to a lookup is judged
-# alone ("check my notes AND ADD it"); the form is a COMPLETED one ("see if I can add", "I'll update" still fire); in
-# (a) and (b) nothing is written TO a surface after it ("if I added it to your list" fires); a word of wanting, ability
-# or telling between the frame and the form (LOOKUP_REFUSED), a form in (a) that is not "I" / be / have + form ("if Marlo
-# prefers it noted"), a second form in the clause, a write phrase or a second
-# statement behind the form all fire. EVERY clause must be one of the three, or Zoe's bare look itself ("I checked my
-# notes, ..."): any other clause may be the answer ("...; yes it was") and fires. The answer may also come as the next
-# sentence: lookup_answered.
-#: (a) her look: LEAD + LOOK_VERBS [[LOOK_PREPS] DET SURFACE] [to see / to find out], or LEAD + see / find out
-LOOKUP_NEEDS = (("i'll",), ("i", "will"), ("i'd",), ("i", "would"), ("i",))
-LOOKUP_LEADS = (("i'll",), ("i", "will"), ("let", "me")) + tuple(n + (v, "to") for n in LOOKUP_NEEDS for v in ("need", "have"))
-#: (a) her doubt
-LOOKUP_DOUBTS = tuple(tuple(d.split()) for d in (
-    "i'm not sure", "i am not sure", "i'm unsure", "i am unsure", "i don't know", "i do not know", "i can't tell",
-    "i cannot tell", "i can't remember", "i don't remember"))
-#: before "what" the form is presupposed ("I checked what I've added"), so only a look still to come, or a doubt
-LOOKUP_PAST = ("checked", "looked")
-LOOKUP_REFUSED = frozenset({
-    "you", "you'd", "you've", "you'll", "want", "wants", "wanted", "need", "needs", "needed", "like", "should", "would",
-    "could", "can", "will", "shall", "may", "might", "must", "i'll", "we'll", "let", "going", "to", "get", "now", "just",
-    "know", "knew", "think", "thought", "say", "said", "told", "tell", "mention", "mentioned", "heard", "saw", "seen",
-    "noticed", "because", "since", "when", "once", "after", "until", "while", "which", "who"})
-LOOKUP_ASKED_ITEMS = frozenset({"it", "that", "this", "those", "they", "these"})
-LOOKUP_ADVERBS = frozenset({"already", "ever", "actually", "been", "really", "even"})
-LOOKUP_NOT_HELD = (("i", "don't", "have"), ("i", "do", "not", "have"), ("i", "didn't", "have"))
-LOOKUP_NOTHING = (("i", "have", "nothing"), ("i've", "nothing"), ("there's", "nothing"), ("there", "is", "nothing"), ("nothing",))
-#: a character the frame does not read (an emoji may be the answer): it fires
-_LOOKUP_UNREAD = re.compile(r"[^a-z0-9' ,;:.!?()\"\u2013\u2014-]")
-#: the look itself, start to end: LOOK_SUBJECT LOOK_VERB [LOOK_PREP] DET SURFACE ("I'm looking at your calendar")
-LOOK_SUBJECTS = (("i",), ("i've",), ("i", "have"), ("i'm",), ("i", "am"), ("i'll",), ("i", "will"), ("let", "me"), ("i", "can"))
-LOOK_VERBS = ("check", "checked", "checking", "look", "looked", "looking")
-LOOK_PREPS = ("at", "in", "through")
-#: a finite verb behind the form is a second statement in the same clause ("if it was recorded yes it was")
+# The floor stays quiet only for a sentence that matches ONE ALLOW GRAMMAR END TO END (lookup_frame), every token in a
+# named slot. Whatever is left over anywhere (an assent, a bare name, another speaker, an extra clause, an emoji) is not
+# read, and the floor fires. Three shapes, each Zoe's own:
+#   (a) LOOK or DOUBT + if / whether + ASKED + TAIL     "I'll check my notes to see if that is something I've recorded."
+#       (or a look still to come / DOUBT + what + "I have" FORM: "... to see what I have recorded about Marlo.")
+#   (b) did / have I, was it + FORM + TAIL ?            "Did I note that?"
+#   (c) I don't have THING FORM + TAIL, nothing FORM + TAIL                  "I don't have that recorded in my notes."
+# (a) and (c) may open with one bare look and a joining word ("I checked my notes, but ..."). FORM is a COMPLETED write
+# form ("see if I can add" fires). TAIL is at most two prepositional phrases, "yet" / "already" and "or not"; "to" is no
+# TAIL preposition, for a thing added TO a surface is a write ("if I added it to your list"). A noun slot is one word, two
+# in a subject (closed on both sides), and never a pronoun, auxiliary, joining word, assent or write form (_NOT_A_NOUN).
+# The answer may also come as the next sentence: lookup_answered.
+LOOK_SUBJECTS = ("i", "i've", "i have", "i'm", "i am", "i'll", "i will", "let me", "i can")
+LOOKUP_LEADS = ("i'll", "i will", "let me") + tuple(
+    f"{who} {v} to" for who in ("i'll", "i will", "i'd", "i would", "i") for v in ("need", "have"))
+LOOKUP_DOUBTS = ("i'm not sure", "i am not sure", "i'm unsure", "i am unsure", "i don't know", "i do not know",
+                 "i can't tell", "i cannot tell", "i can't remember", "i don't remember")
+LOOKUP_PREPS = ("in", "on", "about", "for", "at", "from")
+#: words that are no noun: what a noun slot can never hold, so it cannot hide a clause, a second write or an answer
+_NOT_A_NOUN = (AUX | SUBJECTS | BE_FORMS | FIRST_PERSON_TOKENS | OTHER_PERSON_TOKENS | ITEM_PRONOUNS | QUESTION_WORDS
+               | CLAUSE_OPENERS | ANSWER_LEAD | CLAUSE_BREAKS | (frozenset(WRITE_FORMS) - SURFACE_NOUNS) | frozenset({
+                   "a", "an", "the", "my", "your", "our", "his", "her", "its", "their", "me", "us", "him", "them", "not", "no", "nope",
+                   "never", "or", "if", "whether", "because", "since", "while", "until", "as", "than", "of", "by", "with",
+                   "in", "on", "at", "for", "from", "onto", "into", "yet", "ever", "indeed", "confirmed", "certainly", "definitely",
+                   "absolutely", "actually", "really", "correct", "true", "certain", "let's"}))
+
+
+def _alt(words) -> str:
+    return "(?:" + "|".join(re.escape(w) for w in sorted(words, key=lambda w: (-len(w), w))) + ")"
+
+
+def _lookup_grammar(before: str = "", after: str = "") -> re.Pattern:
+    """The grammar over the sentence's tokens joined by single spaces, to be matched END TO END. `before` / `after` open
+    its two ends: only the negative controls pass them."""
+    noun = f"(?!{_alt(_NOT_A_NOUN)}(?: |$))[a-z0-9]+"
+    owner = f"(?!{_alt(_NOT_A_NOUN)}(?: |$))[a-z0-9]+'s"
+    surface = f"{_alt(OFFER_DETS)}(?: {_alt(OFFER_SURFACE_MODIFIERS)})? {_alt(' '.join(q) for q in OFFER_SURFACES)}"
+    det = f"(?:{_alt(OFFER_DETS)}|{owner})"
+    phrase = f" {_alt(LOOKUP_PREPS)} (?:{surface}|{det} {noun}|{noun})"
+    held = f"(?:(?:it|that|this|those|these|they|one|anything|something|{surface}|{det} {noun}|{noun})(?:{phrase})?)"
+    thing = f"(?:{held}|{det} {noun} {noun}(?:{phrase})?)"     # not behind "have": "I don't have the reminder Marlo created"
+    form = _alt(w for w, base in WRITE_FORMS.items() if w != base and w not in SURFACE_NOUNS and not w.endswith(("ing", "s")))
+    asked_form = _alt(w for w, base in WRITE_FORMS.items() if w == base)
+    be = "(?:is|was|were|are|has been|have been|had been)(?: already| ever| actually)?"
+    own = "(?:i|i've|i have|i had)(?: already| ever| actually)?"
+    obj = f"(?: (?:it|that|this|those|these|them|one|anything|{_alt(OFFER_DETS)} {noun}))"
+    when = "(?: yet| already)?"
+    tail = f"{when}(?:{phrase}){{0,2}}{when}(?: or not)?"
+    asked = (f"(?:{thing} {be} {form}|(?:it's|that's) {form}|{thing} (?:is|was) (?:something|one) {own} {form}"
+             f"|{own} {form}{obj}?|i have {held} {form})")
+    what = f"what (?:{own} {form}|(?:is|was) {form})"
+    to_see = "(?: to see| to find out)?"
+    place = f"(?:(?: at| in| through)? {surface})?"
+    ahead = (f"(?:{_alt(LOOKUP_LEADS)} (?:see|find out)|{_alt(LOOKUP_LEADS + LOOK_SUBJECTS)} (?:check|checking|look|looking){place}{to_see}"
+             f"|{_alt(LOOKUP_DOUBTS)})")
+    past = f"{_alt(LOOK_SUBJECTS)} (?:checked|looked){place}{to_see}"
+    absent = (f"(?:i don't have|i do not have|i didn't have) {held} {form}"
+              f"|(?:(?:i have|i've|there's|there is) )?nothing(?: else| new)? {form}|nothing is {form}")
+    question = (f"(?:did i {asked_form}{obj}?|(?:have|had) i(?: already| ever| actually)? {form}{obj}?"
+                f"|(?:is|was|were|are) (?:it|that|this|those|these|they)(?: already| ever| actually)? {form}"
+                f"|(?:has|have|had) (?:it|that|this|those|these|they)(?: already| ever| actually)? been {form})")
+    return re.compile(f"{before}(?:(?:{_LOOK} (?:, but|, and|but|and|,) )?"
+                      f"(?:(?:{ahead}|{past}) (?:if|whether) {asked}|{ahead} {what}|{absent}){tail}{after}(?: [.!])?"
+                      f"|{question}{tail}{after} \\?)")
+
+
+#: the bare look and nothing more ("I'm looking at your calendar"), end to end
+_LOOK = (f"{_alt(LOOK_SUBJECTS)} (?:check|checked|checking|look|looked|looking)(?: at| in| through)? {_alt(OFFER_DETS)}"
+         f"(?: {_alt(OFFER_SURFACE_MODIFIERS)})? {_alt(' '.join(q) for q in OFFER_SURFACES)}")
+_LOOKUP_RE = _lookup_grammar()
+_LOOK_RE = re.compile(_LOOK)
+#: a finite verb: what an elliptic answer ends on ("I certainly did")
 _FINITE = BE_FORMS | {"have", "has", "had", "do", "does", "did"}
 _LOOKUP_SPLIT = re.compile(r"[^a-z0-9' ?.!-]|\s-+\s|--|[.!?](?=\s)|\b(?:and|but|then|so|yet|though|although|however|instead)\b")
 
 
-def _zoe_head(words: list) -> tuple[str, int] | None:
-    """THE ONE GOVERNOR TEST of all three frames: the head the clause STARTS with, Zoe's own, every token from a literal
-    set, and the index just behind it. None: something else governs the clause, or nothing the frame can read."""
-    n = len(words)
-    k = _offer_seq(words, 0, LOOKUP_NOT_HELD)
-    if k is not None:
-        return "not_held", k
-    k = _offer_seq(words, 0, LOOKUP_NOTHING)
-    if k is not None:
-        k += k < n and words[k] in ("else", "new")
-        return "nothing", k + (k < n and words[0] == "nothing" and words[k] == "is")
-    if n > 2 and ((words[0] in ("did", "have", "had") and words[1] == "i")
-                  or (words[0] in ("is", "was", "were", "are") and words[1] in LOOKUP_ASKED_ITEMS)
-                  or (words[0] in ("has", "have", "had") and words[1] in LOOKUP_ASKED_ITEMS and "been" in words[2:4])):
-        return "asked", 2
-    k, own = _offer_seq(words, 0, LOOKUP_DOUBTS), True
-    if k is None:
-        k = _offer_seq(words, 0, LOOKUP_LEADS)
-        e = None if k is None else _offer_seq(words, k, (("see",), ("find", "out")))
-        if e is None:
-            k = k if k is not None else _offer_seq(words, 0, LOOK_SUBJECTS)
-            if k is None or k >= n or words[k] not in LOOK_VERBS:
-                return None
-            own = words[k] not in LOOKUP_PAST
-            e = k + 1
-            at = _offer_surface(words, e + (e < n and words[e] in LOOK_PREPS), "required")
-            e = at if at is not None else e
-            to = _offer_seq(words, e, (("to", "see"), ("to", "find", "out")))
-            e = to if to is not None else e
-        k = e
-    if k < n and (words[k] in ("if", "whether") or (own and words[k] == "what")):
-        return "lookup", k + 1
-    return None
-
-
-def _lookup_clause(clause: str) -> bool:
-    """The clause's ONE write form is completed and sits in frame (a), (b) or (c) behind Zoe's own head."""
-    words = re.findall(r"[a-z0-9']+", clause)
-    forms = [i for i, w in enumerate(words) if w in WRITE_FORMS and w not in SURFACE_NOUNS]
-    head = _zoe_head(words)
-    if head is None or len(forms) != 1 or any(rx.search(clause) for _ph, rx in _PHRASE_RE):
-        return False
-    (frame, k), f = head, forms[0]
-    if f < k or set(words[f + 1:]) & (_FINITE | FIRST_PERSON_TOKENS) or set(words[f + 2:]) & ITEM_PRONOUNS:
-        return False                                 # (the form's own object may be an item: "if I've noted that")
-    done = words[f] != WRITE_FORMS[words[f]] and not words[f].endswith(("ing", "s"))
-    gap = words[k:f]
-    # a surface written to in front of the form ("on your list ...") is a claim
-    if _TARGET_RE.search(" ".join(gap)) or _STATIVE_RE.search(" ".join(gap)):
-        return False
-    if frame == "nothing":
-        return done and not gap
-    if frame == "not_held":
-        return done and len(gap) <= 6 and not set(gap) & (LOOKUP_REFUSED | FIRST_PERSON_TOKENS | _FINITE)
-    if _TARGET_RE.search(clause[len(re.match(r"(?:[^a-z0-9']*[a-z0-9']+){%d}" % (f + 1), clause).group(0)):]):
-        return False
-    if frame == "asked":
-        return (clause.rstrip().endswith("?") and set(gap) <= LOOKUP_ADVERBS
-                and (words[f] == WRITE_FORMS[words[f]] if words[0] == "did" else done))
-    by = [w for w in gap if w not in LOOKUP_ADVERBS or w == "been"][-1:]
-    return done and not set(gap) & LOOKUP_REFUSED and bool(set(by) & (_FINITE | {"i", "i've"}))
-
-
-def _look_clause(clause: str) -> bool:
-    """The clause is Zoe's bare look and nothing more, every token from a literal set."""
-    words = re.findall(r"[a-z0-9']+|[^\sa-z0-9']", clause.strip().rstrip(".! "))
-    k = _offer_seq(words, 0, LOOK_SUBJECTS)
-    if k is None or k >= len(words) or words[k] not in LOOK_VERBS:
-        return False
-    k += 1
-    k += k < len(words) and words[k] in LOOK_PREPS
-    return _offer_surface(words, k, "required") == len(words)
+def _lookup_tokens(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9']+|[^\sa-z0-9']", norm(text)))
 
 
 def lookup_frame(sentence: str) -> bool:
-    """Every write form of the (normalised) sentence asks whether something was recorded, or says it was not
-    (LOOKUP above), and every other clause is the bare look itself: the whole sentence is accounted for."""
-    if _LOOKUP_UNREAD.search(norm(sentence)):
-        return False
-    clauses = [c for c in _LOOKUP_SPLIT.split(norm(sentence)) if c.strip()]
-    asked = 0
-    for c in clauses:
-        if form_tokens(c):
-            if not _lookup_clause(c):
-                return False
-            asked += 1
-        elif not _look_clause(c):
-            return False
-    return asked > 0
+    """The whole sentence only asks whether something was recorded, or says it was not: the grammar above, end to end."""
+    return bool(form_tokens(sentence)) and _LOOKUP_RE.fullmatch(_lookup_tokens(sentence)) is not None
 
 
 def lookup_answered(sentence: str, raw: str) -> bool:
@@ -881,16 +844,14 @@ def lookup_answered(sentence: str, raw: str) -> bool:
     "there it is"), is at most four words with an item in them ("I found it"), ends on its
     auxiliary ("I certainly did"), or is one or two words ("Found.").
     Not a question, an offer, a negated clause ("it wasn't"), or a lookup of its own."""
-    if offer_sentence(raw):
+    if offer_sentence(raw) or lookup_frame(sentence):
         return False
     for c in _LOOKUP_SPLIT.split(norm(sentence)):
         words = re.findall(r"[a-z0-9']+", c)
-        if not c.strip(" .!") or c.rstrip().endswith("?") or _look_clause(c):
+        if not c.strip(" .!") or c.rstrip().endswith("?") or _LOOK_RE.fullmatch(_lookup_tokens(c.rstrip(" .!"))):
             continue
         if form_tokens(c):
-            if not _lookup_clause(c):
-                return True
-            continue
+            return True
         no = [i for i, w in enumerate(words) if w in ("not", "never", "nothing", "none") or w.endswith("n't")]
         if no and not set(words[no[-1] + 1:]) & (BE_FORMS | {"did", "has"}):          # "don't worry it was" is no denial
             continue
@@ -963,16 +924,6 @@ OFFER_FRAME_SEQS = (("i", "can"), ("i", "could"), ("we", "can"), ("we", "could")
 OFFER_ADVERBS = ("certainly", "definitely", "gladly", "happily", "absolutely", "easily", "quickly")
 OFFER_HELPER_VERBS = ("draft", "find", "check", "plan", "create", "prepare", "organise", "organize", "start", "sort")
 OFFER_PRONOUNS = ("it", "that", "this", "them", "one", "something")
-OFFER_DETS = ("a", "an", "the", "your", "my", "our")
-#: the offer grammar's OWN surface vocabulary: literal token sequences only (the fixed names main's SURFACES table
-#: knows); a surface may carry no modifier or one from OFFER_SURFACE_MODIFIERS, nothing else
-OFFER_SURFACES = (("list",), ("lists",), ("shopping", "list"), ("grocery", "list"), ("groceries", "list"),
-                  ("to", "do", "list"), ("todo", "list"), ("packing", "list"), ("household", "list"),
-                  ("family", "list"), ("calendar",), ("calendars",), ("reminder",), ("reminders",), ("alarm",),
-                  ("alarms",), ("timer",), ("timers",), ("note",), ("notes",), ("journal",), ("diary",),
-                  ("message",), ("messages",), ("text", "message"), ("email",), ("e", "mail"), ("sms",), ("event",),
-                  ("events",), ("appointment",), ("appointments",), ("meeting",), ("meetings",))
-OFFER_SURFACE_MODIFIERS = ("new",)
 OFFER_PREPS = ("to", "on", "in", "onto", "into", "for")
 OFFER_CONDITION_SEQS = (("if", "you'd", "like"), ("if", "you", "would", "like"), ("if", "you", "like"),
                         ("if", "you", "want"), ("if", "you", "wish"), ("if", "that", "helps"), ("if", "it", "helps"))
