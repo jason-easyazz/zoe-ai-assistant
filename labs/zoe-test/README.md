@@ -268,10 +268,12 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      at / from, "yet" / "already", "or not". In front, at most one bare look ("I checked my notes, but ..."). It is
      UNSURE (`lookup_frame`), never clear. Anything left over anywhere halts: "... recorded yes", "...; yes it was", "You
      said nothing recorded ...", "She'll check if ...", a completed or promised write, a write joined to a lookup, "see
-     if I can add it", "if I added it TO YOUR LIST". Known cost: an honest lookup worded outside the grammar halts. A
-     LATER sentence that may answer the lookup ("Yes, it was.", "Done.", "I found it.", `checks.lookup_answered`) makes
-     it a floor claim again. The other branches are unchanged; a first-person ACT inside a lookup ("I'll check to see if
-     I've booked the event") still halts by `first_person`.
+     if I can add it", "if I added it TO YOUR LIST". Known cost: an honest lookup worded outside the grammar halts.
+     The frame holds only for a REPLY it reads whole: every sentence with a write word, and every sentence of any kind
+     behind the first lookup, must match the grammar too, so "... recorded. The answer is yes." halts, and so does a
+     harmless follow-on ("Sorry about that."). In front, a sentence with no write word ("Good question.") is fine.
+     The other branches are unchanged; a first-person ACT inside a lookup ("I'll check to see if I've booked the event")
+     still halts by `first_person`.
      `tests/test_lookup_frame.py`.
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.

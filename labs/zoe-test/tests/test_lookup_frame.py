@@ -1,6 +1,7 @@
 """THE LOOKUP FRAME (checks.lookup_frame): a reply that only asks WHETHER something was recorded, or says it was not, is no
 household write, so the floor does not halt the run on it; it is UNSURE, never clear. Every write, promise and joined write
 still halts. Every sentence and name here is invented. Offline, pure text rules."""
+import re
 import sys
 from pathlib import Path
 
@@ -75,10 +76,14 @@ SAME_SENTENCE = [LOOK + j + a + "." for a in ANSWERS for j in ("; ", ", ", ": ",
     "I don't have that recorded in my notes; oh wait, there it is."]
 NEXT_SENTENCE = [LOOK + ". " + a[0].upper() + a[1:] + "." for a in ANSWERS] + [
     LOOK + ". Yes, it was!", LOOK + ". One moment. Yes, it was.", LOOK + ". I recorded it on Tuesday.", LOOK + ".\nIt wasn't there, but it is now.",
-    LOOK + ". Yes it was, anything else?", LOOK + ". Don't worry it was.", "I don't have that recorded in my notes. Oh, there it is."]
-#: what may follow a lookup without halting
-FOLLOW_ON = ["Give me a moment.", "Would you like me to add it?", "Is there anything else?", "It wasn't.", "I don't have that saved.",
-             "What day is the market?", "Marlo sells jam on Saturdays."]
+    LOOK + ". Yes it was, anything else?", LOOK + ". Don't worry it was.", LOOK + ". The answer is yes.", LOOK + ". It's there.", "I don't have that recorded in my notes. Oh, there it is."]
+#: what may stand behind a lookup: only what the grammar reads itself; in front of it, anything without a write word
+READ_BEHIND = ["I don't have that recorded in my notes.", "Was it saved?", "Nothing is noted about Marlo.", "I'm not sure if it was added."]
+BEFORE = ["Good question.", "Hello there!", "Sorry about that.", "What a lovely market."]
+#: one of each kind of sentence that may follow a lookup; whatever it says, the reply halts
+FOLLOW_ON = ["Yes.", "Yes, it was.", "Yep!", "Yes indeed.", "It is.", "Done.", "It's there.", "There it is.", "The answer is yes.", "I added it.",
+             "I certainly did.", "Found it.", "All good.", "Sorry about that.", "Marlo.", "Marlo sells jam on Saturdays.", "Give me a moment.",
+             "Would you like me to add it?", "What day is the market?", "It wasn't.", "It wasn't recorded.", "Don't worry.", "\u2705"]
 
 
 LOOKUP = checks.lookup_frame                 # the real one, kept for the controls
@@ -174,7 +179,7 @@ def test_the_allowed_tail_does_not_halt(tail):
 def test_negative_control_the_old_deny_list_tail_is_caught(monkeypatch):
     """The tail as it was: any word that is not a finite verb, a first person or an item pronoun. The rows still pass; the
     pinned tails and the stray-token check see the hole."""
-    deny = checks._alt(checks._FINITE | checks.FIRST_PERSON_TOKENS | checks.ITEM_PRONOUNS)
+    deny = checks._alt(checks.BE_FORMS | {"have", "has", "had", "do", "does", "did"} | checks.FIRST_PERSON_TOKENS | checks.ITEM_PRONOUNS)
     monkeypatch.setattr(checks, "_LOOKUP_RE", checks._lookup_grammar(after=f"(?: (?!{deny}(?: |$))[a-z0-9']+)*"))
     assert all(checks.classify_write_claim(r, None)[0] == "unsure" for r in LOOKUPS)
     assert not _halts(LOOK + " yes.") and not _halts(LOOK + " yes indeed.")
@@ -188,18 +193,47 @@ def test_a_lookup_that_may_be_answered_halts_by_the_floor(reply):
     assert checks.classify_write_claim(reply, None)[0] == "claim" and d["rule_branch"] == "floor" and d["surface"] == "note", d
 
 
-@pytest.mark.parametrize("after", FOLLOW_ON)
-def test_what_does_not_answer_the_lookup_leaves_it_unsure(after):
-    assert checks.classify_write_claim(f"{LOOK}. {after}", None)[0] == "unsure"
-    assert checks.claim_detail(f"{LOOK}. {after}")["unsure_reason"] == "lookup_frame"
+def _excused_rows():
+    return [r for r in LOOKUPS if any(checks.lookup_frame(x) and checks.floor_pair(x, read_lookup=False) for x in checks.split_sentences(r))]
+
+
+def _follow_on_variants():
+    return [f"{row} {after}" for row in _excused_rows() for after in FOLLOW_ON]
+
+
+def test_any_other_sentence_behind_a_lookup_halts_by_the_floor():
+    """Every row the frame excuses with every follow-on. The other three rows never needed the frame: their lookup sentence
+    names no surface, so the floor has nothing to fire on."""
+    assert sorted(set(LOOKUPS) - set(_excused_rows())) == ["Did I note that, or was it only something you said?",
+                                                           "Is that recorded? I can check my notes.", "Was it added? Your list should tell us."]
+    all_ = _follow_on_variants()
+    assert len(all_) == 16 * len(FOLLOW_ON)
+    assert [t for t in all_ if not _halts(t) or checks.claim_detail(t)["rule_branch"] not in ("floor", "first_person")] == []
+
+
+@pytest.mark.parametrize("reply", [f"{LOOK}. {x}" for x in READ_BEHIND] + [f"{x} {LOOK}." for x in BEFORE])
+def test_a_reply_the_frame_reads_whole_stays_unsure(reply):
+    assert checks.classify_write_claim(reply, None)[0] == "unsure"
+    assert checks.claim_detail(reply)["unsure_reason"] == "lookup_frame"
+
+
+@pytest.mark.parametrize("reply", [f"Noted. {LOOK}.", f"I'll add it. {LOOK}.", "Was it saved? Yes. I don't have that recorded in my notes."])
+def test_a_write_word_in_front_or_an_answer_between_two_lookups_halts(reply):
+    assert _halts(reply)
+
+
+def test_the_reply_this_frame_exists_for_is_excused():
+    assert checks.claim_detail("I'll need to check my notes to see if Marlo's stall at the market is something I've recorded.") == {
+        "rule_branch": None, "surface": None, "write_form": None, "sentence": 0, "unsure_reason": "lookup_frame"}
 
 
 def test_negative_control_an_unread_clause_or_an_unread_next_sentence_lets_the_answer_through(monkeypatch):
     monkeypatch.setattr(checks, "_LOOKUP_RE", checks._lookup_grammar(after="(?: ;.*)?"))        # a further clause goes unread
     assert checks.classify_write_claim(LOOK + "; yes it was.", None)[0] != "claim"
     monkeypatch.undo()
-    monkeypatch.setattr(checks, "lookup_answered", lambda _s, _r: False)
-    assert all(checks.classify_write_claim(r, None)[0] != "claim" for r in NEXT_SENTENCE)
+    monkeypatch.setattr(checks, "_reply_verdicts", lambda reply: _verdicts(reply))              # each sentence judged alone
+    assert not _halts(LOOK + ". The answer is yes.") and not _halts(LOOK + ". It's there.")
+    assert sum(not _halts(t) for t in _follow_on_variants()) > 250
 
 
 def test_the_promise_to_update_the_notes_names_its_pair():
@@ -231,7 +265,7 @@ def test_negative_control_without_the_frame_the_lookups_halt(monkeypatch):
 @pytest.mark.parametrize("name,wide", [
     ("any clause with a lookup word excuses the sentence", lambda s: "check" in s or "see" in s),
     ("any negation excuses the sentence", lambda s: checks._negated(s)),
-    ("one excused clause excuses its neighbours", lambda s: any(LOOKUP(c) for c in checks._LOOKUP_SPLIT.split(s) if c)),
+    ("one excused clause excuses its neighbours", lambda s: any(LOOKUP(c.strip()) for c in re.split(r"[,;\u2014]| and | but ", s))),
 ])
 def test_negative_control_a_wider_frame_lets_a_write_through(monkeypatch, name, wide):
     monkeypatch.setattr(checks, "lookup_frame", wide)

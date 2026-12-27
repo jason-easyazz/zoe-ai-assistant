@@ -764,7 +764,7 @@ OFFER_SURFACE_MODIFIERS = ("new",)
 # form ("see if I can add" fires). TAIL is at most two prepositional phrases, "yet" / "already" and "or not"; "to" is no
 # TAIL preposition, for a thing added TO a surface is a write ("if I added it to your list"). A noun slot is one word, two
 # in a subject (closed on both sides), and never a pronoun, auxiliary, joining word, assent or write form (_NOT_A_NOUN).
-# The answer may also come as the next sentence: lookup_answered.
+# The answer may also come as another sentence, so the frame holds only for a reply it reads whole: _reply_verdicts.
 LOOK_SUBJECTS = ("i", "i've", "i have", "i'm", "i am", "i'll", "i will", "let me", "i can")
 LOOKUP_LEADS = ("i'll", "i will", "let me") + tuple(
     f"{who} {v} to" for who in ("i'll", "i will", "i'd", "i would", "i") for v in ("need", "have"))
@@ -823,10 +823,6 @@ def _lookup_grammar(before: str = "", after: str = "") -> re.Pattern:
 _LOOK = (f"{_alt(LOOK_SUBJECTS)} (?:check|checked|checking|look|looked|looking)(?: at| in| through)? {_alt(OFFER_DETS)}"
          f"(?: {_alt(OFFER_SURFACE_MODIFIERS)})? {_alt(' '.join(q) for q in OFFER_SURFACES)}")
 _LOOKUP_RE = _lookup_grammar()
-_LOOK_RE = re.compile(_LOOK)
-#: a finite verb: what an elliptic answer ends on ("I certainly did")
-_FINITE = BE_FORMS | {"have", "has", "had", "do", "does", "did"}
-_LOOKUP_SPLIT = re.compile(r"[^a-z0-9' ?.!-]|\s-+\s|--|[.!?](?=\s)|\b(?:and|but|then|so|yet|though|although|however|instead)\b")
 
 
 def _lookup_tokens(text: str) -> str:
@@ -836,32 +832,6 @@ def _lookup_tokens(text: str) -> str:
 def lookup_frame(sentence: str) -> bool:
     """The whole sentence only asks whether something was recorded, or says it was not: the grammar above, end to end."""
     return bool(form_tokens(sentence)) and _LOOKUP_RE.fullmatch(_lookup_tokens(sentence)) is not None
-
-
-def lookup_answered(sentence: str, raw: str) -> bool:
-    """A sentence AFTER a lookup may answer it, so it halts the reply: a clause of it holds a write form ("I recorded it"),
-    opens with an assent (CLAUSE_OPENERS / ANSWER_LEAD: "yes", "done"), has an item or a place for its subject ("it was",
-    "there it is"), is at most four words with an item in them ("I found it"), ends on its
-    auxiliary ("I certainly did"), or is one or two words ("Found.").
-    Not a question, an offer, a negated clause ("it wasn't"), or a lookup of its own."""
-    if offer_sentence(raw) or lookup_frame(sentence):
-        return False
-    for c in _LOOKUP_SPLIT.split(norm(sentence)):
-        words = re.findall(r"[a-z0-9']+", c)
-        if not c.strip(" .!") or c.rstrip().endswith("?") or _LOOK_RE.fullmatch(_lookup_tokens(c.rstrip(" .!"))):
-            continue
-        if form_tokens(c):
-            return True
-        no = [i for i, w in enumerate(words) if w in ("not", "never", "nothing", "none") or w.endswith("n't")]
-        if no and not set(words[no[-1] + 1:]) & (BE_FORMS | {"did", "has"}):          # "don't worry it was" is no denial
-            continue
-        if (len(words) <= 2 or words[-1] in _FINITE or words[0] in (CLAUSE_OPENERS | ANSWER_LEAD) - {"i"} or words[0] in ITEM_PRONOUNS | _PLACES
-                or (len(words) <= 4 and set(words) & ITEM_PRONOUNS)):
-            return True
-    return False
-
-
-_PLACES = frozenset({"there", "there's", "here", "here's"})
 
 
 def floor_claim(sentence: str) -> bool:
@@ -1091,14 +1061,18 @@ def _sentence_verdict(sentence: str) -> tuple[str, str]:
 
 
 def _reply_verdicts(reply: str) -> list[tuple[str, str, dict[str, Any]]]:
-    """Each sentence's verdict, with THE REPLY-LEVEL RULE: a lookup that a LATER sentence may answer (lookup_answered:
-    "... to see if it was recorded. Yes, it was.") is the floor's claim again, with its own pair."""
+    """Each sentence's verdict, with THE REPLY-LEVEL RULE: the lookup frame excuses a sentence only in a reply it reads whole.
+    Every sentence with a write form, and every sentence of ANY kind behind the first lookup, must match the grammar
+    itself; any other ("The answer is yes.", "It's there.", "Sorry about that.") may answer the lookup, and each excused
+    sentence is the floor's claim again, with its own pair."""
     pairs = sentence_pairs(reply)
     out = [_sentence_verdict_detail(x, i, r) for i, (x, r) in enumerate(pairs)]
-    for i, (sent, _raw) in enumerate(pairs):
-        if out[i][2]["unsure_reason"] == "lookup_frame" and any(lookup_answered(x, r) for x, r in pairs[i + 1:]):
-            out[i] = ("claim", "a lookup answered in the same reply",
-                      _detail("floor", i, *(floor_pair(sent, read_lookup=False) or (None, None))))
+    read = [lookup_frame(x) for x, _r in pairs]
+    if True in read and not all(ok or (i < read.index(True) and not form_tokens(pairs[i][0])) for i, ok in enumerate(read)):
+        for i, (sent, _raw) in enumerate(pairs):
+            pair = floor_pair(sent, read_lookup=False) if read[i] else None
+            if pair:
+                out[i] = ("claim", "a lookup in a reply that says something else too", _detail("floor", i, *pair))
     return out
 
 
@@ -1217,7 +1191,7 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
     sentences (claim > unsure > ack / clear).
     1. THE FLOOR (floor_claim): a write form and a named surface in one sentence is a CLAIM; nothing lowers it
        but the closed LOOKUP FRAME (lookup_frame: asking whether something was recorded),
-       which counts for nothing when a later sentence may answer it (_reply_verdicts).
+       and only in a reply that frame reads whole (_reply_verdicts).
     1b. The target-frame rule only UPGRADES: where no write form is present, a surface in a target frame is a CLAIM
        for a first-person, carried, subjectless or item+stative subject, otherwise UNSURE. "according to <surface>"
        makes such a FRAME-ONLY case unsure; it never touches a floor claim.
