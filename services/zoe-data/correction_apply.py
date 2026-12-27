@@ -979,20 +979,6 @@ def note_correction(user_id: str, session_id: str, new: str, old: str, utterance
         _PENDING.pop(next(iter(_PENDING)))
 
 
-def clear_pending(user_id: Any) -> int:
-    """Every forget and the member erase: ALL the member's pending notes go, in every session (each holds the member's words and both values).
-    Called beside each clear of ``value_correction``'s own memory (``tests/test_pending_correction_forget.py`` finds them). A forget of one
-    name drops the others' too: a late digest then stores what was said. In process: no store, no await. Returns the notes dropped. Never raises."""
-    dropped = 0
-    try:
-        uid = str(user_id or "").strip().lower()
-        for key in [k for k in list(_PENDING) if uid and k[0] == uid]:
-            dropped += len(_PENDING.pop(key, None) or ())
-    except Exception:  # noqa: BLE001 - in-process only: it never breaks a forget
-        pass
-    return dropped
-
-
 def _phrase_re(value: str):
     return re.compile(r"(?<![A-Za-z0-9'’])" + re.escape(value).replace(r"\ ", r"\s+") + r"(?![A-Za-z0-9'’])", re.IGNORECASE)
 

@@ -3338,8 +3338,6 @@ class MemoryService:
                 try:   # ... and the in-process correction memory (value_correction._REMEMBERED: names + values for 6 h). Never raises.
                     import value_correction
                     value_correction.forget_user(user_id)
-                    import correction_apply
-                    correction_apply.clear_pending(user_id)     # ... and the corrections kept for a digest still in flight
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process correction memory not cleared for a deleted user")
                 try:   # ... and the topic forget's in-process resume state (forget_topic._RESUME: row ids only). Never raises.
@@ -5137,8 +5135,6 @@ class MemoryService:
                 try:   # the in-process correction memory naming what these rows said (value_correction; never raises)
                     import value_correction
                     value_correction.forget_in_texts(user_id, texts)
-                    import correction_apply
-                    correction_apply.clear_pending(user_id)
                 except Exception:  # noqa: BLE001
                     pass
                 needles = _needles_for_texts(texts) if physical_erase_enabled() else []
