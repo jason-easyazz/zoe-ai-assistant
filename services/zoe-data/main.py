@@ -835,6 +835,13 @@ async def _run_memory_capture_startup_probe() -> None:
                 svc._run_sync(lambda: run_self_recall_check(svc._collection())),
                 timeout=15.0,
             )
+            # Old rows recall fine while every NEW write is dropped (2026-12-27): ask whether the write queue is behind.
+            from memory_residue import sequence_behind
+
+            behind = await asyncio.wait_for(svc._run_sync(lambda: sequence_behind(svc._data_dir)), timeout=15.0)
+            if behind:
+                recall = {"status": "degraded", "detail": f"new memory writes are being DROPPED: the write queue is {behind} behind what is "
+                                                          "applied; POST /api/memories/maintenance/scrub-residue repairs it"}
         except Exception as _recall_exc:
             recall = {"status": "degraded",
                       "detail": f"self-recall check did not complete: {_recall_exc}"}

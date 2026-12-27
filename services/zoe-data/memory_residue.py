@@ -251,6 +251,22 @@ def restore_queue_sequence(con: sqlite3.Connection) -> int:
     return 1
 
 
+def sequence_behind(palace: str | os.PathLike[str]) -> int:
+    """How far the write queue's newest ``seq_id`` is BELOW what a segment already applied: 0 is healthy, anything else means Chroma
+    drops new writes without an error (see :func:`purge_queue`). Read-only; 0 when there is no store yet."""
+    path = Path(os.path.expanduser(str(palace))) / _SQLITE_NAME
+    if not path.is_file():
+        return 0
+    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
+        if not (_table_exists(con, "embeddings_queue") and _table_exists(con, "max_seq_id")):
+            return 0
+        applied = max((_seq(r[0]) for r in con.execute("SELECT m.seq_id FROM max_seq_id m JOIN segments s ON s.id = m.segment_id")), default=0)
+        return max(0, applied - int(con.execute("SELECT COALESCE(MAX(seq_id), 0) FROM embeddings_queue").fetchone()[0]))
+    finally:
+        con.close()
+
+
 def blank_deleted_queue_text(con: sqlite3.Connection) -> int:
     """Blank the text-bearing ``metadata`` of every non-DELETE ``embeddings_queue`` record whose id has a
     LATER DELETE record in the same topic.

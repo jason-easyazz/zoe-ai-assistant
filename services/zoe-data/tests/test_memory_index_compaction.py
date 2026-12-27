@@ -7,6 +7,7 @@ waits (bounded) while the gate is cleared. Everything here runs against fakes �
 """
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import auth
+import memory_residue
 import memory_service
 from memory_service import IndexCompactionError, MemoryServiceError, compact_drawers_index_sync
 
@@ -118,7 +120,7 @@ def _gate_open():
 def palace(tmp_path):
     p = tmp_path / "mempalace"
     p.mkdir()
-    (p / "chroma.sqlite3").write_bytes(b"not a real db")
+    sqlite3.connect(p / "chroma.sqlite3").executescript("CREATE TABLE placeholder (x)")   # a readable, empty store: the final check opens it
     return p
 
 
@@ -681,3 +683,74 @@ def test_compact_route_maps_failures(monkeypatch):
                                                                   "maintenance_blocked": True})))
     r = blocked.post("/api/memories/maintenance/compact-index", headers=h)
     assert r.status_code == 500 and r.json()["status"] == "blocked" and r.json()["maintenance_blocked"] is True
+
+
+# ── new writes must still be accepted after the scrub (2026-12-27) ────────────────────────────────
+
+def _queue_store(palace, *, queue, applied):
+    """The three Chroma tables the sequence rule reads: ``queue`` = (seq, collection, metadata) records, ``applied`` = {collection: seq}."""
+    con = sqlite3.connect(palace / "chroma.sqlite3")
+    con.executescript("CREATE TABLE collections (id TEXT); CREATE TABLE segments (id TEXT, collection TEXT);"
+                      "CREATE TABLE max_seq_id (segment_id TEXT PRIMARY KEY, seq_id INTEGER);"
+                      "CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+                      " operation INTEGER NOT NULL, topic TEXT NOT NULL, id TEXT NOT NULL, vector BLOB, encoding TEXT, metadata TEXT);")
+    for cid, seq in applied.items():
+        con.execute("INSERT INTO collections VALUES (?)", (cid,))
+        con.execute("INSERT INTO segments VALUES (?, ?)", (f"s-{cid}", cid))
+        con.execute("INSERT INTO max_seq_id VALUES (?, ?)", (f"s-{cid}", seq))
+    for seq, cid, meta in queue:
+        con.execute("INSERT INTO embeddings_queue (seq_id, operation, topic, id, metadata) VALUES (?, 0, ?, 'x', ?)",
+                    (seq, f"persistent://default/default/{cid}", meta))
+    con.commit()
+    return con
+
+
+def test_the_purge_keeps_the_newest_record_without_its_text(palace):
+    con = _queue_store(palace, queue=[(5, "audit", "a"), (8, "drawers", "old text"), (9, "drawers", "newest text")], applied={"audit": 5, "drawers": 9})
+    assert memory_residue.purge_queue(con) == 1
+    con.commit()
+    assert con.execute("SELECT seq_id, metadata FROM embeddings_queue ORDER BY seq_id").fetchall() == [(5, "{}"), (9, "{}")]
+    assert memory_residue.sequence_behind(palace) == 0
+
+
+def test_the_purge_leaves_a_record_that_is_not_applied_yet(palace):
+    con = _queue_store(palace, queue=[(9, "drawers", "applied"), (10, "drawers", "still to apply")], applied={"drawers": 9})
+    memory_residue.purge_queue(con)
+    assert con.execute("SELECT seq_id, metadata FROM embeddings_queue ORDER BY seq_id").fetchall() == [(9, "{}"), (10, "still to apply")]
+
+
+def test_a_sequence_that_fell_behind_is_seen_and_repaired_once(palace):
+    con = _queue_store(palace, queue=[(5, "audit", "a")], applied={"audit": 5, "drawers": 900})
+    assert memory_residue.sequence_behind(palace) == 895
+    assert memory_residue.restore_queue_sequence(con) == 1
+    con.commit()
+    before = con.execute("SELECT * FROM embeddings_queue ORDER BY seq_id").fetchall()
+    assert memory_residue.sequence_behind(palace) == 0 and [r[0] for r in before] == [5, 900]
+    assert memory_residue.restore_queue_sequence(con) == 0                            # the second run does nothing
+    assert con.execute("SELECT * FROM embeddings_queue ORDER BY seq_id").fetchall() == before
+
+
+def test_no_store_yet_is_not_behind(tmp_path):
+    assert memory_residue.sequence_behind(tmp_path) == 0
+    assert not (tmp_path / "chroma.sqlite3").exists()
+
+
+@pytest.mark.parametrize("answer", [700, RuntimeError("cannot read")])
+def test_a_compaction_that_leaves_writes_dropped_is_a_loud_failure(palace, tmp_path, monkeypatch, caplog, answer):
+    def check(_dir):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(memory_residue, "sequence_behind", check)
+    client = _FakeClient(_live(20))
+    with pytest.raises(IndexCompactionError) as err:
+        _compact(palace, client, tmp_path)
+    assert err.value.report["status"] == "unverified" and not err.value.report.get("ok")
+    assert "MEMORY_INDEX_COMPACT ok=false failed status=unverified" in caplog.text
+    assert client.cols["mempalace_drawers"].count() == 20 and memory_service._MAINTENANCE_OPEN.is_set()     # rows intact, reads serve
+
+
+def test_control_a_healthy_store_compacts_and_says_so(palace, tmp_path):
+    report = _compact(palace, _FakeClient(_live(20)), tmp_path)
+    assert report["ok"] is True and report["status"] == "ok" and report["sequence_behind"] == 0
