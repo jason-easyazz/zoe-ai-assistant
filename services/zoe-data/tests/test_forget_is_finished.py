@@ -17,8 +17,11 @@ import pytest
 import expert_dispatch
 import fast_tiers
 import intent_router
+import memories_voice as mv
 import memory_provenance as mp
 import memory_service
+import memory_space
+import provenance_answers
 import struggle_detector
 import turn_forget
 from lane_parity_rig import Rig
@@ -146,6 +149,123 @@ def test_a_retraction_the_route_never_had_is_still_honoured_by_the_hook(home, mo
     assert ran == [home.rig.user]
     asyncio.run(REAL["chat"](home.rig.user, "s", RAW, "Done.", forget_claimed=True))
     assert len(ran) == 1
+
+
+# ── the note the member tapped ("That's wrong" on the memories card): an exact id, the route's own to forget ─────
+
+@pytest.fixture
+def tapped(home, monkeypatch):
+    """``tapped(row)`` arms the REAL tap for the member of the voice lane. Every role lookup says no and is counted: the forget of one's own
+    note asks none. ``role``: who the member is for the row lock."""
+    import manner_block
+    import voice_session
+
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    mv.reset()
+    who = {"role": "user", "asked": 0}
+
+    async def denied(*_a, **_k):
+        who["asked"] += 1
+        return "child" if who["role"] == "child" else "denied"
+
+    async def adult(*_a, **_k):
+        return who["role"] != "child"
+
+    monkeypatch.setattr(mv, "review_verdict", denied)
+    monkeypatch.setattr(manner_block, "_account_is_adult", adult)
+    monkeypatch.setattr(voice_session, "active_member", lambda _panel: home.rig.user)
+    _notes(home)
+    home.who = who
+    home.tap = lambda row, text="User's neighbour Orla bakes bread", member=None: mv.tap(home.rig.panel, member or home.rig.user, row, text)
+    yield home
+    mv.reset()
+
+
+@pytest.mark.parametrize("role", ["user", "child"])
+@pytest.mark.parametrize("text", ["forget that", RAW, "could you forget that?", "forget that note", "forget it", "delete that"])
+def test_a_member_forgets_the_note_they_tapped_whatever_their_role(tapped, role, text):
+    tapped.who["role"] = role
+    tapped.tap("note")
+    out = tapped.say("voice", text)
+    assert out.reply.startswith("Done - I've forgotten") and not out.brain_reached, out
+    assert _gone(tapped) == {"note"} and tapped.hooked == [True] and tapped.mined == [] and tapped.who["asked"] == 0
+
+
+def test_control_the_role_still_decides_a_correction(tapped):
+    tapped.tap("note")
+    assert tapped.say("voice", "it's cakes").reply == mv.NO_REVIEW_REPLY
+    assert tapped.who["asked"] == 1 and _gone(tapped) == set() and tapped.hooked == [False]
+
+
+def test_a_tapped_note_someone_else_added_stays(tapped):
+    """A grown-up's note about a child, and a row that is another member's: neither goes, neither is called done, nothing else goes instead."""
+    tapped.who["role"] = "child"
+    _seed(tapped.svc, "curated", "User's swimming is on Friday", owner=tapped.rig.user, dist=FAR, origin=memory_space.CURATED_ORIGIN)
+    _seed(tapped.svc, "theirs", "User's rowing is on Monday", owner="demo_forget_other", dist=FAR)
+    for row, said in (("curated", mv.CURATED_REPLY), ("theirs", provenance_answers.FORGET_GONE_REPLY)):
+        tapped.tap(row)
+        assert tapped.say("voice", RAW).reply == said
+        assert _status(tapped.svc, row) == "approved" and _gone(tapped) == set()
+    assert tapped.hooked == [True, True] and tapped.mined == []
+
+
+def test_another_members_tap_is_not_the_speakers(tapped):
+    tapped.tap("note", member="demo_forget_other")
+    tapped.say("voice", "forget that")
+    assert _status(tapped.svc, "note") == "approved"
+
+
+def test_a_tapped_forget_that_stopped_half_way_keeps_its_note_for_the_repeat(tapped, monkeypatch):
+    real = memory_space.forget_row
+
+    async def down(*_a, **_k):
+        raise RuntimeError("store hiccup")
+
+    monkeypatch.setattr(memory_space, "forget_row", down)
+    tapped.tap("note")
+    assert tapped.say("voice", "forget that").reply == provenance_answers.STORE_DOWN_REPLY and _gone(tapped) == set()
+    monkeypatch.setattr(memory_space, "forget_row", real)
+    assert tapped.say("voice", "forget that").reply.startswith("Done") and _gone(tapped) == {"note"}
+    assert tapped.hooked == [True, True]
+
+
+@pytest.mark.parametrize("text", ["delete that", "erase that"])
+@pytest.mark.parametrize("lane", LANES)
+def test_a_named_note_deleted_in_words_the_route_does_not_claim_is_finished_too(home, lane, text):
+    """"delete that" is no claim of the route's, but the note's own forget answered it: the hook took the turn before as well."""
+    _notes(home)
+    mp.mark_explained(home.rig.user, "note", text="User's neighbour Orla bakes bread")
+    home.say(lane, text)
+    assert home.hooked == [True] and _gone(home) == {"note"}
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_a_worded_forget_the_route_does_not_claim_asks_no_role_and_is_finished(tapped, lane):
+    """"forget that I like jazz" is the notes tier's own wording."""
+    tapped.who["role"] = "child"
+    _seed(tapped.svc, "jazz", "I like jazz", owner=tapped.rig.user, dist=NEAR)
+    reply = tapped.say(lane, "forget that I like jazz").reply
+    assert reply.startswith("Done") and _status(tapped.svc, "jazz") != "approved" and _gone(tapped) == set(), reply
+    assert tapped.hooked == [True] and tapped.mined == [] and tapped.who["asked"] == 0
+
+
+def test_nothing_but_the_forget_handlers_sets_the_mark():
+    """STRUCTURE: the route's own answer, and the tier that answers a forget of a named or tapped note."""
+    root = pathlib.Path(fast_tiers.__file__).parent
+    sets = []
+    for path in sorted([*root.glob("*.py"), *root.glob("routers/*.py")]):
+        src = path.read_text()
+        if "forget_claimed" not in src:
+            continue
+        for fn in ast.walk(ast.parse(src)):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign) and any(getattr(t, "attr", "") == "forget_claimed" for t in n.targets):
+                    sets.append((path.name, fn.name))
+                if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "DispatchResult" and "forget_claimed" in {k.arg for k in n.keywords}:
+                    sets.append((path.name, fn.name))
+    assert sorted(sets) == [("fast_tiers.py", "_provenance_tier"), ("fast_tiers.py", "_provenance_tier"), ("forget_route.py", "answer")]
 
 
 def test_a_named_guests_claimed_forget_is_not_kept_for_them_either(monkeypatch):

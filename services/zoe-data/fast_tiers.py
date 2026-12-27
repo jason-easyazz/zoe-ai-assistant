@@ -1009,12 +1009,11 @@ async def _forget_turn(text: str, claim, user_id: str, session_id: str, kwargs: 
     if profile_for(channel).get("forget_after_scope") and kwargs.get("phase") != "forget":
         return None
     res = await _provenance_tier(text, user_id, session_id, kwargs, forget=claim)
-    if res is not None:
-        res.forget_claimed = True      # the named note's forget is this turn's forget: the post-turn hook must not run another
     try:
         import forget_route
 
-        forget_route.end_open_questions(user_id, session_id, str(ctx.get("panel_id") or ""))
+        # an answered tap is spent already; one that is there again is a forget that stopped half way, and its repeat needs it
+        forget_route.end_open_questions(user_id, session_id, str(ctx.get("panel_id") or "") if res is None else "")
         if res is not None:
             return res
         res = await forget_route.answer(text, user_id, speaker_verified=ctx.get("speaker_verified"), lane=channel or "", claim=claim)
@@ -1093,8 +1092,12 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
 
         answered = await _mv.tier(text, uid, session_id, channel=kwargs.get("channel"), extra_ctx=kwargs.get("extra_ctx"),
                                   allow_writes=kwargs.get("allow_writes") is not False)
+        # Words that are only a forget, answered here by the forget of the row they mean: finished, whoever claimed the turn ("delete that" is
+        # no claim of the route's). The post-turn hook would take the turn before as well.
+        forgot = _pa.is_forget_it(text) or bool(_mv.fact_forget(text))
         if answered is not None:
             _mp.note_direct_reply(uid, "memories", session_id, domain="memory")
+            answered.forget_claimed = forgot
             return answered
         reply = await _pa.handle(
             text, uid, session_id, channel=kwargs.get("channel"),
@@ -1106,7 +1109,7 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
         _mp.note_direct_reply(uid, "provenance", session_id)
         import expert_dispatch as _xd
 
-        return _xd.DispatchResult(domain="memory", reply=reply, intent="provenance_answer", tier="provenance")
+        return _xd.DispatchResult(domain="memory", reply=reply, intent="provenance_answer", tier="provenance", forget_claimed=forgot)
     except Exception as exc:  # never let the tier break a turn
         logger.warning("fast_tiers provenance tier failed (non-fatal): %s", exc)
         return None

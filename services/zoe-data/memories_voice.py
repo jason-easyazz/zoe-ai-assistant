@@ -565,17 +565,15 @@ async def _tapped(tp: Tap, text: str, member: str, session_id: str, panel_id: st
             value = pa._clean_value(re.sub(rf"^(?:{pa._IT_IS}\s+)", "", t, flags=re.IGNORECASE))
         if not value:
             return None                                   # not a correction/forget: the command guard ran, no permission lookup
-    refused = await review_refusal(member)                # forget / fix are memories.review actions, asked only when requested
-    if refused:
-        return refused
-    if st is None:
-        pass
-    elif st.kind == "forget_it":
-        reply = await _forget_one(member, tp.row_id, tp.text, svc=svc)
+    if st is not None and st.kind == "forget_it":         # an exact id of the member's own: no role is asked (a person can always forget
+        reply = await _forget_one(member, tp.row_id, tp.text, svc=svc)      # their own things); a note someone else added stays, ``curated_locked``
         if reply == pa.STORE_DOWN_REPLY:
             tap(panel_id, member, tp.row_id, tp.text)  # half done: repeating "forget it" must still have its target
         return reply
-    else:
+    refused = await review_refusal(member)                # a correction is a memories.review action, asked only when requested
+    if refused:
+        return refused
+    if st is not None:
         value = st.value
     m = _ON_WHEN_RE.match(value)
     if m:
@@ -762,9 +760,6 @@ async def answer(text: str, user_id: str, session_id: str = "", *, channel: str,
             return FORGET_PRIVATE_REPLY
         if not allow_writes:
             return None                                   # a dry / speculative turn never forgets
-        refused = await review_refusal(member)
-        if refused:
-            return refused
         return await forget_fact(member, ask.value, svc=svc)
     if not on_panel:
         return None                                       # chat keeps the existing answers (provenance_answers)
