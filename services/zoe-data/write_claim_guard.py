@@ -159,6 +159,7 @@ class _Lang:
     # Targets that only a REMOVAL verb claims ("deleted Tom from your contacts", QA round 5). A contact ADD stays an untracked
     # ``other_targets`` mention; a contact DELETE has no tool at all, so its claim can never have a receipt and is always replaced.
     removal_only_targets: dict = None         # kind -> phrases
+    removal_alone_targets: dict = None        # kind -> phrases that name it only with nothing after them ("the song", "the scene")
     # A CHANGE verb ("moved", "rescheduled", "changed") claims the change kind of its target ("calendar" -> "calendar_changed"):
     # a create never vouches for a move (live 2026-12-06: "I've moved it to Friday" with no tool call and the event unchanged).
     change_kinds: dict = None
@@ -312,6 +313,8 @@ def _langs() -> tuple:
             emotional_quiet=str(lex.get("emotional_quiet") or "").strip(),
             removal_only_targets={str(k): tuple(p for p in (_phrase(x) for x in (v or [])) if p)
                                   for k, v in (lex.get("removal_only_targets") or {}).items() if not str(k).startswith("_")},
+            removal_alone_targets={str(k): tuple(p for p in (_phrase(x) for x in (v or [])) if p)
+                                  for k, v in (lex.get("removal_alone_targets") or {}).items() if not str(k).startswith("_")},
             change_kinds={str(k): str(v) for k, v in (lex.get("change_kinds") or {}).items()},
             fallback_kinds=frozenset(str(k) for k in (lex.get("fallback_kinds") or [])),
             update_change_kinds=frozenset(str(k) for k in (lex.get("update_change_kinds") or [])),
@@ -459,8 +462,7 @@ def _truth(value) -> bool:
 
 
 def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
-               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False,
-               forget_asked: bool = False, removes_elsewhere: bool = False) -> Optional[Claim]:
+               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
     kinds of ALL of them, so a receipt for one cannot vouch for another.
 
@@ -469,8 +471,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
     ``standing``: a promise with no immediacy word ("I'll remind you at 2:30") counts as an in-progress claim (``standing_allowed``
     turns it off for a turn whose user asked a describe-question, "what reminders have I got?").
     ``forget_turn``: the user asked to forget something, so a bare "I've forgotten." is a forget claim (elsewhere it is an apology:
-    "Sorry, I've forgotten"). ``removes_elsewhere``: the user asked to take something out of something that is not Zoe's
-    (``_removes_elsewhere``), so "I've removed everything about cats" is about that."""
+    "Sorry, I've forgotten")."""
     text = (sentence or "").strip()
     if not text:
         return None
@@ -560,10 +561,9 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         # A verb that names its OWN kind (remind / remember / forget) keeps it: the nouns of its CONTENT ("I'll remind you to
                         # add milk to your shopping list at 3pm", "I'll remember your appointment is on Friday") do not turn the
                         # promise into a list / calendar write that needs a different receipt.
-                        removal = p_action == "remove"
-                        kinds = _removal_kinds(toks, i, lang, breaks=frozenset(b - offset for b in breaks), promise=True,
-                                               forget_turn=forget_turn, forget_asked=forget_asked,
-                                               removes_elsewhere=removes_elsewhere) if removal else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
+                        removal = p_action == "remove" or p_kind == "forget"
+                        kinds = _removal_kinds(toks, i, lang, breaks=frozenset(b - offset for b in breaks),
+                                               forget_turn=forget_turn) if removal else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
                             else _named_kinds(padded, lang, tok)
                         if not kinds:
                             if any(_has_phrase(padded, o) for o in lang.other_targets):
@@ -582,7 +582,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                 if spec is None or promise_only:
                     continue
                 verb_kind, needs_target, state_claim, progressive, action, parts, unless_next = spec
-                removal = action == "remove"
+                removal = action == "remove" or verb_kind == "forget"
                 pre = toks[max(0, i - 4):i]
                 aux = "" if progressive else _passive_aux(pre, lang)       # "I was adding …" is no passive
                 passive = aux in lang.passive_done or aux in lang.passive_past or (state_claim and aux in lang.passive_state)
@@ -615,8 +615,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     # description; only "now" / "for you" (or a first-person subject: "I'm adding") makes it Zoe's own write.
                     continue
                 kinds = _removal_kinds(toks, i, lang, breaks=frozenset(b - offset for b in breaks), passive=not active,
-                                       promise=progressive, forget_turn=forget_turn, forget_asked=forget_asked,
-                                       removes_elsewhere=removes_elsewhere) if removal else (verb_kind,) if ((verb_kind == "forget" and not needs_target) or own) else _named_kinds(padded, lang, tok)
+                                       forget_turn=forget_turn) if removal else (verb_kind,) if own else _named_kinds(padded, lang, tok)
                 # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
                 implied = bool(progressive and implied_kind and cued)
                 if not pre and not _completion_ellipsis(toks[i + 1:], bool(set(kinds) - {UNTARGETED}) or implied, lang):
@@ -633,7 +632,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     else:
                         kinds = () if verb_kind == "any" else (verb_kind,)
                 found.append((kinds if removal else _coordinated_action_kinds(
-                    kinds, tok, action, toks, lang, forget_turn=forget_turn, forget_asked=forget_asked, removes_elsewhere=removes_elsewhere),
+                    kinds, tok, action, toks, lang, forget_turn=forget_turn),
                               progressive or _deferred(toks, i, offset, breaks, after, lang)))
                 prev_claimed = True
                 break                   # one claim per clause: its target nouns are already all in ``kinds``
@@ -703,14 +702,17 @@ def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:
     return k < len(toks) and toks[k] in lang.negated_objects
 
 
-def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), passive: bool = False, promise: bool = False,
-                   forget_turn=False, forget_asked=False, removes_elsewhere=False) -> tuple:
+def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), passive: bool = False, forget_turn=False) -> tuple:
     """THE classifier of a removal: the RECEIPT kinds the removal verb at ``toks[i]`` claims, () when it claims none of Zoe's. Every
     removal judgement calls this one and none reads the object itself. The object (or passive subject) is split on "and" / commas;
     each conjunct is read by its OWN head noun (``_conjunct_kind``) and every kind needs its own receipt. ``breaks``: the indexes in
-    ``toks`` that follow a comma. A conjunct that names no store ("the milk") takes the store of the container behind it ("... and
+    ``toks`` that follow a comma. ``forget_turn`` (the person ordered a forget) is the ONLY thing read from the person's words. "About
+    ..." belongs to its own conjunct only: "the reminder about the ferns and the milk" is two things. A conjunct that names no store ("the milk") takes the store of the container behind it ("... and
     the eggs from your list"); beside a conjunct of another kind it is a list item, the only bare thing the brain can remove, so the
-    other's receipt cannot vouch for it."""
+    other's receipt cannot vouch for it. When no conjunct claims anything of Zoe's, a bare one claims nothing either, unless a forget
+    was ordered. "Forgotten" names its own kind whatever its first object is ("I've forgotten that reminder"); what is joined to it is
+    read like any other conjunct."""
+    forgets = (lang.verbs.get(toks[i]) or (lang.promise_verbs or {}).get(toks[i]) or ("",))[0] == "forget"
     region = [(t, k in breaks) for k, t in enumerate(toks) if k > i]
     if passive:
         aux = next((k for k in range(i - 1, -1, -1) if toks[k] in lang.passive_done | lang.passive_past | lang.passive_state), i)
@@ -727,40 +729,41 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
                 continue
         parts[-1].append(t)
     copulas = lang.passive_state | lang.passive_past | lang.passive_done
-    read, more = [], ()                                    # [(kind, named by its container, determined, has a tail)], another verb's kinds
+    read, more = [], ()                                    # [(kind, named by its container, determined)], another verb's kinds
     for n, part in enumerate(parts):
         if not part:
             continue
         if n and part[0] in lang.verbs:                    # "... and added eggs to it": that verb's own claim
             action = lang.verbs[part[0]][4]
-            more = _removal_kinds(part, 0, lang, promise=promise, forget_turn=forget_turn, forget_asked=forget_asked,
-                                  removes_elsewhere=removes_elsewhere) if action == "remove" \
+            more = _removal_kinds(part, 0, lang, forget_turn=forget_turn) if _takes_away(lang.verbs[part[0]]) \
                 else _action_kinds(_named_kinds(" " + " ".join(part) + " ", lang, part[0]), action, lang)
             break
         if n and (part[0] in lang.subjects | lang.progressive_subjects | lang.second_person | {*lang.blockers, *lang.promise_blockers}
                   or part[0] in (lang.promise_verbs or {}) or set(part) & copulas):
             break                                          # a new statement, or a contrast ("not the other one")
-        kind, contained, tail = _conjunct_kind(part, toks[i], lang, forget_turn, forget_asked, removes_elsewhere)
+        kind, contained = _conjunct_kind(part, toks[i], lang, forget_turn)
         determined = part[0] in lang.determiners
-        if n and kind in (UNTARGETED, None):
+        if n and kind in (BARE, None):
             listed = joins[n] == "and" or (determined and "and" in joins[n + 1:])
-            if not listed or (read and read[-1][3]) or all(lang.is_modifier(t, by_suffix=True) or t in lang.when_words for t in part):
-                continue                                   # an aside, or more of the topic ("about Quillon AND THE WEDDING")
-        read.append((kind, contained, determined, tail))
+            if not listed or all(lang.is_modifier(t, by_suffix=True) or t in lang.when_words for t in part):
+                continue                                   # an aside (", as you asked", "and now")
+        read.append((kind, contained, determined))
     for n in range(len(read) - 2, -1, -1):
-        if read[n][0] == UNTARGETED and read[n + 1][1]:
-            read[n] = (read[n + 1][0], True, read[n][2], read[n][3])
+        if read[n][0] == BARE and read[n + 1][1]:
+            read[n] = (read[n + 1][0], True, read[n][2])
     ordered = _truth(forget_turn)
-    others = {k for k, *_ in read if k not in (UNTARGETED, None, "")}
-    out: list = []
-    for kind, _contained, determined, _tail in read:
-        if kind == UNTARGETED:
+    others = {k for k, *_ in read if k not in (BARE, None, "")} | ({"forget"} if forgets else set())
+    out: list = ["forget"] if forgets else []
+    for n, (kind, _contained, determined) in enumerate(read):
+        if forgets and (not n or kind == BARE):
+            continue                                       # the verb's own kind, already there
+        if kind == BARE:
             if others == {"forget"} and not determined:
                 kind = "forget"                            # "Quillon and everything about her"
             elif others:
                 kind = "forget" if ordered and not determined else "list_removed"
-            elif not ordered and (passive or promise):
-                kind = ""                                  # "The ban has been removed." / "I'll clear the table.": nothing of Zoe's
+            else:                                          # "I've wiped the table.": ordinary talk, unless the person ordered a forget
+                kind = UNTARGETED if ordered else ""
         elif kind is None:                                 # "it", "that": names nothing, so only a forget order says what it is
             kind = UNTARGETED if ordered and not others else ""
         if kind and kind not in out:
@@ -768,11 +771,12 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
     return tuple(out) + tuple(k for k in more if k not in out)
 
 
-def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn, forget_asked, removes_elsewhere) -> tuple:
-    """``(kind, named by its container, has a tail)`` of one removed thing, by its head noun (the words before its first preposition or
-    relative), in this order: a store's own noun -> that store only; a thing this guard does not own, a piece of text or talk, or a
-    matter settled ("cleared UP") -> "" (no store claim); the container it came out of; then Zoe's memory: "forget" when it is tied
-    to a topic or to what she held, ``UNTARGETED`` for a bare thing (any removal may be the one), None for a bare pronoun."""
+def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
+    """``(kind, named by its container)`` of one removed thing, by its head noun (the words before its first preposition or
+    relative), in this order: a store's own noun -> that store only; a piece of text or talk, or a matter settled ("cleared UP") -> ""
+    (no store claim); the container it came out of; a noun that is a store's only when it stands alone ("the song", "the scene", not
+    "the scene where they meet"); a thing this guard does not own -> ""; then Zoe's memory: "forget" when it is tied to a topic or to
+    what she held, ``UNTARGETED`` for what the person told her, ``BARE`` for a thing with no such mark, None for a pronoun."""
     if part[0] in lang.hold_words and len(part) > 1 and part[1] in lang.determiners:
         part = part[1:]
     cut = next((k for k, t in enumerate(part) if t in lang.abouts | lang.containers
@@ -782,31 +786,33 @@ def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn, forget_ask
     head, tail = part[:cut], part[cut:]
     named = _store_of(head, verb, lang)
     if named:
-        return named, False, bool(tail)
-    padded = " " + " ".join(head) + " "
-    bits = {p for k in lang.forget_turn_only_targets for p in (lang.removal_only_targets or {}).get(k, ())}
-    if set(head) & (lang.own_things | lang.settling) or any(_has_phrase(padded, o) for o in lang.other_targets):
-        return "", False, bool(tail)
+        return named, False
+    if set(head) & (lang.own_things | lang.settling):
+        return "", False
     for k, t in enumerate(tail):                           # what it was taken out of
         if t in lang.containers | {"on", "in"} or (t == "of" and k and tail[k - 1] == "out") or (t == "of" and head[-1:] == ["out"]):
             inside = tail[k + 1:]
             store = _store_of(inside, verb, lang)
             if store and not (store == "forget" and t in ("on", "in")):
-                return store, True, True
+                return store, True
             words = " " + " ".join(inside) + " "
             if t in lang.containers | {"of"} and inside and (inside[0] in lang.determiners or set(inside) & lang.own_things
                                                              or any(_has_phrase(words, o) for o in lang.other_targets)):
-                return "", False, True                     # "... from the draft"
-    if verb in lang.not_memory_verbs or (_truth(removes_elsewhere) and not _truth(forget_turn)):
-        return "", False, bool(tail)
+                return "", False                           # "... from the draft"
+    padded = " " + " ".join(head) + " "
+    alone = next((k for k, ps in (lang.removal_alone_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)), "")
+    if alone and (not tail or (tail[0] in ("in", "on", "at") and not set(tail) & lang.own_things)):    # "... in the kitchen"
+        return _action_kinds((alone,), "remove", lang)[0], False
+    if alone or verb in lang.not_memory_verbs or any(_has_phrase(padded, o) for o in lang.other_targets):
+        return "", False
     known = _tied_to_memory(part, lang)
     if known:
-        return known, False, True
-    if any(_has_phrase(padded, b) for b in bits):          # "a few details" are Zoe's only when the person asked her to forget
-        return ("forget" if _truth(forget_asked) or _truth(forget_turn) else ""), False, bool(tail)
+        return known, False
+    if any(_has_phrase(padded, b) for k in lang.forget_turn_only_targets for b in (lang.removal_only_targets or {}).get(k, ())):
+        return ("forget" if _truth(forget_turn) else ""), False          # "a few details" are Zoe's only on a forget order
     if all(t in lang.determiners | lang.pointers | lang.adverbs | lang.hold_words or lang.is_modifier(t, by_suffix=True) for t in head):
-        return None, False, bool(tail)
-    return UNTARGETED, False, bool(tail)
+        return None, False
+    return BARE, False
 
 
 def _store_of(words: list, verb: str, lang: "_Lang") -> str:
@@ -824,11 +830,13 @@ def _store_of(words: list, verb: str, lang: "_Lang") -> str:
 
 
 def _tied_to_memory(r: list, lang: "_Lang") -> str:
-    """"forget" when the object is tied to a topic ("... about Quillon", "everything on Quillon") or to what Zoe held ("all I know",
+    """"forget" when a quantifier or a noun of knowing is tied to a topic ("the information about Quillon", "everything on Quillon";
+    not "the sticker about recycling") or to what Zoe held ("all I know",
     "what I'd noted"); ``UNTARGETED`` when it is only what the person said ("everything you told me": which store held it is not
     said); "" when it is neither."""
+    held = lang.universals | lang.knowledge_nouns | {p for k in ("note", "memory") for p in lang.targets.get(k, ())}
     about = next((k for k, t in enumerate(r[:-1]) if k and (
-        (t in lang.abouts and (set(r[:k]) & lang.universals or not (r[k + 1] in lang.when_words or r[k + 1].isdigit())))
+        (t in lang.abouts and set(r[:k]) & held and (set(r[:k]) & lang.universals or not (r[k + 1] in lang.when_words or r[k + 1].isdigit())))
         or (t in ("on", "of") and (r[k - 1] in lang.knowledge_nouns | lang.universals or r[k - 1] in lang.knowing_verbs)
             and r[k + 1] not in lang.determiners | lang.pointers))), None)
     knew = any(k and t in lang.subjects | lang.progressive_subjects | {"i'd", "we'd"} and _held(r[k + 1:], lang) for k, t in enumerate(r))
@@ -846,11 +854,19 @@ def _held(said: list, lang: "_Lang") -> bool:
         said = said[1:]
     if not said or said[0] in lang.knowing_verbs:
         return bool(said)
+    if said[0] in lang.passive_past and set(said[1:2]) & lang.telling_verbs:
+        return True                                         # "what I was told"
     return said[0] in lang.holding_verbs and (len(said) < 2 or said[1] in lang.knowing_verbs | lang.abouts | {"on", "of", "for", "in"})
 
 
 #: the claim kind of a removal that names no target; what backs it is its row in ``write_receipts.BACKED_BY``
 UNTARGETED = "removed"
+#: a conjunct that names a thing and nothing else ("the milk", "Quillon"): ``_removal_kinds`` says what it means in its sentence
+BARE = "bare"
+
+
+def _takes_away(spec: tuple) -> bool:
+    return spec[4] == "remove" or spec[0] == "forget"
 
 
 def _deferred(toks: list, i: int, offset: int, breaks: frozenset, after: list, lang: "_Lang") -> bool:
@@ -877,7 +893,7 @@ def _coordinated_action_kinds(kinds: tuple, verb: str, action: str, toks: list, 
     ``_action_kinds(kinds, action)``. A joined REMOVAL is read by ``_removal_kinds`` whatever the first verb is ("I've added the
     dentist to your calendar and deleted everything about Quillon")."""
     gone = next((k for k in range(1, len(toks) - 1) if toks[k] in lang.coordinators and toks[k + 1] in lang.verbs
-                 and lang.verbs[toks[k + 1]][4] == "remove"), None)
+                 and _takes_away(lang.verbs[toks[k + 1]])), None)
     if gone is not None and verb in toks[:gone]:
         mine = _named_kinds(" " + " ".join(toks[:gone]) + " ", lang, verb) or kinds
         out = _action_kinds(mine, action, lang)
@@ -1590,19 +1606,6 @@ def _is_reclaim(claim: Claim, session_id: str, user_text: str, sentence: str) ->
     return not (len(toks) <= 4 and any(toks[0] in lang.affirmatives for lang in _langs()))
 
 
-def _names_forget_verb(user_text: str) -> bool:
-    """The person's own turn holds one of the lexicon's forget verbs ("forget about the ukulele"). Lexicon only: no import, so
-    it is safe on a cold turn. Used ONLY to let a generic noun ("the detail", "that bit") in a removal reply name a memory."""
-    toks = set(tokenize(user_text or ""))
-    if not toks:
-        return False
-    for lang in _langs():
-        words = {k for k, v in lang.verbs.items() if v[0] == "forget"} | {k for k, v in (lang.promise_verbs or {}).items() if v[0] == "forget"}
-        if toks & words:
-            return True
-    return False
-
-
 def _forget_ordered(user_text: str) -> bool:
     """The person's own turn ORDERS a forget, read from the lexicon: a forget verb nobody negated ("forget everything I told you about
     Quillon", not "don't forget the milk"), or a removal verb over what Zoe knows ("wipe everything about Quillon"). It covers the
@@ -1619,13 +1622,6 @@ def _forget_ordered(user_text: str) -> bool:
                 and not set(toks) & lang.containers and not requested_kinds(user_text):
             return True
     return False
-
-
-def _removes_elsewhere(user_text: str) -> bool:
-    """The person asked to take something out of something that is not Zoe's memory ("remove everything about cats from the draft")."""
-    toks = set(tokenize(user_text or ""))
-    return any(toks & lang.containers and any((lang.promise_verbs or {}).get(t, ("", 0, ""))[2] == "remove" for t in toks)
-               for lang in _langs()) and not requested_kinds(user_text) & {"memory", "note"}
 
 
 def _is_forget_request(user_text: str) -> bool:
@@ -1815,12 +1811,10 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         # asked only when a clause needs it, and only once warm: the check imports two modules, and before the warm-up a
         # one-shot turn judges exactly as main does (main has no bare-"forgotten" recognition)
         forget_turn = _lazy(lambda: _WARMED and (_is_forget_request(user_text) or _forget_ordered(user_text)))
-        elsewhere = _lazy(lambda: _removes_elsewhere(user_text))
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
         for i, sentence in enumerate(split_sentences(reply)):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn,
-                               forget_asked=lambda: _names_forget_verb(user_text), removes_elsewhere=elsewhere)
+            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
             if claim is None:
                 out.append(sentence)
                 continue
@@ -1895,7 +1889,6 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     emotional = _emotional(user_text)
     implied_kind = implied_kind or request_kind(user_text)
     forget_turn = _lazy(lambda: _WARMED and (_is_forget_request(user_text) or _forget_ordered(user_text)))   # (the stream is always warm by here)
-    elsewhere = _lazy(lambda: _removes_elsewhere(user_text))
     cal_turn = calendar_turn(user_text)
     hm_turn = home_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
@@ -1945,8 +1938,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         head = ""
         unit_clear = False
         first_unit = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn,
-                               forget_asked=lambda: _names_forget_verb(user_text), removes_elsewhere=elsewhere)
+        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
         if claim is None:
             return None
         if supported(claim, user_id, started, user_text=user_text):

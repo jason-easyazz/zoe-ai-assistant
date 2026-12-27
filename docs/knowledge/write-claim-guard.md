@@ -255,14 +255,15 @@ removed.
 * **A removal claim needs a `forget` receipt** (`memory_forgotten.add`, `memory_retire`). What was removed is
   read by ONE classifier, `_removal_kinds`, which every removal path calls (completed, passive, in progress, promise, after a forget
   order, joined to another verb). It splits the object on "and" / commas and reads each conjunct by its OWN head noun, in this order
-  (`_conjunct_kind`): a store's noun -> that store only ("the reminder about the ferns from my notes" -> `reminder_removed`); a thing
-  this guard does not own (`other_targets`: routine steps, scenes, songs, queues), a piece of text or of talk (`own_things`), or a
-  matter settled ("cleared that up") -> no store claim, on a forget order too; the container it came out of ("... on your calendar" ->
-  that store, "... from the draft" -> none); then Zoe's memory. Tied to a topic or to what she held ("all the information about
-  <name>", "all I know") it is a `forget`; a bare thing ("the milk", "<name>") is `removed`; a pronoun is judged on a forget order
-  only. EVERY conjunct needs its own receipt; beside another kind a bare thing is a list item, so the other's receipt cannot vouch for
-  it. After a topic, a joined bare thing is more of the topic ("everything about <name> and the wedding"). A bare thing in the passive
-  or a promise ("The ban has been removed", "I'll clear the table") is judged on a forget order only. "I've forgotten the details
+  (`_conjunct_kind`): a store's noun -> that store only ("the reminder about the ferns from my notes" -> `reminder_removed`); a piece
+  of text or of talk (`own_things`) or a matter settled ("cleared that up") -> no store claim, on a forget order too; the container it
+  came out of ("... on your calendar" -> that store, "... from the draft" -> none); "song" / "scene" standing alone -> that kind; then
+  Zoe's memory. A quantifier or noun of knowing tied to a topic, or a clause of knowing ("all the information about <name>", "all I
+  know", "what I was told"), is a `forget` on any turn. A bare thing ("the milk", "<name>") or a pronoun claims nothing in ordinary
+  talk ("I've wiped the table") and is `removed` on a forget order. EVERY conjunct needs its own receipt, and "about ..." belongs to
+  its own conjunct only: "the reminder about the ferns and the milk" is two things. Beside a store claim a bare thing is a list item,
+  so the other's receipt cannot vouch for it (a name beside a forget is part of the forget). The forget order is the only thing the
+  classifier takes from the person's words; the container is read from the reply. "Forgotten" goes through it too. "I've forgotten the details
   about <name>" with no order is Zoe failing to recall. A
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier
@@ -277,12 +278,13 @@ removed.
 * **Paths.** Every brain turn passes `brain_streaming` / `brain_oneshot`; `expert_dispatch._run_expert` (the recall expert) calls the core
   lane itself and guards its own answer. `tests/test_write_claim_truth_gaps.py` drives them and pins who may call a raw lane.
 * **What the brain can really remove:** a list item (`list_removed`) and a memory or note (`forget`); it can also switch a device off
-  (`device`). It has no tool to delete a calendar event, reminder, timer, alarm, routine, song, contact or journal entry; the code
+  (`device`). It has no tool to delete a calendar event, reminder, timer, alarm, routine or step, queue, playlist, scene, contact or journal
+  entry, so such a claim is always replaced (`routine_removed`, `music_removed`, `scene_removed` have no writer); the code
   that does those answers in its own words, which this guard does not read, and records no receipt. A new brain tool that removes
   something MUST record its `*_removed` receipt.
-* **Not covered.** A pronoun with no forget order ("I've removed it") is spoken; so is "I've removed everything about
-  <name> and the milk" on a forget alone, and "I've forgotten <x> and the reminder", which claims only the forget. The other way, "I've
-  wiped the table" or "I've removed the extra salt" (chat, not a store) is replaced: an unlisted noun is judged. False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
+* **Not covered.** A pronoun with no forget order ("I've removed it") is spoken; so is "I've removed the second step"
+  with no routine named. Fails closed: one reminder about two things ("the reminder about the ferns and the milk") needs a list removal
+  too. False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
   an acknowledgement, not a claim. A contrast inside a passive SUBJECT ("The milk, not the bread, has been added") still cancels.
 
 ## Open (see `open-problems.md`, "False write claims")
