@@ -419,3 +419,90 @@ def test_compaction_negative_control_erase_off_leaves_the_orphan_directory(real_
     # the pre-rebuild HNSW directory is still there (whether the text also is depends on page reuse: the live
     # palace kept 3 byte-hits after a compaction, a tiny test palace may overwrite them)
     assert len(memory_residue.orphan_segment_dirs(data_dir)) >= 1
+
+
+# ── the queue purge must not hand out a sequence number twice (2026-12-27: every memory write was lost after a compaction) ─────
+
+def _lands(svc, rid: str) -> bool:
+    svc._write_row(rid, f"Ordinary household sentence {rid}", {"user_id": OTHER, "status": "approved"})
+    return bool(svc._collection().get(ids=[rid])["ids"])
+
+
+def _compacted(svc, data_dir, tmp_path, n=900):          # realistic size: Chroma must persist the vector segment (300 rows is not enough)
+    svc._append_audit_sync("zoe_a", OTHER, OTHER, "ingest", None, None, "")      # an older record: what is left in the queue afterwards
+    for k in range(0, n, 100):
+        ids = [f"zoe_k{i}" for i in range(k, k + 100)]
+        svc._collection().add(ids=ids, documents=[f"Ordinary household sentence {i} about gardens" for i in ids],
+                              metadatas=[{"user_id": OTHER, "status": "approved"} for _ in ids])
+    return memory_service.compact_drawers_index_sync(data_dir, backups_dir=str(tmp_path / "bk"))
+
+
+def _fresh_client(data_dir) -> MemoryService:
+    """What a restart does: no cached client, the store opened from disk again."""
+    from chromadb.api.shared_system_client import SharedSystemClient
+
+    memory_service._AUDIT_CLIENTS.pop(os.path.realpath(data_dir))
+    SharedSystemClient.clear_system_cache()
+    return MemoryService(data_dir=data_dir)
+
+
+def _purge_like_before(con) -> int:
+    """``purge_queue`` as it was: ``<=``, so the newest record went too."""
+    n = 0
+    for (topic,) in con.execute("SELECT DISTINCT topic FROM embeddings_queue").fetchall():
+        floor = memory_residue._queue_floor(con, topic)
+        n += con.execute("DELETE FROM embeddings_queue WHERE topic = ? AND seq_id <= ?", (topic, floor)).rowcount if floor >= 0 else 0
+    return n
+
+
+def _assert_changes_land(svc, n: int):
+    assert _lands(svc, f"zoe_new{n}")
+    svc._update_row(f"zoe_k{n}", "Changed", {"user_id": OTHER, "status": "superseded"})
+    svc._delete_ids([f"zoe_k{n + 10}"])
+    assert svc._collection().get(ids=[f"zoe_k{n}", f"zoe_k{n + 10}"])["documents"] == ["Changed"]
+
+
+def test_writes_updates_and_deletes_land_after_a_compaction(real_compaction_palace):
+    svc, data_dir, tmp_path = real_compaction_palace
+    report = _compacted(svc, data_dir, tmp_path)
+    assert report["ok"] and report["rows"] == 900 and report["sequence_behind"] == 0
+    open_client = memory_service._palace_client(data_dir)
+    _assert_changes_land(svc, 0)
+    assert memory_service._palace_client(data_dir) is open_client                # that pass used the client the compaction ran on
+    fresh = _fresh_client(data_dir)                                              # only now: it closes the open client for everyone
+    assert memory_service._palace_client(data_dir) is not open_client
+    _assert_changes_land(fresh, 1)
+    assert memory_service.erase_residue_sync(data_dir)["scrub"].get("error") is None and _lands(fresh, "zoe_after_erase")
+
+
+def test_control_the_old_purge_loses_every_write_and_the_scrub_repairs_the_store(real_compaction_palace, monkeypatch):
+    svc, data_dir, tmp_path = real_compaction_palace
+    with monkeypatch.context() as m:
+        m.setattr(memory_residue, "purge_queue", _purge_like_before)
+        m.setattr(memory_residue, "restore_queue_sequence", lambda _con: 0)
+        with pytest.raises(memory_service.IndexCompactionError) as err:          # the compaction now says so itself
+            _compacted(svc, data_dir, tmp_path)
+        assert err.value.report["status"] == "unverified" and err.value.report["sequence_behind"] > 0
+        assert not _lands(svc, "zoe_lost_open")                                  # the client that is still open: no exception, and no row
+        svc._update_row("zoe_k2", "Changed", {"user_id": OTHER, "status": "superseded"})
+        svc._delete_ids(["zoe_k2"])
+        assert svc._collection().get(ids=["zoe_k2"])["documents"] == ["Ordinary household sentence zoe_k2 about gardens"]
+        svc = _fresh_client(data_dir)
+        assert not _lands(svc, "zoe_lost")                                       # a restart does not help
+        svc._delete_ids(["zoe_k3"])
+        assert svc._collection().get(ids=["zoe_k3"])["ids"] == ["zoe_k3"]        # a forget is lost the same way
+    assert memory_residue.scrub_sqlite(data_dir)["sequence_restored"] == 1       # what an operator's scrub does
+    assert _lands(svc, "zoe_back") and svc._collection().count() == 901
+    assert memory_residue.scrub_sqlite(data_dir)["sequence_restored"] == 0       # the second run restores nothing and harms nothing
+    assert _lands(svc, "zoe_back2") and svc._collection().count() == 902
+
+
+def test_the_kept_queue_record_holds_no_text(real_compaction_palace):
+    svc, data_dir, tmp_path = real_compaction_palace
+    assert _compacted(svc, data_dir, tmp_path)["ok"]
+    con = sqlite3.connect(os.path.join(data_dir, "chroma.sqlite3"))
+    try:
+        cid = con.execute("SELECT id FROM collections WHERE name = 'mempalace_drawers'").fetchone()[0]
+        assert con.execute("SELECT metadata FROM embeddings_queue WHERE topic LIKE '%/' || ?", (cid,)).fetchall() == [("{}",)]
+    finally:
+        con.close()

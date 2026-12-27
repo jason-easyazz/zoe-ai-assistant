@@ -729,7 +729,8 @@ def compact_drawers_index_sync(
     after a verified restore (count == exported); otherwise it stays closed
     (``maintenance_state()``, ``status="blocked"``) for operator recovery. Every failure is
     structured: ``report["status"]`` is ``busy`` (lock / drain), ``aborted`` (no change),
-    ``restored`` or ``blocked``. Nothing is re-embedded. Logs ``MEMORY_INDEX_COMPACT``.
+    ``restored``, ``blocked`` or ``unverified`` (rebuilt, rows intact, but new writes would be
+    dropped or that could not be checked). Nothing is re-embedded. Logs ``MEMORY_INDEX_COMPACT``.
     """
     import tarfile
 
@@ -819,6 +820,14 @@ def compact_drawers_index_sync(
             # Verified rebuild: the old collection's pages are on the SQLite freelist (every drawer's text, readable)
             # and its HNSW directory is still on disk (chroma never removes it). Erase both while the gate is shut.
             report["residue"] = _scrub_residue_in_window(data_dir)
+            # The rows are verified, but the scrub came after: prove Chroma will still ACCEPT a write (2026-12-27: it dropped them all).
+            import memory_residue
+            report["status"] = "unverified"
+            report["sequence_behind"] = memory_residue.sequence_behind(data_dir)
+            if report["sequence_behind"]:
+                raise IndexCompactionError(
+                    f"rows are intact, but new writes will be DROPPED: the write queue is {report['sequence_behind']} behind what is "
+                    "applied - POST /api/memories/maintenance/scrub-residue repairs it", report)
         except IndexCompactionError:
             raise
         except Exception as exc:  # noqa: BLE001 — outside the destructive region: structured
@@ -835,7 +844,7 @@ def compact_drawers_index_sync(
         return report
     except IndexCompactionError as exc:
         exc.report["seconds"] = round(time.monotonic() - t0, 2)
-        logger.error("MEMORY_INDEX_COMPACT failed status=%s changed=%s restored=%s error=%s",
+        logger.error("MEMORY_INDEX_COMPACT ok=false failed status=%s changed=%s restored=%s error=%s",
                      exc.report.get("status"), exc.report.get("changed"), exc.report.get("restored"), exc)
         raise
     finally:
