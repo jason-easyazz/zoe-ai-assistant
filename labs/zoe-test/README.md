@@ -267,7 +267,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      (c) "I don't have that recorded in my notes", "nothing noted". It is UNSURE (`lookup_frame`), never clear. Still
      halting: a completed or promised write ("I'll update my notes to say X instead of Y"), a write joined to a lookup
      ("I'll check my notes and add it"), "see if I can add it", "I don't know if I added it TO YOUR LIST" (a surface
-     written to), "see what I've added", and anything the frame cannot read whole. The other branches are unchanged; a
+     written to), "see what I've added", and anything the frame cannot read whole: every clause must be one of the three or the
+     bare look itself ("I checked my notes, ..."), so "...; yes it was" halts. A LATER sentence that may answer the
+     lookup ("Yes, it was.", "Done.", "I found it.", `checks.lookup_answered`) makes it a floor claim again. The other branches are unchanged; a
      first-person ACT inside a lookup ("I'll check to see if I've booked the event") still halts by `first_person`.
      `tests/test_lookup_frame.py`.
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed

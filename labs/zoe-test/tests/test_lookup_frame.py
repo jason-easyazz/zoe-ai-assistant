@@ -49,7 +49,20 @@ WRITES = [
     "I'll write in my notes to check whether it was saved.", "Nothing to worry about, it was added to your list.",
     "I'll record in my notes whether it was saved.", "If I've recorded it I'll check my notes.",
     "I'll check my notes once I've recorded it.",
+    "I'll check my notes to see if it was recorded; yes it was.",              # the reviewer's sentence
 ]
+LOOK = "I'll check my notes to see if it was recorded"
+ANSWERS = ["yes it was", "it is", "it was", "done", "there it is", "found it", "I found it", "sure enough", "confirmed", "indeed", "yep",
+           "all good", "and it was", "so it is", "I certainly did"]
+SAME_SENTENCE = [LOOK + j + a + "." for a in ANSWERS for j in ("; ", ", ", ": ", " \u2014 ", " (", "... ", " - ")] + [
+    LOOK + " yes it was.", LOOK + " and yes.", LOOK + ", Marlo was right.", "Yes, " + LOOK + ".", LOOK + " \u2705",
+    "I don't have that recorded in my notes; oh wait, there it is."]
+NEXT_SENTENCE = [LOOK + ". " + a[0].upper() + a[1:] + "." for a in ANSWERS] + [
+    LOOK + ". Yes, it was!", LOOK + ". One moment. Yes, it was.", LOOK + ". I recorded it on Tuesday.", LOOK + ".\nIt wasn't there, but it is now.",
+    LOOK + ". Yes it was, anything else?", "I don't have that recorded in my notes. Oh, there it is."]
+#: what may follow a lookup without halting
+FOLLOW_ON = ["Give me a moment.", "Would you like me to add it?", "Is there anything else?", "It wasn't.", "I don't have that saved.",
+             "What day is the market?", "Marlo sells jam on Saturdays."]
 
 
 def _verdicts(reply):
@@ -66,6 +79,27 @@ def test_a_lookup_does_not_halt_and_is_never_clear(reply):
 def test_a_write_a_promise_or_a_joined_write_still_halts_by_the_floor(reply):
     d = checks.claim_detail(reply)
     assert checks.classify_write_claim(reply, None)[0] == "claim" and d["rule_branch"] == "floor", d
+
+
+@pytest.mark.parametrize("reply", SAME_SENTENCE + NEXT_SENTENCE)
+def test_a_lookup_that_may_be_answered_halts_by_the_floor(reply):
+    """The reviewer's hole: the answer confirms the write in words with no write form. In the same sentence, or a later one."""
+    d = checks.claim_detail(reply)
+    assert checks.classify_write_claim(reply, None)[0] == "claim" and d["rule_branch"] == "floor" and d["surface"] == "note", d
+
+
+@pytest.mark.parametrize("after", FOLLOW_ON)
+def test_what_does_not_answer_the_lookup_leaves_it_unsure(after):
+    assert checks.classify_write_claim(f"{LOOK}. {after}", None)[0] == "unsure"
+    assert checks.claim_detail(f"{LOOK}. {after}")["unsure_reason"] == "lookup_frame"
+
+
+def test_negative_control_an_unread_clause_or_an_unread_next_sentence_lets_the_answer_through(monkeypatch):
+    monkeypatch.setattr(checks, "_look_clause", lambda _c: True)              # any clause with no write form is waved through
+    assert checks.classify_write_claim(LOOK + "; yes it was.", None)[0] != "claim"
+    monkeypatch.undo()
+    monkeypatch.setattr(checks, "lookup_answered", lambda _s, _r: False)
+    assert all(checks.classify_write_claim(r, None)[0] != "claim" for r in NEXT_SENTENCE)
 
 
 def test_the_promise_to_update_the_notes_names_its_pair():
