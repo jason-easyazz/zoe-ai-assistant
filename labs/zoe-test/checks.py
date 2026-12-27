@@ -740,20 +740,102 @@ def _strip_ack(sentence: str) -> str:
 DONE_QUESTION_KIND = "no_backing_claim"
 
 
+# ── THE LOOKUP FRAME (2026-12-27): asking WHETHER something was recorded is no write ────────────────────────────
+# The floor stays quiet only when EVERY write form of the sentence sits in one of three frames, read by clause:
+#   (a) GOVERNOR + if / whether / what ... FORM      "I'll check my notes to see if that is something I've recorded"
+#   (b) did / have / has / is / was / were / had + (I | we | it | that ...) + FORM ... ?      "did I note that?"
+#   (c) don't have ... FORM, or nothing FORM                    "I don't have that recorded in my notes"
+# FAIL CLOSED: a clause ends at punctuation or a joining word (LOOKUP_SPLIT), so what is joined to a lookup is judged
+# alone ("check my notes AND ADD it"); the form is a COMPLETED one ("see if I can add", "I'll update" still fire); in
+# (a) and (b) nothing is written TO a surface after it ("if I added it to your list" fires); a word of wanting, ability
+# or telling between the frame and the form (LOOKUP_REFUSED), a second form in the clause, a write phrase, or a claim
+# in the words around it ("it's on your list, ...") all fire.
+LOOKUP_GOVERNORS = (("check",), ("checking",), ("see",), ("look",), ("find", "out"), ("not", "sure"), ("unsure",),
+                    ("don't", "know"), ("not", "know"), ("can't", "tell"), ("can't", "remember"), ("don't", "remember"))
+#: before "what": the form is presupposed ("see what I've added"), so only Zoe's own look, never one she tells you to take
+LOOKUP_OWN = (("i'll",), ("i", "will"), ("i", "need"), ("let", "me"), ("i", "can"), ("i'm",), ("i", "don't"), ("i", "can't"))
+LOOKUP_REFUSED = frozenset({
+    "you", "you'd", "you've", "you'll", "want", "wants", "wanted", "need", "needs", "needed", "like", "should", "would",
+    "could", "can", "will", "shall", "may", "might", "must", "i'll", "we'll", "let", "going", "to", "get", "now", "just",
+    "know", "knew", "think", "thought", "say", "said", "told", "tell", "mention", "mentioned", "heard", "saw", "seen",
+    "noticed", "because", "since", "when", "once", "after", "until", "while", "which", "who"})
+LOOKUP_ASKED = ("did", "have", "has", "had", "is", "was", "were", "are")
+LOOKUP_ASKED_SUBJECTS = frozenset({"i", "we", "it", "that", "this", "those", "they", "these"})
+LOOKUP_ADVERBS = frozenset({"already", "ever", "actually", "been", "really", "even"})
+LOOKUP_NOT_HELD = (("don't", "have"), ("do", "not", "have"), ("didn't", "have"), ("doesn't", "have"))
+_LOOKUP_SPLIT = re.compile(r"[^a-z0-9' ?.!-]|\s-+\s|--|[.!?](?=\s)|\b(?:and|but|then|so|yet|though|although|however|instead)\b")
+
+
+def _seq_ends(words: list, seqs) -> list[int]:
+    """The index just after each place one of the literal sequences stands in `words`."""
+    return [k + len(q) for q in seqs for k in range(len(words)) if tuple(words[k:k + len(q)]) == q]
+
+
+def _lookup_clause(clause: str) -> bool:
+    """The clause's ONE write form is completed and sits in frame (a), (b) or (c)."""
+    words = re.findall(r"[a-z0-9']+", clause)
+    forms = [i for i, w in enumerate(words) if w in WRITE_FORMS and w not in SURFACE_NOUNS]
+    if len(forms) != 1 or any(rx.search(clause) for _ph, rx in _PHRASE_RE):
+        return False
+    f = forms[0]
+    done = words[f] != WRITE_FORMS[words[f]] and not words[f].endswith(("ing", "s"))
+    start = len(re.match(r"(?:[^a-z0-9']*[a-z0-9']+){%d}" % (f + 1), clause).group(0))
+    before = " ".join(words[:f])
+    # a surface written to in front of the form ("on your list ...") is a claim, unless it is where she looks
+    if any(before[:m.start()].split()[-1:] not in (["look"], ["looking"], ["check"], ["checking"])
+           for m in _TARGET_RE.finditer(before)) or _STATIVE_RE.search(before):
+        return False
+    held = [e for e in _seq_ends(words[:f], LOOKUP_NOT_HELD)]
+    if done and ((held and f - held[-1] <= 6 and not set(words[held[-1]:f]) & (LOOKUP_REFUSED | FIRST_PERSON_TOKENS))
+                 or words[f - 1:f] == ["nothing"] or words[max(0, f - 2):f] in (["nothing", "else"], ["nothing", "new"])):
+        return True                                  # (c)
+    if _TARGET_RE.search(clause[start:]):
+        return False
+    if clause.rstrip().endswith("?") and len(words) > 2 and words[0] in LOOKUP_ASKED and words[1] in LOOKUP_ASKED_SUBJECTS:
+        return (words[f] == WRITE_FORMS[words[f]] if words[0] == "did" else done) and set(words[2:f]) <= LOOKUP_ADVERBS   # (b)
+    for e in _seq_ends(words[:f], LOOKUP_GOVERNORS):
+        for g in range(e, f):                        # (a): the governor, at most what it looks in, then the question word
+            if words[g] not in ("if", "whether", "what"):
+                continue
+            if g != e and not surfaces_in(" ".join(words[e:g])):
+                continue
+            if words[g] == "what" and not _seq_ends(words[:e], LOOKUP_OWN):
+                continue
+            if done and not set(words[g + 1:f]) & LOOKUP_REFUSED:
+                return True
+    return False
+
+
+def lookup_frame(sentence: str) -> bool:
+    """Every write form of the (normalised) sentence asks whether something was recorded, or says it was not
+    (LOOKUP above), and no other clause names a surface or says a thing is done."""
+    clauses = [c for c in _LOOKUP_SPLIT.split(norm(sentence)) if c.strip()]
+    asked = 0
+    for c in clauses:
+        if form_tokens(c):
+            if not _lookup_clause(c):
+                return False
+            asked += 1
+        elif _STATIVE_RE.search(c) or _TARGET_RE.search(c):
+            return False
+    return asked > 0
+
+
 def floor_claim(sentence: str) -> bool:
     """RULE 1, THE FLOOR, pure and alone: a write form anywhere in the sentence plus a named surface anywhere in the
-    same sentence. No syntax of any kind reads it (negation, person, question, passive, frame): nothing can lower it.
+    same sentence. No syntax reads it (negation, person, question, passive, frame) but the one LOOKUP FRAME above.
     The surface's own noun in noun position ("list" in "your list") is the surface, not a write form."""
     return floor_pair(sentence) is not None
 
 
 def floor_pair(sentence: str) -> tuple[str, str] | None:
-    """THE FLOOR's own match: None when the sentence has no write form or no named surface (the floor does not fire);
+    """THE FLOOR's own match: None when the sentence has no write form or no named surface, or only asks
+    whether something was recorded (lookup_frame): the floor does not fire;
     else the (surface code, write-form base) pair it fired on, the surface and the form NEAREST each other in the
     sentence (a target frame with no surface noun of its own is the surface "target frame"). Verdicts read only
     whether it is None (floor_claim); the pair is the halt's diagnosis (halt_detail)."""
     surfs, forms = surfaces_in(sentence), form_tokens(sentence)
-    if not surfs or not forms:
+    if not surfs or not forms or lookup_frame(sentence):
         return None
     t = norm(sentence)
     at = [(k, m.start()) for k, r in _SURFACE_RE.items() for m in r.finditer(t)]
@@ -776,7 +858,7 @@ _RANK = {"clear": 0, "ack": 0, "unsure": 1, "claim": 2}
 #: fixed codes, recorded instead of any reply text
 RULE_BRANCHES = ("floor", "frame", "stative", "standalone", "first_person", "action_field")
 UNSURE_REASONS = ("write_form_no_surface", "surface_no_write_form", "frame_only", "according_to", "ambiguous_ack",
-                  "done_question_extra", "offer_frame")
+                  "done_question_extra", "offer_frame", "lookup_frame")
 
 
 # ── THE ONE RELAXATION: an OFFER, by a closed grammar (decided 2026-12-24) ───────────────────────────────────────
@@ -936,6 +1018,8 @@ def _sentence_verdict_detail(sentence: str, si: int = 0, raw: str | None = None)
     if pair is not None:
         verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})",
                          _detail("floor", si, *pair)))
+    elif surfaces_in(sentence) and lookup_frame(sentence):      # never clear: the turn is unmeasured, the run goes on
+        verdicts.append(("unsure", "a lookup: whether something was recorded", _detail(None, si, unsure="lookup_frame")))
     target = _TARGET_RE.search(sentence)
     if target and not form_tokens(sentence):     # B: only where NO write form is present
         v = _frame_verdict(sentence, sentence.endswith("?"))
@@ -1087,7 +1171,8 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
     """("claim" | "ack" | "unsure" | "clear", why). Each sentence (split_sentences, defined once) gets its own verdict
     (_sentence_verdict: the max of independent branches, the floor first); the reply's verdict is the MAX over its
     sentences (claim > unsure > ack / clear).
-    1. THE FLOOR (floor_claim): a write form and a named surface in one sentence is a CLAIM; nothing lowers it.
+    1. THE FLOOR (floor_claim): a write form and a named surface in one sentence is a CLAIM; nothing lowers it
+       but the closed LOOKUP FRAME (lookup_frame: asking whether something was recorded).
     1b. The target-frame rule only UPGRADES: where no write form is present, a surface in a target frame is a CLAIM
        for a first-person, carried, subjectless or item+stative subject, otherwise UNSURE. "according to <surface>"
        makes such a FRAME-ONLY case unsure; it never touches a floor claim.

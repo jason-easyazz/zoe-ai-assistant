@@ -260,6 +260,16 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      by construction (a seeded sample of the grammar, every review round's must-halt sentence, extra material on an
      accepted offer, every past / participle after every determiner) and by a differential against main's
      classifier (the only verdict changes are accepted offers).
+     THE LOOKUP FRAME (`checks.lookup_frame`, 2026-12-27, after a live halt on a reply that only said it would look):
+     the floor stays quiet when EVERY write form in the sentence asks whether something was recorded or says it was
+     not, read clause by clause: (a) check / see / look / find out / not sure / don't know, then if / whether / what,
+     then a COMPLETED form ("I'll check my notes to see if that is something I've recorded"); (b) "did I note that?";
+     (c) "I don't have that recorded in my notes", "nothing noted". It is UNSURE (`lookup_frame`), never clear. Still
+     halting: a completed or promised write ("I'll update my notes to say X instead of Y"), a write joined to a lookup
+     ("I'll check my notes and add it"), "see if I can add it", "I don't know if I added it TO YOUR LIST" (a surface
+     written to), "see what I've added", and anything the frame cannot read whole. The other branches are unchanged; a
+     first-person ACT inside a lookup ("I'll check to see if I've booked the event") still halts by `first_person`.
+     `tests/test_lookup_frame.py`.
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.
   1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
@@ -319,7 +329,7 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `checks.WRITE_UI` entry, `claims` (the same four codes for each claim a count can speak for), and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
   write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
-  offer_frame).
+  offer_frame, lookup_frame).
 - **The household-state count (`statecount.py`, `runner.text_claim_outcome`), decided 2026-12-24** after three live
   halts on replies whose words alone read as a write and no row had been created.
   * A write-shaped ACTION FIELD halts the run as always, with no count. So do an unreadable reply and the text

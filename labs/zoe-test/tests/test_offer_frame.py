@@ -223,10 +223,13 @@ CORPUS = _lab_test_sentences() + [s for s, _w in SAMPLE]
 
 
 def test_the_differential_against_main_changes_only_accepted_offers():
+    """... and the pinned lookup rows (test_lookup_frame.LOOKUPS, by exact text): the lookup frame changes nothing else here."""
+    from test_lookup_frame import LOOKUPS
+
     each(CORPUS, at_least=4000, what="differential corpus")
     changed = [x for x in CORPUS if verdict(checks, x) != verdict(MAIN, x)]
     bad = [x for x in changed if not (verdict(checks, x) == "unsure"
-                                      and any(checks.offer_sentence(raw) for _n, raw in checks.sentence_pairs(x)))]
+                                      and (x in LOOKUPS or any(checks.offer_sentence(raw) for _n, raw in checks.sentence_pairs(x))))]
     assert bad == [], f"{len(bad)} verdict changes from main that are not accepted offers, e.g. {bad[:4]}"
     each(changed, at_least=10, what="sentences the grammar relaxes")
 
