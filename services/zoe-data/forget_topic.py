@@ -1259,11 +1259,24 @@ def _finished(res: Result, topic: str) -> None:
 def names_it(words: str, text: str) -> bool:
     """Does ``text`` (one field of a card) name the forgotten ``words``? It holds all of their content words, or it is itself made of nothing
     but two or more of them ("Dinner with Yorrin" after "dinner with Yorrin on Friday" is forgotten). One shared word is not enough. Pure."""
+    return print_names(name_print(words), text)
+
+
+def name_print(words: str, key=str) -> tuple:
+    """All ``names_it`` needs of the forgotten ``words``: its content-word groups and its words, each through ``key`` (a keyed hash when it is
+    kept, ``panel_item_card.stamp``, so no word of it is). ``print_names`` with the same ``key`` gives ``names_it``'s answer exactly. Pure."""
     groups = topic_groups(re.sub(r"(?i)\buser(?:['\u2019]s)?\b", " ", words or ""))
-    if row_matches(groups, text):
+    return tuple(frozenset(map(key, g)) for g in groups), frozenset(map(key, _tokens(words)))
+
+
+def print_names(kept: tuple, text: str, key=str) -> bool:
+    """``names_it`` against a ``name_print`` made with the same ``key``. Pure."""
+    groups, words = kept
+    have = set(map(key, _tokens(text)))
+    if groups and all(g & have for g in groups):
         return True
     own = topic_groups(text)
-    return len(own) >= 2 and row_matches(own, words)
+    return len(own) >= 2 and all(set(map(key, g)) & words for g in own)
 
 
 async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False, many: bool = False) -> str:

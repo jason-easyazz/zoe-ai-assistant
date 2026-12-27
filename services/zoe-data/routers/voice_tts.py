@@ -4986,7 +4986,7 @@ async def voice_command(
         if _card_said is not None:
             _card_reply = _card_said.line
             _card_audio = await synthesize({"text": _card_reply}, caller=caller)
-            if _card_said.mark and _pic.forgot_since(_card_said.mark) and _card_reply != _pic.OK_LINE:
+            if _card_said.mark and _pic.forgot_since(_card_said.mark, _card_reply) and _card_reply != _pic.OK_LINE:
                 _card_reply = _pic.OK_LINE      # a forget landed while the line was made: none of the item's words
                 _card_audio = await synthesize({"text": _card_reply}, caller=caller)
             return {
@@ -5962,22 +5962,24 @@ async def voice_command(
                             utt=_card_utt if isinstance(_card_utt, str) else "")
                         reply_text = _added.line
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        if _added.forgotten or _pic.forgot_since(_card_mark):
+                        _card_title = _cal_form_data.get("title")
+                        if _added.forgotten or _pic.forgot_since(_card_mark, _added.line, _card_title):
                             # a forget overtook the save or the line: none of the item's words are said or shown
                             if not _added.forgotten:
                                 reply_text = _pic.OK_LINE
                                 _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                            # ... and the turn is not stored when the forget is about it: a member erase, or an entity forget
-                            # naming the event's title or the turn's words (an entity forget moves no erase generation, so the
-                            # memory passes' gate would not catch it, and the chat save has none). An unrelated forget keeps it.
-                            if await _pic.forget_touches(_card_mark, (text, _cal_form_data.get("title"))):
-                                return {
-                                    "ok": True, "panel_id": panel_id, "reply": reply_text,
-                                    "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
-                                    "content_type": _cal_audio.media_type,
-                                }
                         elif _added.card_id:
                             _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
+                        # ... and the turn is not stored when the forget is about it: a member erase, or a forget of something the
+                        # event's title or the turn's words name (no such forget moves an erase generation, so the memory passes'
+                        # gate would not catch it, and the chat save has none). An unrelated forget keeps it.
+                        if (_added.forgotten or _pic.forgot_since(_card_mark, text, _card_title)) \
+                                and await _pic.forget_touches(_card_mark, (text, _card_title)):
+                            return {
+                                "ok": True, "panel_id": panel_id, "reply": reply_text,
+                                "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
+                                "content_type": _cal_audio.media_type,
+                            }
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
                             await _broadcast_action_form_panel(

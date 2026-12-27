@@ -351,6 +351,172 @@ def test_what_names_the_forgotten_thing(words, text, names):
     assert forget_topic.names_it(words, text) is names
 
 
+# ── a write still running when the forget finishes (review of #3172: "forgotten words return on cards") ──
+
+NAMED = [(LIVE, "Dinner with Yorrin"), (SHED, "Paint the garden shed"), (SAID, "Cat likes jazz"), ("forget that", "Bees at Pellam's")]
+
+
+@pytest.fixture
+def held(cards, svc, monkeypatch):  # noqa: F811
+    """``during(op, ask)``: the item type's own write is held open while the REAL route answers ``ask``; what the write returned."""
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    _told(svc)
+    _seed(svc, "r-yorrin", "User's friend Yorrin keeps goats", dist=NEAR)
+    pushed: list = []
+
+    async def push(card, op, **_k):
+        pushed.append((op, card.id))
+
+    monkeypatch.setattr(pic, "_push", push)
+
+    async def during(op, ask, which="save", user=A):
+        running, go = asyncio.Event(), asyncio.Event()
+        ad = pic._TYPES["thing"]
+        real = getattr(ad, which)
+
+        async def slow(*a):
+            done = await real(*a)
+            running.set()
+            await go.wait()
+            return done
+
+        monkeypatch.setattr(ad, which, slow)
+        task = asyncio.ensure_future(op())
+        await running.wait()
+        if ask:
+            assert (await forget_route.answer(ask, user)).tier == "forget_route"
+        monkeypatch.setattr(ad, which, real)
+        go.set()
+        return await task
+
+    during.pushed = pushed
+    return during
+
+
+def _add(title, *, owner=A, key=""):
+    return lambda: pic.add("thing", "p1", owner, {"slots": {"title": title}}, turn_key=key, listening=True)
+
+
+@pytest.mark.parametrize("ask,named", NAMED)
+def test_a_save_still_running_when_the_forget_finishes_opens_no_card_with_it(held, ask, named):
+    async def go():
+        out = await held(_add(named, key="t1"), ask)
+        return out, await _add(named, key="t1")()                   # and the retry of the same words hears nothing either
+
+    out, again = asyncio.run(go())
+    assert out.forgotten and out.card_id == "" and out.line == pic.OK_LINE and held.pushed == []
+    assert again.forgotten and again.line == pic.OK_LINE
+    assert not [c for c in pic._CARDS.values() if c.line or c.words]
+
+
+@pytest.mark.parametrize("ask", [SHED, SAID, "forget that", None])
+def test_an_unrelated_save_still_running_opens_normally(held, ask):
+    out = asyncio.run(held(_add("Dentist"), ask))
+    assert out.line == "Added: Dentist." and _open(out.card_id) == [True] and held.pushed[-1] == ("open", out.card_id)
+
+
+def test_another_members_save_with_the_same_words_opens(held):
+    out = asyncio.run(held(_add("Paint the garden shed", owner=B), SHED))
+    assert not out.forgotten and _open(out.card_id) == [True]
+
+
+def test_a_forget_that_found_nothing_stops_no_save(held):
+    out = asyncio.run(held(_add("Mend the kitchen clock"), "forget what I told you about the kitchen clock"))
+    assert not out.forgotten and _open(out.card_id) == [True] and pic._STAMPS == {}
+
+
+@pytest.mark.parametrize("ask,named", NAMED)
+def test_a_card_asked_for_after_the_forget_is_a_new_statement(held, monkeypatch, ask, named):
+    """At once, and after the stamp has run out (``CAP_S``): the words were said again."""
+    async def go():
+        await held(_add("Dentist"), ask)
+        first = await _add(named)()
+        now = pic.time.monotonic
+        monkeypatch.setattr(pic.time, "monotonic", lambda: now() + pic.CAP_S + 1)
+        return first, await _add(named)(), pic._drop_stamps(pic.time.monotonic())
+
+    for out in asyncio.run(go())[:2]:
+        assert not out.forgotten and out.card_id and out.line == f"Added: {named}."
+    assert pic._STAMPS == {}
+
+
+@pytest.mark.parametrize("why", ["too old", "too many", "not readable"])
+def test_a_stamp_that_is_gone_still_stops_the_save_it_was_for(held, monkeypatch, why):
+    """Dropped stamps leave their time: a save older than one is refused unread, whatever it is about. Bounded, never open."""
+    import forget_topic
+
+    async def op():
+        out = await _add("Paint the garden shed")()
+        return out
+
+    if why == "not readable":
+        monkeypatch.setattr(forget_topic, "print_names", lambda *_a: 1 / 0)
+        monkeypatch.setattr(forget_topic, "names_it", lambda *_a: False)
+
+    async def go():
+        real = pic.member_erased_since
+
+        async def then(s):
+            if why == "too many":
+                for i in range(pic._MAX_STAMPS + 1):
+                    pic.stamp(A, f"invented thing number{i}")
+                assert len(pic._STAMPS[A]) == pic._MAX_STAMPS
+            if why == "too old":
+                now = pic.time.monotonic
+                monkeypatch.setattr(pic.time, "monotonic", lambda: now() + pic.CAP_S + 1)
+            return await real(s)
+
+        monkeypatch.setattr(pic, "member_erased_since", then)
+        return await held(op, SHED)
+
+    out = asyncio.run(go())
+    assert out.forgotten and out.card_id == ""
+
+
+@pytest.mark.parametrize("ask,line", [(SHED, pic.OK_LINE), (None, "It is now Paint the garden shed.")])
+def test_a_change_still_running_when_the_forget_finishes_says_and_shows_nothing(held, ask, line):
+    async def go():
+        cid = (await _add("Dentist")()).card_id
+        held.pushed.clear()
+        return await held(lambda: pic.revise(cid, A, {"title": "Paint the garden shed"}, line="It is now Paint the garden shed."), ask, "revise")
+
+    out = asyncio.run(go())
+    assert out.line == line and ("changed" in [op for op, _ in held.pushed]) is (ask is None)
+
+
+def test_a_turns_history_goes_only_when_the_finished_forget_is_about_it(held):
+    """What the spoken lane asks before it stores the turn."""
+    async def go():
+        mark = pic.seen(A)
+        await forget_route.answer(SHED, A)
+        return [await pic.forget_touches(mark, (t,)) for t in ("put paint the garden shed on Friday", "put the dentist on Friday")] \
+            + [await pic.forget_touches(pic.seen(A), ("put paint the garden shed on Friday",))]
+
+    assert asyncio.run(go()) == [True, False, False]
+
+
+def test_a_stamp_keeps_no_word_and_goes_with_the_member(held):
+    asyncio.run(forget_route.answer(SHED, A))
+    assert pic._STAMPS[A]
+    for word in ("garden", "shed", "green", "Yorrin"):
+        assert word not in repr((pic._STAMPS, pic._BLIND)).lower()
+    pic.stamp(B, "something of theirs")
+    pic._BLIND[A] = 1.0
+    pic.forget_member(A)
+    assert set(pic._STAMPS) == {B} and A not in pic._BLIND
+
+
+@pytest.mark.parametrize("words", ["the garden shed", "dinner with Yorrin on Friday", "User's neighbour Orla bakes bread", "my mum's heart", "", "the",
+                                   "forgetting", "Yorrin", "it is what it is"])
+def test_the_hashed_comparison_is_the_same_rule(words):
+    import forget_topic
+
+    texts = ["Paint the garden shed", "Garden party", "Dinner with Yorrin", "Dinner", "Dinner with Orla", "Dentist", "", "Mother: heart check",
+             "Orla's bread", "neighbours", "it is", "Friday dinner"]
+    kept = forget_topic.name_print(words, pic._hashed)
+    assert [forget_topic.print_names(kept, t, pic._hashed) for t in texts] == [forget_topic.names_it(words, t) for t in texts]
+
+
 def test_the_card_rule_lives_in_one_place():
     """STRUCTURE: the route's exit is the only one that asks for the cards that name a topic, a fact or a note."""
     import pathlib

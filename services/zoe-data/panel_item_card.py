@@ -30,8 +30,10 @@ A new item type supplies one ``Adapter`` and registers it (``register``); nothin
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import logging
+import os
 import time
 import uuid
 import wave
@@ -121,6 +123,12 @@ class Card:
 _CARDS: dict[str, Card] = {}
 _TURNS: dict[str, tuple] = {}         # turn key -> (owner, started_at, the first call's answer, forgotten): a retried turn never saves twice
 _FORGOTTEN: dict[str, float] = {}
+#: owner -> [(when, forget_topic.name_print of the forgotten words, hashed)]: what the forgets that are not of a whole member took, so that a
+#: save still running when one lands opens no card with it (``stamp``, ``forgot_since``). Never the words: a keyed hash, its key made at start-up
+_STAMPS: dict[str, list] = {}
+_BLIND: dict[str, float] = {}         # owner -> the newest stamp dropped (too old, too many): a save older than it is refused unread
+_MAX_STAMPS = 16
+_KEY = os.urandom(16)
 _TASKS: set = set()
 
 
@@ -237,9 +245,62 @@ def seen(member: Optional[str]) -> Seen:
     return Seen(m, g, time.monotonic(), datetime.now(timezone.utc))
 
 
-def forgot_since(s: Seen) -> bool:
+def _hashed(word: str) -> bytes:
+    return hashlib.blake2b(word.encode("utf-8"), key=_KEY, digest_size=12).digest()
+
+
+def _drop_stamps(now: float) -> None:
+    """Stamps live ``CAP_S``, as the turns and cards do, at most ``_MAX_STAMPS`` a member. A dropped one leaves only its time (``_BLIND``)."""
+    for uid, kept in list(_STAMPS.items()):
+        live = [x for x in kept if now - x[0] <= CAP_S][-_MAX_STAMPS:]
+        if len(live) < len(kept):
+            _BLIND[uid] = kept[len(kept) - len(live) - 1][0]
+        if live:
+            _STAMPS[uid] = live
+        else:
+            _STAMPS.pop(uid)
+
+
+def stamp(user_id: Optional[str], words: str) -> None:
+    """A forget of ``words`` has finished (the route's exit, ``forget_route.exit_rules``): whatever was started before now and is about them
+    is never shown or said. What is asked for after it is a new statement. ``forget_member`` (the whole member) clears it. Never raises."""
+    uid = str(user_id or "").strip()
+    if not uid or (not _CARDS and not _TURNS and not any(a.enabled() for a in list(_TYPES.values()))):
+        return
+    now = time.monotonic()
+    try:
+        import forget_topic
+
+        _STAMPS.setdefault(uid, []).append((now, forget_topic.name_print(words, _hashed)))
+        _drop_stamps(now)
+    except Exception as exc:  # noqa: BLE001 - what it was is not known: everything started before it is refused
+        logger.warning("item card: a forget was not stamped (%s)", type(exc).__name__)
+        _BLIND[uid] = now
+
+
+def _stamped_since(s: Seen, texts) -> bool:
+    """Did a finished forget since ``s`` take what one of ``texts`` names (``forget_topic.names_it``'s rule, on hashes)?"""
+    _drop_stamps(time.monotonic())
+    if _BLIND.get(s.member, float("-inf")) >= s.at:
+        return True
+    late = [kept for at, kept in _STAMPS.get(s.member, ()) if at >= s.at]
+    if not late:
+        return False
+    try:
+        import forget_topic
+
+        return any(forget_topic.print_names(kept, str(t), _hashed) for kept in late for t in texts if t)
+    except Exception as exc:  # noqa: BLE001 - cannot tell: not shown
+        logger.warning("item card: forget stamps unreadable (%s)", type(exc).__name__)
+        return True
+
+
+def forgot_since(s: Seen, *texts: Any) -> bool:
     """Any forget of the member since ``s`` (in process: a member erase's generation, or the forget stamp ``forget_member``
-    leaves for an entity forget too). Cheap; no I/O. What a LINE about the item checks before it is said or stored."""
+    leaves for an entity forget too), or a finished forget of something ``texts`` name (``stamp``). Cheap; no I/O. What a LINE about the
+    item checks, with the line, before it is said or stored."""
+    if _stamped_since(s, texts):
+        return True
     try:
         import user_erase_gate as gate
 
@@ -273,12 +334,13 @@ async def member_erased_since(s: Seen) -> bool:
 async def forget_touches(s: Seen, texts) -> bool:
     """Since ``s``, did a forget land that THIS turn is about? What decides whether a card turn's chat save and memory passes are
     dropped (``routers/voice_tts.py``). True for (1) a member erase of the member (``member_erased_since``: in process or the
-    durable watermark), or (2) an entity forget (``forgot_since``) whose name one of ``texts`` (the event's title, the turn's
+    durable watermark), (1b) a finished forget of something one of ``texts`` names (``stamp``), or (2) an entity forget (``forgot_since``) whose name one of ``texts`` (the event's title, the turn's
     words) mentions, by the forget's own matcher: the tombstone, then the salted ledger (``memory_forgotten.matches``, the check
     every forgotten-name reader uses; ``MemoryService._names_forgotten``). Both are written before the forget stamps this module
     (``intent_router`` memory_forget_entity -> ``forget_redact.on_forget``). An unrelated forget is False: the turn is kept. A
     check that cannot be made (the ledger unreadable) is True: dropped, as any forget was before."""
-    if await member_erased_since(s):
+    texts = tuple(texts)
+    if await member_erased_since(s) or _stamped_since(s, texts):
         return True
     if not forgot_since(s):
         return False
@@ -332,6 +394,9 @@ def forget_member(user_id: Optional[str], names: Optional[Callable[[str], bool]]
     (``close_naming``); None is the whole member, every card. What was saved is the member's calendar like any other row: the
     forget's own erasers decide its fate (and a create racing a member erase removes itself: ``add``)."""
     uid = str(user_id or "").strip()
+    if names is None:      # the whole member: ``_FORGOTTEN`` below covers every save, no stamp of theirs is kept
+        _STAMPS.pop(uid, None)
+        _BLIND.pop(uid, None)
     if not uid or (not _CARDS and not _TURNS and not any(a.enabled() for a in list(_TYPES.values()))):
         return 0      # every item type off and nothing in process: main's forget, nothing more
     _FORGOTTEN[uid] = time.monotonic()
@@ -428,8 +493,8 @@ async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict,
     if saved.ids and await member_erased_since(s):      # the post-check: the member was erased while it saved
         ok = await _erase_created(ad, owner, list(saved.ids))
         return Added(line=FORGOTTEN_LINE if ok else ERASE_FAILED_LINE, forgotten=True)
-    if forgot_since(s):      # any other forget meanwhile: the row is theirs like any other; nothing about it is said or shown
-        return Added(line=OK_LINE if saved.ids else saved.line, forgotten=bool(saved.ids))
+    if forgot_since(s, saved.line, *_texts(request)):      # any other forget meanwhile (of a topic, a fact, a turn: only one this item
+        return Added(line=OK_LINE if saved.ids else saved.line, forgotten=bool(saved.ids))      # names): the row is theirs, nothing is shown
     if len(saved.ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
         return Added(line=saved.line)
     card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=panel_id, owner=owner, item_id=str(saved.ids[0]),
@@ -532,8 +597,9 @@ async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel: O
         return Outcome("closed", CLOSED_LINE)
     s = seen(card.owner)
     card.words += _texts(updates)      # before the write: a forget that lands during it is matched against the new words too
-    res = await adapter(card.kind).revise(card.owner, card.item_id, dict(updates), lambda: _open(card) and not forgot_since(s))
-    if forgot_since(s):
+    about = (card.line, line, *card.words)      # kept here: a forget that closes the card empties its own
+    res = await adapter(card.kind).revise(card.owner, card.item_id, dict(updates), lambda: _open(card) and not forgot_since(s, *about))
+    if forgot_since(s, *about):
         return Outcome("forgotten", OK_LINE)
     if res == "late":
         return Outcome("closed", CLOSED_LINE)
@@ -544,7 +610,7 @@ async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel: O
     _touch(card)
     await _push(card, "changed", fields=sorted(updates))
     logger.info("item card revised: kind=%s fields=%s lens=%s", card.kind, sorted(updates), [len(str(v)) for v in updates.values()])
-    return Outcome("forgotten", OK_LINE) if forgot_since(s) else Outcome("ok", line)
+    return Outcome("forgotten", OK_LINE) if forgot_since(s, *about) else Outcome("ok", line)
 
 
 async def remove(card_id: str, caller: Optional[str], *, panel: Optional[str] = None, panel_tap: bool = False) -> Outcome:
@@ -660,3 +726,5 @@ def _reset_for_tests() -> None:
     _CARDS.clear()
     _TURNS.clear()
     _FORGOTTEN.clear()
+    _STAMPS.clear()
+    _BLIND.clear()

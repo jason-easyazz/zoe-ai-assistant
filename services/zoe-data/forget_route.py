@@ -153,7 +153,8 @@ async def exit_rules(user_id: str):
     what they say they FINISHED forgetting (``turn_forget.finished``) is cleaned off the surfaces here, in one place. Nothing finished (a
     refusal, "couldn't find it", stopped half way) = nothing runs.
 
-    * an open just-added item card that names it closes, any other stays (``panel_item_card.close_naming``, ``forget_topic.names_it``);
+    * an open just-added item card that names it closes, any other stays (``panel_item_card.close_naming``, ``forget_topic.names_it``), and
+      one whose save is still running never opens (``panel_item_card.stamp``: hashes, not words);
     * the per-turn caches holding the member's words go (``forget_redact.clear_words``) and the brain's warm prefix is purged. Both are cache
       drops, not redactions: they run whatever ZOE_FORGET_REDACT says. That kill switch is the transcript's alone.
 
@@ -177,6 +178,8 @@ async def _clean_surfaces(user_id: str, done: list) -> None:
     card = sys.modules.get("panel_item_card")      # looked up, never imported: not loaded = no card
     try:
         if card is not None:
+            for words in done:
+                card.stamp(user_id, words)      # first: a save still running when this lands opens no card with them
             card.close_naming(user_id, lambda text: any(forget_topic.names_it(words, text) for words in done))
     except Exception as exc:  # noqa: BLE001 - a card is a view of a saved item: it never undoes the forget
         logger.warning("forget_route: item cards not checked (%s)", type(exc).__name__)

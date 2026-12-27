@@ -342,6 +342,51 @@ def test_only_a_forget_about_the_turn_drops_its_history(card_world, monkeypatch,
         assert len(saved) == 1 and len(mined) == 1 and "Quiz" not in repr(saved)      # kept, and the kept reply names nothing
 
 
+def _forget_while(monkeypatch, line, words):
+    """The forget route's exit runs (what every finished topic, fact, note or last-turn forget does) while ``line`` is being made."""
+    import forget_route
+
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").startswith(line):
+            await forget_route._clean_surfaces(OWNER, [words])
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+
+
+@pytest.mark.parametrize("words,named,dropped", [("the quiz", True, True), ("zzqcal", False, True), ("the shed", False, False)])
+def test_a_finished_topic_forget_while_the_added_line_is_made(card_world, monkeypatch, words, named, dropped):
+    """The line and the card go when the item names it; the turn is not stored when the item or its words do. Anything else is as usual."""
+    monkeypatch.setenv(pec.ENV, "1")
+    saved, mined = [], []
+
+    async def _save(*a, **k):
+        saved.append(a)
+
+    def _passes(*a, **k):
+        mined.append(a)
+        return asyncio.sleep(0)
+
+    monkeypatch.setattr(voice_tts, "_schedule_voice_chat_save", _save)
+    monkeypatch.setattr(voice_tts, "_run_voice_memory_passes", _passes)
+    _forget_while(monkeypatch, "Added: Quiz", words)
+    out = asyncio.run(_turn(f"{TRIGGER} please"))
+    assert (out["reply"] == core.OK_LINE) is named and out["reply"].startswith("Added: Quiz") is not named
+    assert [c.closed for c in core._CARDS.values()] == [named]
+    assert all(c.deadline is not None for c in core._CARDS.values() if not c.closed)      # a card left open was shown: it has its clock
+    assert (saved == [] and mined == []) is dropped
+
+
+@pytest.mark.parametrize("words,said", [("kwiz night", core.OK_LINE), ("the shed", "Title is now Kwiz night.")])
+def test_a_finished_topic_forget_while_an_edits_line_is_made(card_world, monkeypatch, words, said):
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    _forget_while(monkeypatch, "Title is now Kwiz night.", words)
+    assert asyncio.run(_turn("Change the spelling of quiz to Kwiz", window="followup"))["reply"] == said
+
+
 def test_the_old_any_forget_rule_drops_an_unrelated_turn(card_world, monkeypatch, ledger):
     """Negative control: with the old rule (any forget since the mark drops the turn) the unrelated forget loses the turn."""
     monkeypatch.setenv(pec.ENV, "1")
