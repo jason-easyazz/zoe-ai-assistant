@@ -701,11 +701,11 @@ def _refuse(svc, monkeypatch, how):
 
 @pytest.mark.parametrize("rel", UNLISTED)
 def test_shape_b_a_compact_row_beside_a_relation_worded_row(store, graph, effects, rel):
-    """The compact row is ``value_correction``'s edit, the other one the new path's; an earlier turn in flight is noted for both."""
+    """The compact row is ``value_correction``'s edit, the other one the new path's; the side effects are the first's own."""
     svc, col = store
     graph(ONE)
     _seed(svc, LEARNS.format(rel), "Kevin: learning the banjo")
-    assert _apply(svc, KEV2) == 2 and effects == ["remember", "note", "note"]
+    assert _apply(svc, KEV2) == 2 and effects == ["remember", "note"]
     assert _approved(col) == sorted([LEARNS.format(rel).replace("banjo", "bassoon"), "Kevin: learning the bassoon"])
     assert "banjo" not in _packet(svc)
 
@@ -750,32 +750,14 @@ def test_a_row_both_leave_alone_is_not_taken_without_an_unlisted_relation(store,
     assert _apply(svc, KEV) == int(edited) and _approved(col) == [row.replace("beetroot", "pumpkins") if edited else row] and _why(log) == []
 
 
-def test_an_earlier_turn_still_in_flight_stores_the_new_value_in_such_a_row(monkeypatch, store):
-    import correction_apply
-    import memory_extractor
-
-    async def recent(*_a, **_k):
-        return [TAUGHT]
-    monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
-    monkeypatch.setattr(correction_apply, "_PENDING", {})
-    svc, _col = store
-    _seed(svc, MARKET)
-    assert _apply(svc, KEV) == 1
-    fixed = asyncio.run(cor.correct_fact(UID, "s2", MARKET, TAUGHT, svc=svc))
-    assert fixed is not None and fixed.fact == MARKET.replace("beetroot", "pumpkins")
-    assert asyncio.run(cor.correct_fact(UID, "s2", "User's grandad Quenda sells beetroot", TAUGHT, svc=svc)) is None      # control: nobody else's
-
-
-# ── a fact of an earlier turn that lands after the correction: judged as a stored row would be (review of 73680bfd) ─────────────
-
 LATE = "User's {} Kevin sells beetroot"
 GOATS = "User's {} Kevin sells beetroot to the school"
 COMPACT = "Kevin: sells beetroot at the weekend market"
 
 
 @pytest.fixture
-def late(monkeypatch, store, graph):
-    """``late(rows, said)`` corrects the stored rows, a taught turn still in flight; the result asks what its digest would store for a fact."""
+def in_flight(monkeypatch, store):
+    """The taught turn is recent enough for its digest to be still running; nothing is pending yet."""
     import correction_apply
     import memory_extractor
 
@@ -783,237 +765,55 @@ def late(monkeypatch, store, graph):
         return [TAUGHT]
     monkeypatch.setattr(memory_extractor, "_load_recent_user_messages", recent)
     monkeypatch.setattr(correction_apply, "_PENDING", {})
+    return correction_apply
+
+
+@pytest.mark.parametrize("rows,said,edits,notes", [([MARKET], KEV, 1, 0), ([MARKET], GRANDAD_SAID, 1, 0), ([MARKET, COMPACT], KEV, 2, 1), ([COMPACT], KEV, 1, 1)])
+def test_no_pending_correction_is_noted_here(store, in_flight, rows, said, edits, notes):
+    """What is pending for a digest is ``value_correction``'s own note, for a row it edited, and nothing besides."""
     svc, col = store
-
-    def go(rows, said=KEV, people=()):
-        graph(list(people))
-        for text in rows:
-            _put(col, text, "approved")
-        assert _apply(svc, said) >= 1
-
-        def stored(fact):
-            fixed = asyncio.run(cor.correct_fact(UID, "s2", fact, TAUGHT, svc=svc))
-            return fixed.fact if fixed else fact
-        return stored
-    return go
+    for text in rows:
+        _put(col, text, "approved")
+    assert _apply(svc, said) == edits
+    held = [e for entries in in_flight._PENDING.values() for e in entries]
+    assert len(held) == notes and all("value_correction" in e.fix.__module__ for e in held)
 
 
-@pytest.mark.parametrize("fact,why", [
-    (LATE.format("grandad"), None), (MARKET, None), ("Kevin sells beetroot", None), (COMPACT, None),            # his: the relation of the edited row, or none said
-    (LATE.format("workmate"), "two_relations"), (LATE.format("uncle"), "two_relations"), (LATE.format("ex-grandad"), "two_relations"),
-    (GOATS.format("grandad"), "too_many"),                                                                 # another fact of his: one-fact wording
-    ("User's grandad Kevin likes tea", ""), ("User's workmate Quenda sells beetroot", ""), ("User's grandad Kevin Moss sells beetroot", ""),      # not about this
-])
-def test_a_late_fact_is_corrected_only_when_the_same_row_would_be(late, log, fact, why):
-    stored = late([MARKET])
-    assert stored(fact) == (fact.replace("beetroot", "pumpkins") if why is None else fact)
-    assert _why(log) == ([why] if why else [])
-
-
-def test_a_fourth_row_of_the_fact_is_left_as_said(late, log):
-    """More than ``MAX_ROWS`` rows, as for stored ones."""
-    stored = late([MARKET, LATE.format("grandad"), LATE.format("grandad") + "."])
-    assert stored(MARKET) == MARKET and _why(log) == ["too_many"]
-
-
-@pytest.mark.parametrize("people,why", [([("p-1", "Kevina"), ("p-2", "Kevinson")], "two_people"), ([("p-1", "Kevina")], None)])
-def test_a_late_fact_is_judged_with_the_people_on_file(late, log, people, why):
-    """Two names on file that "Kevin" may be short for: one row alone is corrected, a second one may be the other person's."""
-    fact = LATE.format("grandad")
-    assert late([MARKET], people=people)(fact) == (fact if why else fact.replace("beetroot", "pumpkins")) and _why(log) == ([why] if why else [])
-
-
-def test_a_correction_value_correction_does_not_read_leaves_a_late_compact_fact_as_it_leaves_the_row(late, log):
-    stored = late([MARKET], GRANDAD_SAID)
-    assert stored(COMPACT) == COMPACT and stored(LATE.format("workmate")) == LATE.format("workmate") and stored(MARKET) == MARKET.replace("beetroot", "pumpkins")
-
-
-def test_a_late_fact_value_correction_can_match_is_its_own_notes_when_it_edited_a_row(late, log):
-    """Its note is as on main (an uncle's late fact is rewritten there: written up for #3168); a fact only this path reaches is judged here."""
-    stored = late([MARKET, COMPACT])
-    assert stored(COMPACT) == COMPACT.replace("beetroot", "pumpkins") and _why(log) == []
-    assert stored(LATE.format("workmate")) == LATE.format("workmate") and _why(log) == ["two_relations"]
-
-
-def test_control_a_note_that_does_not_ask_the_decision_rewrites_the_workmates_fact(monkeypatch, late):
-    monkeypatch.setattr(cor._LateNote, "__call__", lambda note, fact: cor._row_test(fact, note.corr()))
-    assert late([MARKET])(LATE.format("workmate")) == LATE.format("workmate").replace("beetroot", "pumpkins")
-
-
-def _the_note():
-    import correction_apply
-
-    return [e.fix for entries in correction_apply._PENDING.values() for e in entries][-1]
-
-
-def _reachable(obj, seen=None) -> list:
-    """Every object a callback keeps alive: fields, closure cells, defaults and bound attributes, all the way down."""
-    import types
-
-    seen = {} if seen is None else seen
-    if id(obj) in seen or isinstance(obj, (types.ModuleType, type)):
-        return []
-    seen[id(obj)] = obj
-    if isinstance(obj, types.FunctionType):
-        inner = [c.cell_contents for c in obj.__closure__ or ()] + list(obj.__defaults__ or ()) + list((obj.__kwdefaults__ or {}).values())
-    elif isinstance(obj, dict):
-        inner = [*obj, *obj.values()]
-    elif isinstance(obj, (list, tuple, set, frozenset)):
-        inner = list(obj)
-    else:
-        inner = list(getattr(obj, "__dict__", {}).values())
-    return [obj] + [x for o in inner for x in _reachable(o, seen)]
-
-
-def test_the_note_keeps_scalars_only(late):
-    """No row, nobody on file, no evidence, and not the name or the values either: they are looked up when it is asked."""
-    late([MARKET, COMPACT], people=[("p-kev", "Kevin", UID, 0, "grandad"), ("p-q", "Quenda")])
-    note = _the_note()
-    assert isinstance(note, cor._LateNote) and note.kin == "grandad"
-    held = [x for x in _reachable(note) if x is not note]
-    assert all(isinstance(x, (str, int, float, bool)) or x is None or x is note.snap for x in held), held
-    assert not [x for x in held if isinstance(x, str) and re.search("kevin|quenda|beetroot|pumpkins|market|p-kev", x, re.IGNORECASE)]
-
-
-def test_control_a_closure_over_the_rows_is_seen():
-    rows = [MARKET]
-    assert MARKET in _reachable(lambda fact: rows and fact)
-
-
-def _reads(monkeypatch, svc) -> list:
-    """Every read of the store or of the people file from here on."""
-    import people_graph
-
-    seen: list = []
-
-    def spy(owner, name):
-        real = getattr(owner, name)
-
-        async def call(*a, **k):
-            seen.append(name)
-            return await real(*a, **k)
-        monkeypatch.setattr(owner, name, call)
-    for name in [a for a in dir(svc) if a.startswith(("list_", "search")) and asyncio.iscoroutinefunction(getattr(svc, a))]:
-        spy(svc, name)
-    spy(people_graph, "people_on_file")
-    return seen
-
-
-def _erase_member(svc):
-    """The real member erase, over what it needs of this fake store."""
-    from test_correction_verb_phrase import _Audit
-
-    svc._audit_collection = lambda: _Audit()
-    col = svc._collection()
-    col.delete = lambda ids: [col.rows.pop(i, None) for i in ids]
-    asyncio.run(svc.delete_user(UID, actor="test", reason="synthetic erase"))
-
-
-def _forget_entity(_svc):
-    vc.forget_matching(UID, re.compile(r"\bkevin\b", re.IGNORECASE))            # memory_forget_cascade
-
-
-def _forget_topic(_svc):
-    vc.forget_matching(UID, lambda text: "beetroot" in text.lower())            # forget_topic
-
-
-def _forget_that(_svc):
-    vc.forget_turns(UID, [vc.turn_id_of(UID, KEV)])                             # intent_router
-
-
-def _erase_rows(_svc):
-    vc.forget_in_texts(UID, [MARKET])                                           # the physical row erase
-
-
-FORGETS = [_erase_member, _forget_entity, _forget_topic, _forget_that, _erase_rows]
-
-
-@pytest.mark.parametrize("forget", [None, *FORGETS], ids=lambda f: f.__name__ if f else "nothing")
-def test_after_any_forget_the_note_does_nothing_and_reads_nothing(monkeypatch, store, late, forget):
-    svc, _col = store
-    stored = late([MARKET])
-    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
-    note = _the_note()
-    if forget:
-        forget(svc)
-        assert note.corr() is None                                              # inert, wherever it is still held
-    seen, fact = _reads(monkeypatch, svc), LATE.format("grandad")
-    assert stored(fact) == (fact if forget else fact.replace("beetroot", "pumpkins"))
-    assert bool(seen) is not bool(forget)                                       # nothing forgotten: it reads, once, and rewrites
-    assert bool(vc._live(UID)) is not bool(forget)                              # the name and the values it would need are gone too
-
-
-@pytest.mark.parametrize("who,runs", [(UID, False), ("somebody-else", True)])
-def test_the_forget_check_comes_first_even_when_the_correction_is_still_remembered(monkeypatch, store, late, who, runs):
-    """A forget of another name clears nothing of this correction: the check alone stops the note, before it reads (over-forget is safe)."""
-    svc, _col = store
-    stored = late([MARKET])
-    vc.forget_matching(who, re.compile(r"\bquenda\b", re.IGNORECASE))
-    seen = _reads(monkeypatch, svc)
-    assert vc._live(UID) and (stored(MARKET) == MARKET) is not runs and bool(seen) is runs
-
-
-def test_a_forget_while_the_note_is_reading_stops_it(monkeypatch, store, late):
-    stored, real = late([MARKET]), cor._name_evidence
-
-    async def read(*a):
-        ev = await real(*a)
-        vc.forget_user(UID)
-        return ev
-    monkeypatch.setattr(cor, "_name_evidence", read)
-    assert stored(MARKET) == MARKET
-
-
-def test_control_without_the_forget_check_and_the_lookup_the_erase_is_not_seen(monkeypatch, late):
-    held = vc.read(KEV, KEV)
-    monkeypatch.setattr(cor._LateNote, "corr", lambda _note: held)
-    stored = late([MARKET])
-    vc.forget_user(UID)
-    assert stored(MARKET) == MARKET.replace("beetroot", "pumpkins")
-
-
-def test_the_edited_row_corrected_again_still_judges_a_late_fact(store, late):
-    """The row says onions by now: a row of its relation stands in, and the value is followed to where it stands."""
-    svc, col = store
-    stored = late([MARKET])
-    assert _apply(svc, "correction: Kevin sells onions, not pumpkins") == 1
-    assert stored(LATE.format("grandad")) == LATE.format("grandad").replace("beetroot", "onions")
-    assert stored("Kevin sells beetroot") == "Kevin sells onions" and stored(LATE.format("workmate")) == LATE.format("workmate")
-
-
-def test_a_row_stored_since_the_correction_counts(store, late, log):
-    """Read live: a workmate Kevin who came up after the correction stops it."""
-    _svc_, col = store
-    stored = late([MARKET])
-    _put(col, "User's workmate Kevin likes tea", "approved")
-    assert stored(MARKET) == MARKET and _why(log) == ["two_relations"]
-
-
-@pytest.mark.parametrize("relation,value", [("grandad", "pumpkins"), ("workmate", "beetroot")])
-def test_the_real_digest_asks_the_note(monkeypatch, store, late, relation, value):
-    """``run_turn_digest`` of the taught turn, landing after the correction, over the store the service hands out."""
+@pytest.mark.parametrize("fact", [MARKET, GOATS.format("grandad"), LATE.format("workmate")])
+def test_known_limit_a_fact_that_lands_after_the_correction_is_stored_as_said(monkeypatch, store, in_flight, log, fact):
+    """The real digest of an earlier turn. The one row kept its corrected value; the late one is not rewritten, and nothing is logged."""
     import memory_digest
     from test_memory_implicit_supersede import _patch_llm
 
-    _svc_, col = store
-    late([MARKET])
-    _patch_llm(monkeypatch, [{"type": "relationship", "fact": LATE.format(relation)}])
+    svc, col = store
+    _put(col, MARKET, "approved")
+    said = "correction: Kevin sells onions, not pumpkins"
+    assert _apply(svc, KEV) == 1 and _apply(svc, said) == 1            # a chain: no value in between may turn up in a late fact
+    _patch_llm(monkeypatch, [{"type": "relationship", "fact": fact}])
     asyncio.run(memory_digest.run_turn_digest(UID, TAUGHT, session_id="s2"))
     rows = _approved(col)
-    assert MARKET not in rows and bool([r for r in rows if "beetroot" in r]) is (value == "beetroot"), rows
+    assert MARKET.replace("beetroot", "onions") in rows and not [r for r in rows if "pumpkins" in r]
+    assert [r for r in rows if "beetroot" in r] == [fact] and _why(log) == []
 
 
-def test_a_store_that_cannot_be_read_leaves_the_fact_as_said(monkeypatch, store, late):
+def test_control_the_same_digest_corrects_a_late_fact_value_correction_noted(monkeypatch, store, in_flight):
+    import memory_digest
+    from test_memory_implicit_supersede import _patch_llm
+
     svc, col = store
-    stored = late([MARKET])
-    _down("pending")(monkeypatch, svc, col)
-    assert stored(MARKET) == MARKET
+    _put(col, COMPACT, "approved")
+    assert _apply(svc, KEV) == 1
+    _patch_llm(monkeypatch, [{"type": "relationship", "fact": COMPACT}])
+    asyncio.run(memory_digest.run_turn_digest(UID, TAUGHT, session_id="s2"))
+    assert _approved(col) and not [r for r in _approved(col) if "beetroot" in r]
 
 
 @pytest.mark.parametrize("fact,dropped", [(LATE.format("uncle"), False), (LATE.format("workmate"), False), ("Kevin sells beetroot", True)])
-def test_an_earlier_sessions_fact_about_another_kevin_is_not_dropped(late, fact, dropped):
+def test_an_earlier_sessions_fact_about_another_kevin_is_not_dropped(store, fact, dropped):
     """The idle pass drops what a remembered correction made stale: the correction is remembered with the relation of the row it edited."""
-    late([MARKET])
+    svc, col = store
+    _put(col, MARKET, "approved")
+    assert _apply(svc, KEV) == 1
     assert vc.superseded_by_correction(UID, fact) is dropped
 
 
@@ -1047,7 +847,7 @@ def test_who_is_on_file(store, graph, effects, log, row, said, people, why):
     _seed(svc, row)
     graph(people)
     assert _apply(svc, said) == (0 if why else 1) and _approved(col) == [row if why else row.replace("beetroot", "pumpkins")]
-    assert _why(log) == ([why] if why else []) and effects == ([] if why else ["remember", "note"]) and bool(vc._REMEMBERED) is not bool(why)
+    assert _why(log) == ([why] if why else []) and effects == ([] if why else ["remember"]) and bool(vc._REMEMBERED) is not bool(why)
 
 
 
@@ -1417,11 +1217,21 @@ def test_no_row_is_gone_through_on_the_loop():
     defs = _defs()
     ev = defs["_name_evidence"]
     assert not [n for n in ast.walk(ev) if isinstance(n, (ast.For, ast.AsyncFor, ast.While, ast.comprehension))] and "_subject_re" not in ast.dump(ev)
-    threaded = {a.args[0].id for f in (ev, defs["_plan"], defs["correct_fact"]) for a in ast.walk(f)
+    threaded = {a.args[0].id for f in (ev, defs["_plan"]) for a in ast.walk(f)
                 if isinstance(a, ast.Call) and getattr(a.func, "attr", "") == "to_thread" and isinstance(a.args[0], ast.Name)}
-    assert threaded == {"_sort_rows", "_decision", "_late_decision"}
+    assert threaded == {"_sort_rows", "_decision"}
     direct = {name for name, f in defs.items() for n in ast.walk(f) if isinstance(n, ast.Call) and getattr(n.func, "id", "") in threaded}
-    assert direct <= {"_late_decision"}             # itself in a thread
+    assert not direct
+
+
+def test_the_module_keeps_nothing_between_turns():
+    """Its module-level names are constants: no dict, list or set that could be filled, no context variable, no ``global``."""
+    import ast
+    import contextvars
+
+    assert not [n for n in ast.walk(ast.parse(Path(cor.__file__).read_text(encoding="utf-8"))) if isinstance(n, (ast.Global, ast.Nonlocal))]
+    held = {k: v for k, v in vars(cor).items() if not k.startswith("__") and isinstance(v, (dict, list, set, contextvars.ContextVar))}
+    assert set(held) == {"NOT_A_RELATION_BY_CLASS"}             # the deny set, by category; read once, at import
 
 
 def test_nothing_that_decides_can_read():

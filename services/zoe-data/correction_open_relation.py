@@ -15,11 +15,12 @@ Kevin sells ...") is not read there at all; here it reaches candidates only.
   beetroot" as it was.
 * A candidate that is left alone in a turn where ``value_correction`` changed nothing either logs ``VALUE_CORRECTION_STRICT_STOP user= rows=
   why=<code of STOPS>``: codes and counts, never words. Every other turn is silent here: with no candidate the turn is ``value_correction``'s.
+* NOTHING OF A TURN IS KEPT HERE. No state in this module outlives ``apply``, and no pending correction is noted for a digest still running
+  (``correction_apply.note_correction``): a fact of an earlier turn that lands AFTER the correction is stored as it was said. A known limit.
 """
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import logging
 import re
 from typing import NamedTuple, Optional
@@ -469,16 +470,13 @@ class _Plan(NamedTuple):
     corr: Optional[Correction] = None
     hits: tuple = ()            # the candidates, as (row, new text)
     why: str = ""               # code of STOPS: there are some, and none is edited
-    mains: bool = False         # ``value_correction`` reads this correction itself
 
 
 async def _plan(svc, user_message: str, user_id: str, speaker_verified: Optional[bool], own: Optional[str]) -> _Plan:
     """Read the turn, the evidence once, and decide. Writes nothing. An older shape ("Kevin is 76, not 78") has nothing here."""
     from correction_apply import _is_unidentified
 
-    corr = vc.read(user_message, own)
-    mains = corr is not None
-    corr = corr or _read_open(own)
+    corr = vc.read(user_message, own) or _read_open(own)
     if corr is None or not corr.strict or speaker_verified is False or _is_unidentified(user_id):
         return _Plan()
     try:
@@ -490,113 +488,7 @@ async def _plan(svc, user_message: str, user_id: str, speaker_verified: Optional
         pass
     ev = await _name_evidence(svc, user_id, corr)
     hits, why = await asyncio.to_thread(_decision, corr, ev)
-    return _Plan(corr, tuple(hits), why, mains)
-
-
-#: ``(answers, asked)`` of the ``correct_fact`` below that is running, ``{(note, fact): corrected fact or None}`` and a set of the keys it lacks
-_ASKING: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar("correction_open_relation_asking", default=None)
-
-
-class _LateNote(NamedTuple):
-    """What a correction here leaves for a fact of an EARLIER turn whose digest has not landed yet: ``fact -> corrected fact, or None`` (stored
-    as said). It outlives the turn, so it holds NO row, nobody on file and not even the name or the values: those are read from
-    ``value_correction``'s remembered correction of the same turn when it is asked, and every forget and the member erase drop that. Before
-    anything else it asks ``value_correction._forget_ran``: any clear of the member since, and it does nothing and reads nothing."""
-    user_id: str
-    kin: str                    # the relation of the row that was edited
-    turn: str                   # the content id of the correcting turn
-    mains: bool                 # ``value_correction`` reads the correction itself
-    theirs: bool                # ... and edited a row, so it left a note of its own
-    snap: tuple                 # the erase epochs, and the time, from before a row was read
-    since: float
-
-    def corr(self) -> Optional[Correction]:
-        """The correction, while it is remembered and no forget ran."""
-        if not self.turn or vc._forget_ran(self.user_id, self.snap, self.since):
-            return None
-        held = [c for c in vc._live(vc._uid(self.user_id)) if c.strict and c.turn == self.turn]
-        return held[-1]._replace(kin=None if self.mains else held[-1].kin) if held else None
-
-    def __call__(self, fact: str) -> Optional[str]:
-        corr, asking = self.corr(), _ASKING.get()
-        if corr is None or asking is None:              # nobody who can read the store is asking: as said
-            return None
-        new = vc.rewrite(fact, corr)
-        if new and new != fact:
-            if self.theirs or not self.mains:           # its own note decides; or it leaves such a row alone too
-                return None
-        elif not _slot(fact, _name_of(corr)) or _row_test(fact, corr) in (None, fact):
-            return None
-        answers, asked = asking
-        if (self, fact) not in answers:
-            if any(not _same_relation(k, self.kin) for k in _stop_kin(fact, _name_of(corr))):
-                _log_stop(self.user_id, "two_relations", 1)
-                answers[self, fact] = None
-            else:
-                asked.add((self, fact))
-        return answers.get((self, fact))
-
-
-def _late_decision(corr: Correction, ev: _Evidence, fact: str, kin: str) -> tuple:
-    """``(corrected fact or None, code)``: the fact judged as if it were stored beside the rows that were edited, by the same ``_decision``. The rows
-    are read NOW, so those that say the new value are put back to the old one first; when the edited row says something else by now
-    (corrected again), a row of its relation with the fact's own words stands in for it. Pure."""
-    from types import SimpleNamespace
-
-    back, name, rows = corr._replace(old=corr.new, new=corr.old), _name_of(corr), []
-    for r in ev.approved:
-        was = vc.rewrite(r.text or "", back) or (_row_test(r.text or "", back) if _slot(r.text or "", name) else None)
-        rows.append(SimpleNamespace(id=r.id, text=was, metadata=r.metadata) if was else r)
-    if not any(_slot(r.text or "", name) and _row_test(r.text or "", corr) for r in rows):
-        said = fact[_subject_re(name).search(fact).end():].lstrip(" :")
-        rows.append(SimpleNamespace(id="edited", text=f"User's {kin} {name} {said}", metadata={}))
-    rows.append(SimpleNamespace(id="late", text=fact, metadata={}))
-    hits, why = _decision(corr, ev._replace(approved=tuple(rows)))
-    return (vc.rewrite(fact, corr) or _row_test(fact, corr), "") if hits and not why else (None, why)
-
-
-async def correct_fact(user_id: str, session_id: Optional[str], fact: str, turn_text: str, *, svc=None):
-    """``correction_apply.correct_fact``, for the turn digest: the same answer, and what a ``_LateNote`` must read is read for it here (owner only,
-    off the loop) when it is asked. The last word is always a pass that awaited nothing, so a forget during a read is seen."""
-    import correction_apply
-
-    answers: dict = {}
-    for _ in range(12):                                 # one pass per value in a chain of corrections; the notes of a session are 8 at most
-        asked: set = set()
-        token = _ASKING.set((answers, asked))
-        try:
-            out = correction_apply.correct_fact(user_id, session_id, fact, turn_text)
-        finally:
-            _ASKING.reset(token)
-        if not asked:
-            return out
-        for note, words in asked:
-            answers[note, words], corr = None, note.corr()
-            if corr is None:
-                continue
-            if svc is None:
-                from memory_service import get_memory_service
-
-                svc = get_memory_service()
-            answers[note, words], why = await asyncio.to_thread(_late_decision, corr, await _name_evidence(svc, note.user_id, corr), words, note.kin)
-            if why:
-                _log_stop(note.user_id, why, 1)
-    return None
-
-
-def _done(user_id: str, session_id: Optional[str], plan: _Plan, user_message: str, earlier: Optional[list], theirs: int, snap: tuple,
-          since: float) -> None:
-    """What an edit here leaves behind: the digest of an earlier turn still in flight asks a ``_LateNote`` before it stores the old value; and, when
-    ``value_correction`` made no edit (so left nothing), its own notes for this correction (``_strict_done``). Never awaits."""
-    from correction_apply import note_correction
-
-    kin = plan.corr.kin or _slot(plan.hits[0][0].text or "", _name_of(plan.corr)) or ""
-    if not theirs:
-        # remembered with the relation of the row it edited, so that an earlier session's fact about another Kevin is not taken for this one
-        vc._strict_done(user_id, session_id, plan.corr._replace(kin=kin), user_message, None)
-    if earlier is not None:
-        note_correction(user_id, session_id, plan.corr.new, plan.corr.old, user_message, earlier,
-                        fix=_LateNote(user_id, kin, vc.turn_id_of(user_id, user_message) or "", plan.mains, bool(theirs), snap, since))
+    return _Plan(corr, tuple(hits), why)
 
 
 async def apply(user_message: str, user_id: str, session_id: Optional[str], *, svc=None, speaker_verified: Optional[bool] = None,
@@ -628,22 +520,17 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
     try:
         from correction_apply import SOURCE
 
-        excerpt, earlier = " ".join(user_message.split()), None
-        if session_id:
-            try:        # read before the edit, so that nothing is awaited between a successful edit and its note
-                from memory_extractor import _load_recent_user_messages
-
-                earlier = list(await _load_recent_user_messages(user_id, session_id, user_message) or [])
-            except Exception:  # noqa: BLE001
-                pass
+        excerpt = " ".join(user_message.split())
         for r, new_text in plan.hits:
             ref = await store.review(
                 r.id, decision="edit", edits=new_text, actor=SOURCE, note="spoken value correction (durable supersede)",
                 source_excerpt=excerpt, anchor_text=excerpt, session_id=session_id,
                 **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting)
             if ref is not None:
-                if not done and not vc._forget_ran(user_id, snap, since):      # nothing awaited from here to its last write
-                    _done(user_id, session_id, plan, user_message, earlier, theirs, snap, since)
+                if not done and not theirs and not vc._forget_ran(user_id, snap, since):       # ``theirs``: it has remembered the correction
+                    # with the relation of the row it edited, so that an earlier session's fact about another Kevin is not taken for this one
+                    kin = plan.corr.kin or _slot(r.text or "", _name_of(plan.corr)) or ""
+                    vc._strict_done(user_id, session_id, plan.corr._replace(kin=kin), user_message, None)
                 done += 1
         if done:
             logger.info("VALUE_CORRECTION_APPLIED user=%s rows=%d", user_id, done)

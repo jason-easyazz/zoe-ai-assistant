@@ -24,6 +24,7 @@ pytestmark = pytest.mark.ci_safe
 OTHER = "member-fx-somebody-else"
 TAUGHT = "my grandad Kevin sells beetroot at the weekend market"
 ROW = "User's grandad Kevin sells beetroot at the weekend market"
+COMPACT = "Kevin: sells beetroot at the weekend market"
 KEV = "actually I mixed that up, Kevin sells pumpkins, not beetroot"
 # the words of this turn hold the topic, the row stored from it does not (#3156): the forget stops before it changes anything
 MONEY, BOAT = "my uncle Corvin is putting money aside for a boat", "User's uncle Corvin is saving up for a boat"
@@ -31,7 +32,7 @@ MONEY, BOAT = "my uncle Corvin is putting money aside for a boat", "User's uncle
 
 @pytest.fixture
 def kept(store, forget_env, monkeypatch):  # noqa: F811
-    """A real correction with a digest in flight (this path's note), one of main's own notes of another session, and another member's."""
+    """A real correction with a digest in flight (``value_correction``'s note, with its callback), one of main's own notes of another session, and another member's."""
     import memory_extractor
 
     svc, col = store
@@ -45,13 +46,13 @@ def kept(store, forget_env, monkeypatch):  # noqa: F811
     svc._audit_collection = lambda: _Audit()
     col.delete = lambda ids: [col.rows.pop(i, None) for i in ids]
     turn_forget.reset()
-    _seed(svc, ROW)
+    _seed(svc, ROW, COMPACT)
     turn_forget.note_user_turn(UID, MONEY)
     asyncio.run(svc.ingest(BOAT, user_id=UID, source="turn_digest", status="approved", user_turn_id=min(turn_forget.extractor_turn_ids(MONEY))))
-    assert asyncio.run(cor.apply(KEV, UID, "s2", svc=svc, own=KEV)) == 1
+    assert asyncio.run(cor.apply(KEV, UID, "s2", svc=svc, own=KEV)) == 2
     ca.note_correction(UID, "s-main", "bike shop", "pike shop", "it's a bike shop, not a pike shop", ["I manage a pike shop"])
     ca.note_correction(OTHER, "s2", "bike shop", "pike shop", "it's a bike shop, not a pike shop", ["I manage a pike shop"])
-    assert [type(e.fix).__name__ for e in ca._PENDING[UID, "s2"]] == ["_LateNote"] and ca._PENDING[UID, "s-main"][0].fix is None
+    assert [callable(e.fix) for e in ca._PENDING[UID, "s2"]] == [True] and ca._PENDING[UID, "s-main"][0].fix is None
     yield svc, col
     turn_forget.reset()
 
@@ -123,7 +124,7 @@ def test_a_topic_forget_that_changes_nothing_keeps_them(kept):
     res = asyncio.run(forget_topic.forget(svc, UID, "my uncle's money"))
     assert res.rows_left and not res.store_down and vc._CLEARED == {} and _approved(col) == before
     assert _held() == ["s-main", "s2"]
-    assert asyncio.run(cor.correct_fact(UID, "s2", ROW, TAUGHT, svc=svc)).fact == ROW.replace("beetroot", "pumpkins")
+    assert ca.correct_fact(UID, "s2", COMPACT, TAUGHT).fact == COMPACT.replace("beetroot", "pumpkins")
 
 
 @pytest.mark.parametrize("who", [None, "", 42, "  "])

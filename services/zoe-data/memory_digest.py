@@ -1280,14 +1280,13 @@ async def run_turn_digest(
                 pass
             # The SAME member corrected a value this turn holds, later in the same session ("it's actually a bike shop, not a
             # pike shop"), before this digest got the brain's slot: store the corrected value, the correcting words joining the
-            # evidence (correction_open_relation.correct_fact; a different identity never matches).
+            # evidence (correction_apply.correct_fact; a different identity never matches).
             fact_anchor_text = user_message
             fact_excerpt = turn_excerpt
             try:
                 import correction_apply as _ca
-                import correction_open_relation
 
-                fixed = await correction_open_relation.correct_fact(user_id, session_id, fact, user_message)
+                fixed = _ca.correct_fact(user_id, session_id, fact, user_message)
             except Exception:  # noqa: BLE001 - a correction lookup never takes the digest down
                 fixed = None
             if fixed is not None:
