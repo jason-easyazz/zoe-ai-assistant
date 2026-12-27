@@ -414,7 +414,7 @@ class Rig:
         monkeypatch.setattr(vt, "_run_voice_memory_passes", noop)
         monkeypatch.setattr(vt, "_voice_brain_kwargs", self._voice_brain_kwargs)
 
-        async def voice_save(session_id, user_text, reply, user_id, speaker_verified=None):
+        async def voice_save(session_id, user_text, reply, user_id, speaker_verified=None, **_k):
             if user_text:
                 db.add_message(session_id, "user", user_text, user_id)
             if reply:

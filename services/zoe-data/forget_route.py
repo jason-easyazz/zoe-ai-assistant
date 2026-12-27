@@ -184,4 +184,4 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
     if not reply:
         reply, outcome = forget_topic.UNFINISHED_REPLY, "unfinished"
     logger.info("FORGET_ROUTE lane=%s kind=%s outcome=%s", lane or "-", kind, outcome)       # never the words
-    return expert_dispatch.DispatchResult(domain="memory", reply=reply, intent=intent.name, tier="forget_route")
+    return expert_dispatch.DispatchResult(domain="memory", reply=reply, intent=intent.name, tier="forget_route", forget_claimed=True)

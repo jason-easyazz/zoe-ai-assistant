@@ -1061,7 +1061,7 @@ def _extract_memory_candidates(user_message: str, assistant_response: str):
 # every memory write the passes below make is dropped if the member is erased after that (``user_erase_gate.scheduled``).
 @_erase_gate.scheduled_at_call("user_id")
 async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str,
-                                     *, calendar_reask: bool = False):
+                                     *, calendar_reask: bool = False, forget_claimed: bool = False):
     """Single post-turn memory hook.
 
     Runs two passes in parallel:
@@ -1075,20 +1075,24 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
     early return, completed in ``finally`` — read via
     ``GET /api/memories/capture-status`` (internal token). Harness contract:
     ``scripts/perf/samantha_bar.py`` waits on it before scoring S7.
-    """
-    try:  # the struggle detector (this task already runs after the reply; a bounded put_nowait that never raises)
-        import struggle_detector
 
-        # the voice-mode lane appends the spoken-reply instructions to the message it processes: observe the user's words only
-        _words = user_message or ""
-        try:
-            from routers.voice_tts import _VOICE_SYSTEM_PROMPT_SUFFIX as _vsfx
-            _words = _words.split("\n" + _vsfx)[0]
+    ``forget_claimed``: the forget route owned the turn (``DispatchResult.forget_claimed``). Its forget is finished: nothing below reads
+    the words, so no second forget runs and nothing is captured.
+    """
+    if not forget_claimed:
+        try:  # the struggle detector (this task already runs after the reply; a bounded put_nowait that never raises)
+            import struggle_detector
+
+            # the voice-mode lane appends the spoken-reply instructions to the message it processes: observe the user's words only
+            _words = user_message or ""
+            try:
+                from routers.voice_tts import _VOICE_SYSTEM_PROMPT_SUFFIX as _vsfx
+                _words = _words.split("\n" + _vsfx)[0]
+            except Exception:  # noqa: BLE001
+                pass
+            struggle_detector.observe("chat", _words, assistant_response, user_id, session_id)
         except Exception:  # noqa: BLE001
             pass
-        struggle_detector.observe("chat", _words, assistant_response, user_id, session_id)
-    except Exception:  # noqa: BLE001
-        pass
     try:  # a person's turn just completed on this lane (fast paths never enter the brain slot): the passes below are post-turn
         import brain_slot_guard
 
@@ -1110,7 +1114,8 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         with _tf.capture_scope(user_id, _capture_words(user_message)):
             # the keyword is passed only when set: every other turn calls the implementation exactly as before
             ok = bool(await _persist_memory_candidates_impl(
-                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {})))
+                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {}),
+                **({"forget_claimed": True} if forget_claimed else {})))
     finally:
         memory_capture_stats.completed(user_id, ok=ok)
 
@@ -1171,9 +1176,14 @@ def _mark_turn_at() -> None:
 
 
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
-                                          assistant_response: str, *, calendar_reask: bool = False) -> bool:
+                                          assistant_response: str, *, calendar_reask: bool = False,
+                                          forget_claimed: bool = False) -> bool:
     """True when every memory pass ran cleanly (or there was nothing to capture);
     False when any pass raised — logged here, counted by the wrapper."""
+    # FIRST, before anything reads the words: a turn the forget route owned is a finished forget. "no, don't remember that! forget that"
+    # took the note Zoe had just named, and the raw words then read as a retraction further down: the turn before it went as well.
+    if forget_claimed:
+        return True
     # Nobody identified (the guest session or any other sentinel - "guest" only used to be checked): no durable memory pass
     # runs, for anyone (user_filters.is_unidentified; the same wall as the voice lane and MemoryService.ingest).
     from user_filters import is_unidentified as _is_unidentified
@@ -1983,7 +1993,8 @@ async def chat_stream_generator(
                 if _fp_comp:
                     yield emit(CustomEvent(name="zoe.component", value=_fp_comp))
                 asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, _fp_reply,
-                                                                 calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask"))
+                                                                 calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask",
+                                                                 forget_claimed=getattr(_fp_res, "forget_claimed", False)))
                 asyncio.ensure_future(_save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id, message_id=_claim_mid()))
                 yield emit(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id))
                 return
@@ -2842,6 +2853,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                         _persist_memory_candidates(
                             user_id, session_id, message_for_processing, _fp_reply,
                             calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask",
+                            forget_claimed=getattr(_fp_res, "forget_claimed", False),
                         )
                     )
                     await _save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id)

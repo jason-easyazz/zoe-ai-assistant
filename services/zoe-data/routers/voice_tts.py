@@ -3726,7 +3726,7 @@ async def _session_last_reply(session_id) -> Optional[str]:
 
 async def _schedule_voice_chat_save(
     session_id: str, user_text: str, reply: str, user_id: str,
-    speaker_verified: Optional[bool] = None,
+    speaker_verified: Optional[bool] = None, forget_claimed: bool = False,
 ) -> None:
     """Fire-and-forget: persist the reply of a voice exchange (and its user turn, unless ``voice_command`` already did) to chat_messages.
 
@@ -3751,7 +3751,7 @@ async def _schedule_voice_chat_save(
     try:
         import voice_session_bridge
 
-        voice_session_bridge.note_exchange(session_id, user_id, user_text, reply, speaker_verified)
+        voice_session_bridge.note_exchange(session_id, user_id, user_text, reply, speaker_verified, forget_claimed=forget_claimed)
     except Exception:  # noqa: BLE001 - the save below must run whatever the bridge does
         pass
     try:
@@ -3795,7 +3795,7 @@ async def _schedule_voice_chat_save(
 @_erase_gate.scheduled_at_call("user_id")
 async def _run_voice_memory_passes(
     user_text: str, reply: str, user_id: str, session_id: str,
-    speaker_verified: Optional[bool] = None, interrupted: bool = False,
+    speaker_verified: Optional[bool] = None, interrupted: bool = False, forget_claimed: bool = False,
 ) -> None:
     """Run both memory extraction passes for a completed voice exchange.
 
@@ -3808,12 +3808,16 @@ async def _run_voice_memory_passes(
     person-facts (the two person extractors) are not self-assertions and are unaffected.
 
     ``interrupted`` = the streamed reply ended early (barge-in / disconnect): only the struggle detector reads it.
+    ``forget_claimed`` = the forget route owned the turn (``DispatchResult.forget_claimed``): its forget is finished, so nothing below
+    reads the words and nothing is captured, not even for a named guest (mirrors chat's hook).
     """
     try:  # a person's turn just completed on this lane (fast paths never enter the brain slot): the post-turn passes below are fresh
         import brain_slot_guard
         brain_slot_guard.note_turn_completed()
     except Exception:  # noqa: BLE001
         pass
+    if forget_claimed:
+        return
     try:  # the struggle detector (post-turn, already off the reply path; a bounded put_nowait that never raises)
         import struggle_detector
 
@@ -4826,8 +4830,9 @@ async def voice_command(
             await _bc_xd.broadcast(_panel_channel(panel_id), "voice:done", {"panel_id": panel_id})
         except Exception:
             pass
-        await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
-        _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
+        _forgot = {"forget_claimed": True} if getattr(_xresult, "forget_claimed", False) else {}      # one fact for every step after the reply
+        await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified, **_forgot)
+        _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified, **_forgot))
         return {
             "ok": True, "panel_id": panel_id, "reply": reply_text,
             "audio_base64": _xaudio_b64, "content_type": _xct,

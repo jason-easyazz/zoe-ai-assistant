@@ -1009,6 +1009,8 @@ async def _forget_turn(text: str, claim, user_id: str, session_id: str, kwargs: 
     if profile_for(channel).get("forget_after_scope") and kwargs.get("phase") != "forget":
         return None
     res = await _provenance_tier(text, user_id, session_id, kwargs, forget=claim)
+    if res is not None:
+        res.forget_claimed = True      # the named note's forget is this turn's forget: the post-turn hook must not run another
     try:
         import forget_route
 
