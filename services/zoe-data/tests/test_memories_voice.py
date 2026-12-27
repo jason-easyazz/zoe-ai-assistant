@@ -578,7 +578,7 @@ def test_where_from_shows_exact_words_only_behind_a_fresh_pin(seeded):
 def test_forgetting_a_person_needs_a_fresh_pin_and_uses_the_existing_intent(seeded, monkeypatch):
     calls = []
 
-    async def forget_person(member, name):
+    async def forget_person(member, name, **_k):
         calls.append((member, name))
         return "Done - I've forgotten Marisol."
 
@@ -1050,13 +1050,11 @@ def test_panel_card_actions_need_the_review_capability(seeded, monkeypatch):
 
     import guest_policy
     monkeypatch.setattr(guest_policy, "require_feature_access", fake)
-    assert tap(seeded, token, item, "forget", "yes").status_code == 403
     assert tap(seeded, token, item, "wrong", "voice").status_code == 403
     assert any("dark roast" in t for t in approved(seeded)), "nothing changed"
     assert say("forget it", ME) is None, "no correction was armed"
     assert tap(seeded, token, item, "source").status_code == 200, "reading where it came from is not a review action"
-    denied["on"] = False
-    assert tap(seeded, token, item, "forget", "yes").status_code == 200
+    assert tap(seeded, token, item, "forget", "yes").status_code == 200, "one's own note: no role is asked"
     assert not any("dark roast" in t for t in approved(seeded))
 
 
@@ -1089,7 +1087,7 @@ def test_an_inferred_person_fact_is_not_said_as_told(env):
 
 
 # ── three more findings on #2144 ──────────────────────────────────────────────────────────────
-def test_a_child_card_cannot_forget_or_correct_even_with_a_member_mirror_role(env):
+def test_a_child_card_cannot_correct_even_with_a_member_mirror_role(env):
     # the card owner's role is read from the AUTHORITATIVE account (auth_users), not the users mirror chat writes as 'member'
     from types import SimpleNamespace
 

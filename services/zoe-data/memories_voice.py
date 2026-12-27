@@ -709,12 +709,13 @@ async def forget_fact(member: str, words: str, *, svc: Any = None) -> str:
     return reply
 
 
-async def forget_person(member: str, name: str) -> str:
+async def forget_person(member: str, name: str, *, ask_role: bool = True) -> str:
     """Forget a person through the EXISTING ``memory_forget_entity`` intent: the permanent forget ledger, the verbatim words,
-    the cascade (people row, edges, loops, the learned voice). The member's own calendar events and list items stay (owner D6)."""
+    the cascade (people row, edges, loops, the learned voice). The member's own calendar events and list items stay (owner D6).
+    ``ask_role=False``: the card's own button, behind the member's fresh PIN; a person can always forget their own things."""
     from intent_router import Intent, execute_intent
 
-    refused = await review_refusal(member)
+    refused = await review_refusal(member) if ask_role else None
     if refused:
         return refused
     return str(await execute_intent(Intent("memory_forget_entity", {"name": name}), member) or "")
