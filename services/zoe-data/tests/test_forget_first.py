@@ -359,15 +359,20 @@ def test_every_question_a_forget_ends_is_tested():
     assert sorted(m for m, _end in forget_route._OPEN_QUESTIONS) == sorted(q[0] for q in QUESTIONS)
 
 
-def test_which_one_is_over_after_a_forget(lanes):  # noqa: F811
-    """Through a real lane: the name said next answers nothing old."""
-    rig, _ran = lanes
-    two = ask_when_ambiguous.Ambiguity("person", "Yorrin", (ask_when_ambiguous.Candidate("p1", "Yorrin Vance", "niece"),), "Which Yorrin?")
-    for text, open_after in ((OTHER, True), (LIVE, False)):
-        ask_when_ambiguous.remember(rig.user, rig.chat_session, "text Yorrin I'm late", two)
-        if text == LIVE:
-            _by_route(_says(rig, "chat", text), "HANDLER REPLY")
-        assert ask_when_ambiguous.has_pending(rig.user, rig.chat_session) is open_after
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("between,answered", [(LIVE, False), (None, True)])
+def test_a_name_said_after_a_forget_answers_no_old_question(lanes, monkeypatch, lane, between, answered):  # noqa: F811
+    """"Which Yorrin?" - a forget - "Yorrin Vance": every word is really sent, through the lane. With no forget the name IS the answer."""
+    rig, ran = lanes
+    monkeypatch.setenv("ZOE_ASK_WHEN_AMBIGUOUS", "1")
+    two = ask_when_ambiguous.Ambiguity("person", "Yorrin", (ask_when_ambiguous.Candidate("p1", "Yorrin Vance", "niece"),
+                                                            ask_when_ambiguous.Candidate("p2", "Yorrin Pell", "colleague")), "Which Yorrin?")
+    session = {"chat": rig.chat_session, "chat_ns": rig.chat_ns_session, "voice": rig.voice_session}[lane]
+    ask_when_ambiguous.remember(rig.user, session, "text Yorrin I'm late", two)
+    if between:
+        _by_route(_says(rig, lane, between), "HANDLER REPLY")
+    out = _says(rig, lane, "Yorrin Vance")
+    assert out.brain_reached and ("I'm late" in out.brain_message) is answered and len(ran) == int(bool(between)), out.brain_message
 
 
 @pytest.mark.parametrize("lane", LANES)

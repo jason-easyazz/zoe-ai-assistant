@@ -6,11 +6,11 @@ no forget tool: it said the notes were removed and nothing had been.
 
 The contract:
 
-* ``decide`` says whether a turn is a forget the forget route owns, and what it names. The detector is
-  ``turn_forget.is_forget_instruction``, asked here, and ONLY here, also about the words without their politeness ("could you forget
-  that?"), plus ``forget_topic.no_target``; the reading is ``intent_router.detect_intent`` / ``forget_topic.parse``. Every other caller of
-  that detector keeps its own rule and adds "or this turn was claimed" (``turn_forget.claimed``): widening the detector itself put
-  "could you forget about dinner" off the record.
+* ``decide`` says whether a turn is a forget the forget route owns, and makes its ``Claim``. The words are normalised ONCE (``_normalise``:
+  no politeness, no opener, no closing "?"), and the claim, the intent's slots and every handler read that one value. The detector is
+  ``turn_forget.is_forget_instruction``, asked here, and ONLY here, also about the normalised words, plus ``forget_topic.no_target``; the
+  reading is ``intent_router.detect_intent`` / ``forget_topic.parse``. Every other caller of that detector keeps its own rule and adds "or this
+  turn was claimed" (``turn_forget.claimed``): widening the detector itself put "could you forget about dinner" off the record.
 * ``answer`` runs the EXISTING handlers (``execute_intent``) and always returns a reply for a turn ``decide`` claimed: a handler
   that fails or says nothing becomes the honest unfinished line, a target nobody can name is asked for. Never the brain.
 * Caller: ``fast_tiers.resolve`` (``_forget_turn``), first of every tier but the distress hand-off. The voice lane asks for it itself
@@ -28,17 +28,20 @@ questions and reported speech about forgetting, and "forget the milk".
 from __future__ import annotations
 
 import logging
+import re
 import sys
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
-#: slot of a claimed forget with nothing to look up: ``"who"`` (a pronoun) or ``"everything"``
+#: slot of a claimed forget with nothing to look up: ``"who"`` (a pronoun), ``"everything"`` or ``"which"`` ("that note", and none was named)
 UNRESOLVED = "unresolved"
 WHO_REPLY = "Who should I forget about? Give me the name and I'll do it."
 EVERYTHING_REPLY = ("I can't forget everything at once, so nothing was changed. "
                     "Tell me one person or thing to forget and I'll do that.")
 GUEST_REPLY = "I don't keep memories in guest sessions, so there's nothing for me to forget."
+WHICH_REPLY = "Which one should I forget? Tell me what it's about and I'll do it."
+_NO_TARGET_REPLIES = {"who": WHO_REPLY, "everything": EVERYTHING_REPLY, "which": WHICH_REPLY}
 _FORGET_INTENTS = ("memory_forget_entity", "memory_forget_last")
 
 
@@ -70,46 +73,87 @@ def end_open_questions(user_id: str, session_id: str, panel_id: str = "") -> Non
             logger.warning("forget_route could not end an open question (%s): %s", module, type(exc).__name__)
 
 
-def decide(text: str) -> Optional[Any]:
-    """The forget intent this turn is, or None when the forget route does not own it. Pure; never raises."""
+class Claim(NamedTuple):
+    """A turn the forget route owns. Every handler it is sent to reads ``normalised``, never the words as said: a matcher given
+    "could you forget that?" did not know it, and an unrelated turn was forgotten instead of the note Zoe had just named."""
+    intent: Any             # intent_router.Intent, read from ``normalised``
+    normalised: str         # the request without its politeness, openers and closing "?" (``_normalise``); the only copy
+    kind: str               # last | name | topic | who | everything | which
+    claimed: bool = True
+
+    @property
+    def name(self) -> str:
+        return self.intent.name
+
+
+#: a closing "Zoe" straight after a word: whom the forget is ABOUT ("... about my friend Zoe, please"), unless that word only points ("forget
+#: that zoe"): then, as after a comma, it is whom the words are said to. Taken for politeness, "my friend Zoe" became "my friend"
+_CLOSING_ZOE_RE = re.compile(r"(?P<word>[\w'’]+)(?P<gap>\s+)(?P<zoe>zoe)\b(?=(?:[\s,.!?;:-]*\b(?:please|for\s+me|thanks|thank\s+you|zoe)\b)*\W*$)",
+                             re.IGNORECASE)
+_POINTS = frozenset({"that", "this", "it", "one", "note", "fact", "memory", "said", "you", "me", "him", "her", "them", "please", "thanks"})
+#: a retraction of what was SAID keeps its words; one that only points ("no, don't remember that! forget that") is "forget that"
+_OF_WHAT_WAS_SAID_RE = re.compile(r"\b(?:said|told|tell|mentioned|asked|last\s+thing)\b", re.IGNORECASE)
+#: "forget that note" names a kind of thing and no thing: the note Zoe just named, or a question
+_WHICH_RE = re.compile(r"^\s*forget\s+(?:that|this)\s+(?:note|fact|memory)\s*$", re.IGNORECASE)
+
+
+def _normalise(text: str) -> str:
+    """``text`` without what only makes it polite ("could you please", "for me"), its openers ("no,", "sorry,", "ok") and its closing marks. The
+    ONE strip of the route."""
+    from conversation_cues import strip_command_filler
+    from memory_quality import _FORGET_OPENER
+
+    out = (text or "").strip()
+    out = _CLOSING_ZOE_RE.sub(lambda m: m.group(0) if m.group("word").lower() in _POINTS else m.group(0) + "_", out)      # "Zoe_": no politeness
+    for _ in range(8):
+        before = out
+        out = strip_command_filler(re.sub(r"^[\s,.!?;:-]*" + _FORGET_OPENER, "", out, flags=re.IGNORECASE)).strip()
+        if out == before:
+            break
+    return re.sub(r"(?i)\b(zoe)_", r"\1", out).rstrip(" \t\n.,!?;:")
+
+
+def decide(text: str) -> Optional[Claim]:
+    """The ``Claim`` this turn is, or None when the forget route does not own it. Pure; never raises."""
     try:
         import forget_topic
         import turn_forget
-        from conversation_cues import strip_command_filler
 
-        bare = strip_command_filler(text or "")
-        target = forget_topic.no_target(bare)
+        bare = _normalise(text)
+        target = forget_topic.no_target(bare) or ("which" if _WHICH_RE.match(bare) else None)
         if not (target or turn_forget.is_forget_instruction(text) or turn_forget.is_forget_instruction(bare)):
             return None
         import fast_tiers
         from intent_router import Intent, detect_intent
 
         if target:
-            return Intent("memory_forget_entity", {UNRESOLVED: target})
-        found = detect_intent(text, log_miss=False)
-        if found is not None and found.name in _FORGET_INTENTS:
-            if found.name == "memory_forget_last" and not fast_tiers._explicit_forget(bare):
+            return Claim(Intent("memory_forget_entity", {UNRESOLVED: target}), bare, target)
+        found = detect_intent(bare, log_miss=False)
+        if found is None or found.name not in _FORGET_INTENTS:
+            topic = forget_topic.parse(bare)                   # another keyword inside the topic claimed the words
+            return Claim(Intent("memory_forget_entity", {"topic": topic}), bare, "topic") if topic else None
+        if found.name == "memory_forget_last":
+            if not fast_tiers._explicit_forget(bare):
                 return None                                    # "delete that": the router head's call, as before
-            if found.slots.get("name") and not forget_topic.quantified(bare):
-                return None                                    # "forget about Dana" is also "never mind Dana": the head's call, as before
-            return found
-        topic = forget_topic.parse(bare)                       # another keyword inside the topic claimed the words
-        return Intent("memory_forget_entity", {"topic": topic}) if topic else None
+            return Claim(found, bare if _OF_WHAT_WAS_SAID_RE.search(bare) else "forget that", "last")
+        if found.slots.get("name") and not forget_topic.quantified(bare):
+            return None                                        # "forget about Dana" is also "never mind Dana": the head's call, as before
+        return Claim(found, bare, "topic" if found.slots.get("topic") else "name")
     except Exception as exc:  # noqa: BLE001 - deciding must never break a turn
         logger.warning("forget_route decide failed: %s", type(exc).__name__)
         return None
 
 
-async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = None, lane: str = "") -> Optional[Any]:
-    """The forget route's ``DispatchResult`` for ``text``, or None when ``decide`` does not claim it. Never raises."""
-    intent = decide(text)
-    if intent is None:
+async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = None, lane: str = "", claim: Optional[Claim] = None) -> Optional[Any]:
+    """The forget route's ``DispatchResult`` for ``text`` (or for the ``claim`` its caller already has), or None when ``decide`` does not claim
+    it. Never raises."""
+    claim = claim or decide(text)
+    if claim is None:
         return None
     import expert_dispatch
     import forget_topic
 
-    slots = intent.slots or {}
-    kind = slots.get(UNRESOLVED) or ("last" if intent.name == "memory_forget_last" else "topic" if slots.get("topic") else "name")
+    intent, kind = claim.intent, claim.kind
     reply, outcome = "", "answered"
     try:
         from memory_service import is_guest_memory_user
@@ -118,8 +162,8 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
             from provenance_answers import UNVERIFIED_SPEAKER_REPLY
 
             reply, outcome = UNVERIFIED_SPEAKER_REPLY, "unverified"
-        elif slots.get(UNRESOLVED):
-            reply = GUEST_REPLY if is_guest_memory_user(user_id) else WHO_REPLY if kind == "who" else EVERYTHING_REPLY
+        elif kind in _NO_TARGET_REPLIES:
+            reply = GUEST_REPLY if is_guest_memory_user(user_id) else _NO_TARGET_REPLIES[kind]
             outcome = "no_target"
         else:
             import intent_router

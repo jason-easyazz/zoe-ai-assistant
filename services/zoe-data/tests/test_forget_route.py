@@ -541,6 +541,103 @@ def test_a_store_that_is_down_is_never_done_or_not_found(svc, monkeypatch):
     assert "Done" not in reply and "don't have anything" not in reply, reply
 
 
+# ── one request, one reading: every handler gets the claim's normalised words ─────────────────────────────────
+
+PLEASE = [(a, b) for a in ("", "please ", "could you ", "can you please ", "would you ", "hey zoe, ", "zoe could you ", "ok zoe, can you ", "no, ", "no, please ",
+                           "actually, ", "sorry, could you ", "just ", "i'd like you to ") for b in ("", "?", ".", " please", " please?", ", thank you", " for me?")]
+#: the plain wording -> what it forgets of what ``_household`` holds, right after an answer named the note
+PLAIN = {"forget that": {"note"}, "forget that one": {"note"}, "forget that note": {"note"}, "forget this memory": {"note"}, "don't remember that": {"note"},
+         "no, don't remember that! forget that": {"note"},
+         "forget what I just said": {"turn"}, "forget the last thing I said": {"turn"}, "forget that I said that": {"turn"},
+         LIVE: {"yorrin"}, "forget everything about Yorrin": {"yorrin"}, "forget everything I told you about my niece Yorrin": {"yorrin"},
+         "forget what I told you about the garden shed": {"shed"}, "forget that my friend Zoe likes rowing": {"zoe"}, "forget everything I told you about my friend Zoe": {"zoe"},
+         "forget everything about her": set(), "forget everything you know about me": set(), "forget everything I told you": set()}
+#: with no note named, these point at the turn before, or at nothing
+UNNAMED = {"forget that": {"turn"}, "forget that one": {"turn"}, "forget that note": set(), "forget this memory": set(), "don't remember that": {"turn"},
+           "no, don't remember that! forget that": {"turn"}}
+_N = iter(range(10 ** 6))
+
+
+def _household(svc, text, *, named=True):
+    """A member with five notes who says ``text`` right after an answer (which named one of them): the REAL tiers, handlers and store. What
+    was forgotten, the reply, the tier."""
+    import memory_provenance as mp
+
+    n = next(_N)
+    user, turn = f"member-fx-polite-{n}", "User's cousin Pellam keeps bees"
+    notes = {"note": "User's neighbour Orla bakes bread", "turn": turn, "yorrin": FACT, "shed": "User painted the garden shed green", "zoe": "User's friend Zoe likes rowing"}
+    svc._col.rows.clear()
+    for key, fact in notes.items():
+        said = {"user_turn_id": sorted(turn_forget.extractor_turn_ids("my cousin Pellam keeps bees"))[0]} if key == "turn" else {}
+        _seed(svc, f"{key}-{n}", fact, owner=user, dist=NEAR, **said)
+    for said in ("my cousin Pellam keeps bees", text):
+        turn_forget.note_user_turn(user, said)
+    mp.note_user_turn(user, "my cousin Pellam keeps bees", "s")
+    if named:
+        mp.mark_explained(user, f"note-{n}", text=notes["note"])
+    out = asyncio.run(fast_tiers.resolve(text, user, "s", channel="chat"))
+    return {k for k in notes if _status(svc, f"{k}-{n}") != "approved"}, getattr(out, "reply", None), getattr(out, "tier", None)
+
+
+@pytest.mark.parametrize("plain", list(PLAIN))
+def test_every_polite_form_does_what_its_plain_form_does(svc, plain):
+    for named, want in ((True, PLAIN[plain]), (False, UNNAMED.get(plain, PLAIN[plain]))):
+        said = _household(svc, plain, named=named)
+        assert said[0] == want and said[2] == ("provenance" if named and want == {"note"} else "forget_route"), said
+        for before, after in PLEASE:
+            text = f"{before}{plain}{after}"
+            claim = forget_route.decide(text)
+            assert claim is not None and claim.normalised == forget_route.decide(plain).normalised and claim.kind == forget_route.decide(plain).kind, text
+            assert _household(svc, text, named=named) == said, text
+
+
+def test_the_reviews_case_the_named_note_goes_and_the_turn_before_it_stays(svc):
+    assert _household(svc, "could you forget that?")[0] == {"note"}
+
+
+def test_control_the_words_as_said_passed_down_forget_an_unrelated_turn(svc, monkeypatch):
+    """What this pull request did before."""
+    real = forget_route.decide
+    monkeypatch.setattr(forget_route, "decide", lambda t: (c := real(t)) and c._replace(normalised=t))
+    assert _household(svc, "could you forget that?")[0] == {"turn"} and _household(svc, "forget that")[0] == {"note"}
+
+
+@pytest.mark.parametrize("text", ["could you forget that?", "please forget that", "forget that zoe"])
+def test_a_tapped_memory_gets_the_normalised_words_too(monkeypatch, text):
+    import memories_voice
+
+    got: list = []
+
+    async def tier(words, *_a, **_k):
+        got.append(words)
+
+    async def forget_nothing(*_a, **_k):
+        return "HANDLER REPLY"
+    monkeypatch.setattr(memories_voice, "tier", tier)
+    monkeypatch.setattr(intent_router, "execute_intent", forget_nothing)
+    assert asyncio.run(fast_tiers.resolve(text, "member-fx-tap", "s", channel="voice", phase="forget")).reply == "HANDLER REPLY" and got == ["forget that"]
+
+
+@pytest.mark.parametrize("text,topic", [
+    ("forget everything I told you about my friend Zoe", "my friend Zoe"), ("could you forget everything I told you about my friend Zoe, please?", "my friend Zoe"),
+    ("zoe, forget everything I told you about my friend Zoe zoe", "my friend Zoe"), ("forget what I told you about the garden shed, zoe", "the garden shed"),
+    ("could you forget what I told you about the garden shed for me", "the garden shed")])
+def test_a_person_called_zoe_is_never_taken_for_politeness(text, topic):
+    """"my friend Zoe" without the name was "my friend": every friend."""
+    assert forget_route.decide(text).intent.slots["topic"] == topic
+
+
+def test_the_record_keeps_the_words_as_said(monkeypatch):
+    """Only the handlers read the normalised words: the turn is counted as it was saved."""
+    import memory_provenance as mp
+
+    seen: list = []
+    monkeypatch.setattr(mp, "note_user_turn", lambda _u, t, *_a, **_k: seen.append(t))
+    monkeypatch.setattr(mp, "claim_turn", lambda _u, t, **_k: seen.append(t))
+    asyncio.run(fast_tiers.resolve("could you forget that?", "member-fx-said", "s", channel="telegram"))
+    assert seen == ["could you forget that?"] * 2
+
+
 # ── "forget that" never points at the request itself (chat notes the request before it is routed) ─────────────
 
 TEACH = "my niece Yorrin moved to Lunbridge last year"
@@ -800,7 +897,7 @@ def test_only_the_claim_reads_a_forget_without_its_politeness():
         return {f.name for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name != name
                 for n in ast.walk(f) if name in (getattr(n, "id", None), getattr(n, "attr", None)) or (isinstance(n, ast.alias) and n.name == name)}
     assert users("turn_forget.py", "strip_command_filler") == users("forget_topic.py", "strip_command_filler") == users("memory_quality.py", "strip_command_filler") == set()
-    assert users("forget_route.py", "strip_command_filler") == {"decide"}
+    assert users("forget_route.py", "strip_command_filler") == {"_normalise"} and users("forget_route.py", "_normalise") == {"decide"}
     files = [p.relative_to(here).as_posix() for d in (here, here / "routers") for p in sorted(d.glob("*.py"))]
     assert {(p, f) for p in files for f in users(p, "no_target")} == {("forget_route.py", "decide")}
     assert {(p, f) for p in files for f in users(p, "is_forget_instruction")} == {          # a new caller: main's rule, or ``claimed`` too

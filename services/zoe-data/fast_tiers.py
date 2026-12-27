@@ -984,17 +984,17 @@ async def resolve(
         return None
 
 
-def _is_forget(text: str) -> bool:
-    """Does the forget route own this turn (``forget_route.decide``)? NEVER raises."""
+def _forget_claim(text: str):
+    """The forget route's claim on this turn (``forget_route.decide``), or None. NEVER raises."""
     try:
         import forget_route
 
-        return forget_route.decide(text) is not None
+        return forget_route.decide(text)
     except Exception:  # noqa: BLE001
-        return False
+        return None
 
 
-async def _forget_turn(text: str, user_id: str, session_id: str, kwargs: dict):
+async def _forget_turn(text: str, claim, user_id: str, session_id: str, kwargs: dict):
     """The answer to a turn the forget route owns. It runs before every tier that can take a turn as the answer to something Zoe asked,
     showed or said (``_resolve_tiers``), so no open question, card or router ever sees the words. In order:
 
@@ -1002,19 +1002,20 @@ async def _forget_turn(text: str, user_id: str, session_id: str, kwargs: dict):
     2. What Zoe had asked before is over: the member moved on, and a later "yes" must not answer it.
     3. ``forget_route.answer``.
 
+    The handlers read ``claim.normalised``; ``text``, the words as said, only numbers and records the turn.
     A channel whose profile says ``forget_after_scope`` gets None unless it asks with ``phase="forget"``, once it knows the member.
     NEVER raises."""
     channel, ctx = kwargs.get("channel"), kwargs.get("extra_ctx") or {}
     if profile_for(channel).get("forget_after_scope") and kwargs.get("phase") != "forget":
         return None
-    res = await _provenance_tier(text, user_id, session_id, kwargs, forget=True)
+    res = await _provenance_tier(text, user_id, session_id, kwargs, forget=claim)
     try:
         import forget_route
 
         forget_route.end_open_questions(user_id, session_id, str(ctx.get("panel_id") or ""))
         if res is not None:
             return res
-        res = await forget_route.answer(text, user_id, speaker_verified=ctx.get("speaker_verified"), lane=channel or "")
+        res = await forget_route.answer(text, user_id, speaker_verified=ctx.get("speaker_verified"), lane=channel or "", claim=claim)
     except Exception as exc:  # never let the tier break a turn
         logger.warning("fast_tiers forget turn failed (non-fatal): %s", type(exc).__name__)
         return res
@@ -1063,10 +1064,10 @@ import functools as _functools
 _resolve_core = resolve
 
 
-async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dict, *, forget: bool = False):
+async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dict, *, forget=None):
     """The provenance / memory-control tier, or None. Numbers the turn and claims an off-the-record turn FIRST (every turn, so the
-    ledger stays aligned), then answers a recognised shape. ``forget``: the forget route owns this turn, so only "forget that" said of
-    a row Zoe just named is answered here; any other forget is never read as the correction of that row. NEVER raises."""
+    ledger stays aligned), then answers a recognised shape. ``forget``: the forget route's claim on this turn, so only "forget that" said of
+    a row Zoe just named is answered here, from the claim's normalised words; any other forget is never read as the correction of that row. NEVER raises."""
     try:
         import memory_provenance as _mp
 
@@ -1079,8 +1080,10 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
         _mp.claim_turn(uid, text)
         import provenance_answers as _pa
 
-        if forget and not _pa.is_forget_it(text):
-            return None
+        if forget is not None:
+            text = forget.normalised
+            if not _pa.is_forget_it(text):
+                return None
         # memories by voice (ZOE_MEMORIES_VOICE, default OFF = returns before any work): on a panel, "what do you know about me?"
         # answers for the TURN's member (voice session / fresh PIN) with a private card; "forget that I ..." and the tapped-row
         # correction go through the existing audited forget / correction paths. Inside this tier so the turn is numbered first.
@@ -1328,7 +1331,7 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
 
     # A forget instruction is the forget route's: no tier below may take it as an answer, a correction or a command (a dry replay
     # erases nothing and runs as any other turn).
-    claimed = kwargs.get("allow_writes") is not False and _is_forget(text)
+    claimed = _forget_claim(text) if kwargs.get("allow_writes") is not False else None
     if kwargs.get("phase") == ("domain" if claimed else "forget"):
         return None
     if kwargs.get("phase") == "domain" and await _offer_reply_deferred():
@@ -1343,7 +1346,7 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
             if answered is not None:
                 return answered
         if claimed:
-            return await _forget_turn(text, user_id, session_id, kwargs)
+            return await _forget_turn(text, claimed, user_id, session_id, kwargs)
         # "No, Friday" right after a typed calendar answer: the read for Friday, before the feedback / correction / hold-the-fact
         # tiers can take it for a dispute of a stored fact. Only when the previous turn left a calendar memo.
         if calendar_memo is not None:
