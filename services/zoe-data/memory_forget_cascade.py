@@ -229,9 +229,6 @@ async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: 
         import value_correction
 
         value_correction.forget_matching(user_id, rx)
-        import correction_apply
-
-        correction_apply.clear_pending(user_id)      # the corrections kept for a digest still in flight
     except Exception:  # noqa: BLE001
         pass
 
@@ -616,9 +613,6 @@ async def forget_derived(user_id: str, texts, *, db=None, night: bool = True, al
         import value_correction
 
         value_correction.forget_in_texts(user_id, texts)
-        import correction_apply
-
-        correction_apply.clear_pending(user_id)
     except Exception:  # noqa: BLE001
         pass
     if res.failed:
