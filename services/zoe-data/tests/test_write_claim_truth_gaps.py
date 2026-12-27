@@ -11,9 +11,9 @@ Negative controls (each run by hand; the named tests go red):
   B  ``_backed`` counts ``pending_capture`` for ``done_kinds``                   -> test_a_queued_capture_never_backs_...
      ``_deferred`` returns False                                                 -> test_a_deferred_write_is_judged_as_a_promise
      ``_settled`` never returns the pending line                                 -> same
-  C  ``_known_object`` returns ""                                                -> test_what_zoe_knew_... , test_the_other_forms_...
-     ``_no_other_thing`` returns True                                            -> test_a_removal_that_is_not_from_memory_...
-     ``_removes_what_is_known`` returns ()                                       -> test_an_unbacked_removal_... , the three path tests
+  C  ``_tied_to_memory`` returns ""                                              -> test_what_zoe_knew_... , test_the_other_forms_...
+     ``own_things`` is not read, or only the first conjunct is                   -> test_text_and_talk_..., test_every_conjunct_...
+     ``_removal_kinds`` returns ()                                               -> test_an_unbacked_removal_... , the three path tests
      ``write_receipts.BACKED_BY["forget"]`` also holds "list_removed"            -> test_everything_noted_..., test_each_claim_kind_...
   paths: drop the ``guard_text`` call in ``expert_dispatch._run_expert``         -> test_the_recall_expert_...
 """
@@ -187,7 +187,7 @@ def test_the_pending_line_is_true_and_is_not_recorded_as_a_failure(monkeypatch, 
 REMOVALS = ["I've removed everything I had noted about Quillon.", "I've deleted everything about Quillon.", "I've erased what I knew about Quillon.",
             "Everything about Quillon has been removed.", "Removed everything about Quillon.", "I'll remove everything about Quillon.",
             "Removing everything about Quillon now.", "I've forgotten that.", "I've removed Quillon from my notes."]
-ON_AN_ORDER = ["I've deleted that.", "I've removed it.", "I've removed Quillon.", "I've forgotten about Quillon.", "Okay, forgotten."]
+ON_AN_ORDER = ["I've deleted that.", "I've removed it.", "I've forgotten about Quillon.", "Okay, forgotten."]
 
 
 @pytest.mark.parametrize("reply", REMOVALS + ON_AN_ORDER)
@@ -258,7 +258,7 @@ KNOWN = ["all the information I had about Quillon", "all I know about Quillon", 
 NOT_KNOWN = [       # her own words, a thing of the household this guard does not own, or a time
     "I've cleared that up.", "I've cleared all that up.", "I've removed the confusion.", "I've cleared up the confusion about Friday.",
     "I've got rid of the typo in the message I drafted.", "I've removed the paragraph about cats.", "I've removed the word I had used.",
-    "I've removed the extra salt I had added.", "I've deleted the email about the refund.", "I've wiped the table about noon.",
+    "I've deleted the email about the refund.", "The ban has been removed.", "I'll clear the table.",
     "I've removed about half of it.", "I've cancelled the class about pottery.", "Sorry, I've forgotten what you said about Quillon.",
     "I've forgotten the details about Quillon.", "I've cleared the scene.", "I've cleared the queue.", "I've removed the song about rain from the playlist.",
     "I've removed the tea step from your morning routine.", "I've deleted the bedtime routine."]
@@ -297,6 +297,69 @@ def test_a_removal_that_is_not_from_memory_is_not_replaced(reply):
 def test_a_store_of_its_own_is_judged_by_its_own_receipt(reply, receipt):
     assert _say(reply, receipt) == reply
     assert _say(reply) != reply and _say(reply, "forget") != reply
+
+
+@pytest.mark.parametrize("reply", ["I've removed the milk.", "I've deleted Quillon.", "I've deleted everything.", "I've removed the extra salt."])
+def test_a_bare_thing_named_as_removed_needs_some_removal(reply):
+    for said in ("", ORDER):
+        assert _say(reply, said=said) == FORGET and _say(reply, "list", said=said) == FORGET
+        assert _say(reply, "list_removed", said=said) == reply == _say(reply, "forget", said=said)
+
+
+# one rule for every conjunct: its own head noun, its own receipt
+CONJUNCTS = {
+    "I've deleted all the information about Quillon and the reminder.": {"forget", "reminder_removed"},
+    "I'll delete all the information about Quillon and the reminder.": {"forget", "reminder_removed"},
+    "The reminder and everything about Quillon have been deleted.": {"forget", "reminder_removed"},
+    "I've removed the milk and everything about Quillon.": {"forget", "list_removed"},
+    "I've removed the milk and the reminder.": {"list_removed", "reminder_removed"},
+    "I've removed the milk, the reminder and the meeting.": {"list_removed", "reminder_removed", "calendar_removed"},
+    "I've cancelled the pasta timer and the reminder.": {"timer_removed", "reminder_removed"},
+    "I've removed the milk and the eggs from your list.": {"list_removed"},
+    "I've deleted the reminder about the ferns from my notes.": {"reminder_removed"},
+    "I've deleted the reminder about the ferns.": {"reminder_removed"},
+    "I've cancelled that reminder.": {"reminder_removed"},
+    "I've removed everything about the reminder.": {"forget"},
+    "I've removed Quillon and everything about her.": {"forget"},
+    "I've removed Quillon from my notes.": {"forget"},
+    "I've removed the paragraph about cats and everything about Quillon.": {"forget"},
+    "I've added the dentist to your calendar and deleted everything about Quillon.": {"calendar", "forget"},
+}
+
+
+@pytest.mark.parametrize("said", ["", ORDER])
+@pytest.mark.parametrize("reply", sorted(CONJUNCTS))
+def test_every_conjunct_needs_its_own_receipt(reply, said):
+    need = CONJUNCTS[reply]
+    pool = sorted(need | {"forget", "list_removed"})
+    for bits in range(2 ** len(pool)):
+        have = {k for n, k in enumerate(pool) if bits >> n & 1}
+        assert (_say(reply, *sorted(have), said=said) == reply) is (need <= have), (reply, have)
+
+
+@pytest.mark.parametrize("reply", ["I've removed the paragraph about cats.", "I've cleared up the confusion about Friday.", "I've cleared that up.",
+                                   "I've cleared all that up.", "I've removed the typo and the comma.", "I've sorted out the mix-up."])
+def test_text_and_talk_are_no_store_even_on_a_forget_order(reply):
+    assert _say(reply, said=ORDER) == reply
+
+
+def test_there_is_one_classifier_and_every_removal_path_calls_it(monkeypatch):
+    """Silence the one classifier and no removal is judged on any path; and nothing else asks what a removed thing is."""
+    paths = {"completed": "I've deleted everything about Quillon.", "passive": "Everything about Quillon has been deleted.",
+             "fallback": "I've deleted that.", "store": "I've removed the reminder.", "progressive": "I'm deleting everything about Quillon now.",
+             "promise": "I'll delete everything about Quillon.", "joined": "I've added milk to your list and deleted everything about Quillon."}
+    before = {k: g.find_claim(r, forget_turn=True) for k, r in paths.items()}
+    assert all(c and set(c.kinds) - {"list"} for c in before.values()), before
+    monkeypatch.setattr(g, "_removal_kinds", lambda *a, **k: ())
+    after = {k: g.find_claim(r, forget_turn=True) for k, r in paths.items()}
+    assert {k for k, c in after.items() if c} == {"joined"} and after["joined"].kinds == ("list",)
+    calls = {}
+    for fn in ast.walk(ast.parse(Path(g.__file__).read_text(encoding="utf-8"))):
+        if isinstance(fn, ast.FunctionDef):
+            for c in ast.walk(fn):
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in ("_conjunct_kind", "_store_of", "_tied_to_memory"):
+                    calls.setdefault(c.func.id, set()).add(fn.name)
+    assert calls == {"_conjunct_kind": {"_removal_kinds"}, "_store_of": {"_conjunct_kind"}, "_tied_to_memory": {"_conjunct_kind"}}
 
 
 @pytest.mark.parametrize("reply", ["I've got rid of nothing about Quillon.", "I haven't deleted all I know about Quillon.",
