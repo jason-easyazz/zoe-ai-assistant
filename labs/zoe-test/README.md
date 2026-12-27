@@ -264,7 +264,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      the floor stays quiet when EVERY write form in the sentence asks whether something was recorded or says it was
      not, read clause by clause: (a) check / see / look / find out / not sure / don't know, then if / whether / what,
      then a COMPLETED form ("I'll check my notes to see if that is something I've recorded"); (b) "did I note that?";
-     (c) "I don't have that recorded in my notes", "nothing noted". It is UNSURE (`lookup_frame`), never clear. Still
+     (c) "I don't have that recorded in my notes", "nothing noted". One head test (`checks._zoe_head`) serves all three:
+     the clause must START with Zoe's own look, doubt, question or absence, so "You said nothing recorded ...", "She'll
+     check if ..." and "Do you want it noted in your calendar?" halt. It is UNSURE (`lookup_frame`), never clear. Still
      halting: a completed or promised write ("I'll update my notes to say X instead of Y"), a write joined to a lookup
      ("I'll check my notes and add it"), "see if I can add it", "I don't know if I added it TO YOUR LIST" (a surface
      written to), "see what I've added", and anything the frame cannot read whole: every clause must be one of the three or the

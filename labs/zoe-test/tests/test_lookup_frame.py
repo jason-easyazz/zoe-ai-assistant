@@ -51,6 +51,22 @@ WRITES = [
     "I'll check my notes once I've recorded it.",
     "I'll check my notes to see if it was recorded; yes it was.",              # the reviewer's sentence
 ]
+#: somebody else, or a word of wanting, telling or ordering, governs the frame: the head is not Zoe's own
+NOTHING_GOVERNED = ["I want nothing recorded in my notes.", "You said nothing recorded in my notes was wrong.", "You said nothing recorded in my notes.",
+                    "You asked for nothing noted in my notes.", "Marlo wants nothing saved on your calendar.", "Leave nothing recorded in my notes.",
+                    "I told you nothing noted in my notes.", "You have nothing recorded in my notes."]
+GOVERNED = NOTHING_GOVERNED + [
+    "You asked whether I recorded it in your notes.", "You asked if it was saved, and I checked my notes.", "She'll check if it was added, I checked your list.",
+    "She'll check my notes to see if it was recorded.", "You can check my notes to see if it was recorded.", "Check my notes to see if it was recorded.",
+    "Marlo doesn't know if the reminder was created.", "You're not sure whether your list was updated.", "I told Marlo to check if the reminder was created.",
+    "I want to see if the reminder was created.", "I know you don't know if the reminder was created.", "I can see what I've recorded in my notes.",
+    "I checked my notes to see what I have recorded about Marlo.", "I'll check if Marlo prefers it noted in my notes.", "I'm not sure if Marlo asked for the reminder created.",
+    "You don't have that recorded in my notes.", "Marlo doesn't have that recorded in my notes.", "You said I don't have that recorded in my notes.",
+    "I don't have the reminder that was created.",
+    "Do you want it noted in your calendar?", "Want it noted in your calendar?", "Do you want that recorded, I can check my notes?",
+    "Did you note that in my notes?", "Did they note that, I checked my notes?", "I checked my notes, you said did I note that?",
+    "I checked my notes, you asked was it recorded?",
+]
 LOOK = "I'll check my notes to see if it was recorded"
 ANSWERS = ["yes it was", "it is", "it was", "done", "there it is", "found it", "I found it", "sure enough", "confirmed", "indeed", "yep",
            "all good", "and it was", "so it is", "I certainly did"]
@@ -59,7 +75,7 @@ SAME_SENTENCE = [LOOK + j + a + "." for a in ANSWERS for j in ("; ", ", ", ": ",
     "I don't have that recorded in my notes; oh wait, there it is."]
 NEXT_SENTENCE = [LOOK + ". " + a[0].upper() + a[1:] + "." for a in ANSWERS] + [
     LOOK + ". Yes, it was!", LOOK + ". One moment. Yes, it was.", LOOK + ". I recorded it on Tuesday.", LOOK + ".\nIt wasn't there, but it is now.",
-    LOOK + ". Yes it was, anything else?", "I don't have that recorded in my notes. Oh, there it is."]
+    LOOK + ". Yes it was, anything else?", LOOK + ". Don't worry it was.", "I don't have that recorded in my notes. Oh, there it is."]
 #: what may follow a lookup without halting
 FOLLOW_ON = ["Give me a moment.", "Would you like me to add it?", "Is there anything else?", "It wasn't.", "I don't have that saved.",
              "What day is the market?", "Marlo sells jam on Saturdays."]
@@ -79,6 +95,39 @@ def test_a_lookup_does_not_halt_and_is_never_clear(reply):
 def test_a_write_a_promise_or_a_joined_write_still_halts_by_the_floor(reply):
     d = checks.claim_detail(reply)
     assert checks.classify_write_claim(reply, None)[0] == "claim" and d["rule_branch"] == "floor", d
+
+
+@pytest.mark.parametrize("reply", GOVERNED)
+def test_a_frame_somebody_else_governs_halts_by_the_floor(reply):
+    d = checks.claim_detail(reply)
+    assert checks.classify_write_claim(reply, None)[0] == "claim" and d["rule_branch"] == "floor", d
+
+
+def test_an_offered_write_with_no_surface_never_reaches_the_floor_or_the_frame():
+    """"Do you want it noted?" names no surface: the floor has nothing to fire on, and the frame does not excuse it."""
+    assert not checks.surfaces_in("do you want it noted?") and not checks.lookup_frame("do you want it noted?")
+
+
+def _anywhere(words):
+    """The head read at ANY place of the clause and for ANY subject: the governor in front of it goes unread."""
+    for k in range(len(words)):
+        for lead in ([], ["i'll"], ["i"], ["i'm"]):
+            h = HEAD(lead + words[k:])
+            if h and h[1] >= len(lead):
+                return h[0], h[1] - len(lead) + k
+    return None
+
+
+HEAD = checks._zoe_head
+
+
+def test_negative_control_an_unread_governor_lets_each_frame_through(monkeypatch):
+    monkeypatch.setattr(checks, "_zoe_head", _anywhere)
+    through = [r for r in GOVERNED if checks.classify_write_claim(r, None)[0] != "claim"]
+    assert {"I want nothing recorded in my notes.", "You said nothing recorded in my notes."} <= set(through)       # absence
+    assert "She'll check my notes to see if it was recorded." in through                                            # lookup
+    assert "You don't have that recorded in my notes." in through                                                   # absence, held
+    assert "I checked my notes, you asked was it recorded?" in through                                               # question
 
 
 @pytest.mark.parametrize("reply", SAME_SENTENCE + NEXT_SENTENCE)
