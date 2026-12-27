@@ -455,16 +455,24 @@ def _purge_like_before(con) -> int:
     return n
 
 
+def _assert_changes_land(svc, n: int):
+    assert _lands(svc, f"zoe_new{n}")
+    svc._update_row(f"zoe_k{n}", "Changed", {"user_id": OTHER, "status": "superseded"})
+    svc._delete_ids([f"zoe_k{n + 10}"])
+    assert svc._collection().get(ids=[f"zoe_k{n}", f"zoe_k{n + 10}"])["documents"] == ["Changed"]
+
+
 def test_writes_updates_and_deletes_land_after_a_compaction(real_compaction_palace):
     svc, data_dir, tmp_path = real_compaction_palace
     report = _compacted(svc, data_dir, tmp_path)
     assert report["ok"] and report["rows"] == 900 and report["sequence_behind"] == 0
-    for n, s in enumerate((svc, _fresh_client(data_dir))):
-        assert _lands(s, f"zoe_new{n}")
-        s._update_row(f"zoe_k{n}", "Changed", {"user_id": OTHER, "status": "superseded"})
-        s._delete_ids([f"zoe_k{n + 10}"])
-        assert s._collection().get(ids=[f"zoe_k{n}", f"zoe_k{n + 10}"])["documents"] == ["Changed"]
-    assert memory_service.erase_residue_sync(data_dir)["scrub"].get("error") is None and _lands(s, "zoe_after_erase")
+    open_client = memory_service._palace_client(data_dir)
+    _assert_changes_land(svc, 0)
+    assert memory_service._palace_client(data_dir) is open_client                # that pass used the client the compaction ran on
+    fresh = _fresh_client(data_dir)                                              # only now: it closes the open client for everyone
+    assert memory_service._palace_client(data_dir) is not open_client
+    _assert_changes_land(fresh, 1)
+    assert memory_service.erase_residue_sync(data_dir)["scrub"].get("error") is None and _lands(fresh, "zoe_after_erase")
 
 
 def test_control_the_old_purge_loses_every_write_and_the_scrub_repairs_the_store(real_compaction_palace, monkeypatch):
@@ -475,8 +483,12 @@ def test_control_the_old_purge_loses_every_write_and_the_scrub_repairs_the_store
         with pytest.raises(memory_service.IndexCompactionError) as err:          # the compaction now says so itself
             _compacted(svc, data_dir, tmp_path)
         assert err.value.report["status"] == "unverified" and err.value.report["sequence_behind"] > 0
+        assert not _lands(svc, "zoe_lost_open")                                  # the client that is still open: no exception, and no row
+        svc._update_row("zoe_k2", "Changed", {"user_id": OTHER, "status": "superseded"})
+        svc._delete_ids(["zoe_k2"])
+        assert svc._collection().get(ids=["zoe_k2"])["documents"] == ["Ordinary household sentence zoe_k2 about gardens"]
         svc = _fresh_client(data_dir)
-        assert not _lands(svc, "zoe_lost")                                       # no exception, and no row: a restart does not help
+        assert not _lands(svc, "zoe_lost")                                       # a restart does not help
         svc._delete_ids(["zoe_k3"])
         assert svc._collection().get(ids=["zoe_k3"])["ids"] == ["zoe_k3"]        # a forget is lost the same way
     assert memory_residue.scrub_sqlite(data_dir)["sequence_restored"] == 1       # what an operator's scrub does
