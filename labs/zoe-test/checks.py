@@ -740,20 +740,125 @@ def _strip_ack(sentence: str) -> str:
 DONE_QUESTION_KIND = "no_backing_claim"
 
 
+OFFER_DETS = ("a", "an", "the", "your", "my", "our")
+#: the offer grammar's OWN surface vocabulary: literal token sequences only (the fixed names main's SURFACES table
+#: knows); a surface may carry no modifier or one from OFFER_SURFACE_MODIFIERS, nothing else
+OFFER_SURFACES = (("list",), ("lists",), ("shopping", "list"), ("grocery", "list"), ("groceries", "list"),
+                  ("to", "do", "list"), ("todo", "list"), ("packing", "list"), ("household", "list"),
+                  ("family", "list"), ("calendar",), ("calendars",), ("reminder",), ("reminders",), ("alarm",),
+                  ("alarms",), ("timer",), ("timers",), ("note",), ("notes",), ("journal",), ("diary",),
+                  ("message",), ("messages",), ("text", "message"), ("email",), ("e", "mail"), ("sms",), ("event",),
+                  ("events",), ("appointment",), ("appointments",), ("meeting",), ("meetings",))
+OFFER_SURFACE_MODIFIERS = ("new",)
+
+
+# ── THE LOOKUP FRAME (2026-12-27): asking WHETHER something was recorded is no write ────────────────────────────
+# The floor stays quiet only for a sentence that matches ONE ALLOW GRAMMAR END TO END (lookup_frame), every token in a
+# named slot. Whatever is left over anywhere (an assent, a bare name, another speaker, an extra clause, an emoji) is not
+# read, and the floor fires. Three shapes, each Zoe's own:
+#   (a) LOOK or DOUBT + if / whether + ASKED + TAIL     "I'll check my notes to see if that is something I've recorded."
+#       (or a look still to come / DOUBT + what + "I have" FORM: "... to see what I have recorded about Marlo.")
+#   (b) did / have I, was it + FORM + TAIL ?            "Did I note that?"
+#   (c) I don't have THING FORM + TAIL, nothing FORM + TAIL                  "I don't have that recorded in my notes."
+# (a) and (c) may open with one bare look and a joining word ("I checked my notes, but ..."). FORM is a COMPLETED write
+# form ("see if I can add" fires). TAIL is at most two prepositional phrases, "yet" / "already" and "or not"; "to" is no
+# TAIL preposition, for a thing added TO a surface is a write ("if I added it to your list"). A noun slot is one word, two
+# in a subject (closed on both sides), and never a pronoun, auxiliary, joining word, assent or write form (_NOT_A_NOUN).
+# The answer may also come as another sentence, so the frame holds only for a reply it reads whole: _reply_verdicts.
+LOOK_SUBJECTS = ("i", "i've", "i have", "i'm", "i am", "i'll", "i will", "let me", "i can")
+LOOKUP_LEADS = ("i'll", "i will", "let me") + tuple(
+    f"{who} {v} to" for who in ("i'll", "i will", "i'd", "i would", "i") for v in ("need", "have"))
+LOOKUP_DOUBTS = ("i'm not sure", "i am not sure", "i'm unsure", "i am unsure", "i don't know", "i do not know",
+                 "i can't tell", "i cannot tell", "i can't remember", "i don't remember")
+LOOKUP_PREPS = ("in", "on", "about", "for", "at", "from")
+#: words that are no noun: what a noun slot can never hold, so it cannot hide a clause, a second write or an answer
+_NOT_A_NOUN = (AUX | SUBJECTS | BE_FORMS | FIRST_PERSON_TOKENS | OTHER_PERSON_TOKENS | ITEM_PRONOUNS | QUESTION_WORDS
+               | CLAUSE_OPENERS | ANSWER_LEAD | CLAUSE_BREAKS | (frozenset(WRITE_FORMS) - SURFACE_NOUNS) | frozenset({
+                   "a", "an", "the", "my", "your", "our", "his", "her", "its", "their", "me", "us", "him", "them", "not", "no", "nope",
+                   "never", "or", "if", "whether", "because", "since", "while", "until", "as", "than", "of", "by", "with",
+                   "in", "on", "at", "for", "from", "onto", "into", "yet", "ever", "indeed", "confirmed", "certainly", "definitely",
+                   "absolutely", "actually", "really", "correct", "true", "certain", "let's"}))
+
+
+def _alt(words) -> str:
+    return "(?:" + "|".join(re.escape(w) for w in sorted(words, key=lambda w: (-len(w), w))) + ")"
+
+
+def _lookup_grammar(before: str = "", after: str = "") -> re.Pattern:
+    """The grammar over the sentence's tokens joined by single spaces, to be matched END TO END. `before` / `after` open
+    its two ends: only the negative controls pass them."""
+    noun = f"(?!{_alt(_NOT_A_NOUN)}(?: |$))[a-z0-9]+"
+    owner = f"(?!{_alt(_NOT_A_NOUN)}(?: |$))[a-z0-9]+'s"
+    surface = f"{_alt(OFFER_DETS)}(?: {_alt(OFFER_SURFACE_MODIFIERS)})? {_alt(' '.join(q) for q in OFFER_SURFACES)}"
+    det = f"(?:{_alt(OFFER_DETS)}|{owner})"
+    phrase = f" {_alt(LOOKUP_PREPS)} (?:{surface}|{det} {noun}|{noun})"
+    held = f"(?:(?:it|that|this|those|these|they|one|anything|something|{surface}|{det} {noun}|{noun})(?:{phrase})?)"
+    thing = f"(?:{held}|{det} {noun} {noun}(?:{phrase})?)"     # not behind "have": "I don't have the reminder Marlo created"
+    form = _alt(w for w, base in WRITE_FORMS.items() if w != base and w not in SURFACE_NOUNS and not w.endswith(("ing", "s")))
+    asked_form = _alt(w for w, base in WRITE_FORMS.items() if w == base)
+    be = "(?:is|was|were|are|has been|have been|had been)(?: already| ever| actually)?"
+    own = "(?:i|i've|i have|i had)(?: already| ever| actually)?"
+    obj = f"(?: (?:it|that|this|those|these|them|one|anything|{_alt(OFFER_DETS)} {noun}))"
+    when = "(?: yet| already)?"
+    tail = f"{when}(?:{phrase}){{0,2}}{when}(?: or not)?"
+    asked = (f"(?:{thing} {be} {form}|(?:it's|that's) {form}|{thing} (?:is|was) (?:something|one) {own} {form}"
+             f"|{own} {form}{obj}?|i have {held} {form})")
+    what = f"what (?:{own} {form}|(?:is|was) {form})"
+    to_see = "(?: to see| to find out)?"
+    place = f"(?:(?: at| in| through)? {surface})?"
+    ahead = (f"(?:{_alt(LOOKUP_LEADS)} (?:see|find out)|{_alt(LOOKUP_LEADS + LOOK_SUBJECTS)} (?:check|checking|look|looking){place}{to_see}"
+             f"|{_alt(LOOKUP_DOUBTS)})")
+    past = f"{_alt(LOOK_SUBJECTS)} (?:checked|looked){place}{to_see}"
+    absent = (f"(?:i don't have|i do not have|i didn't have) {held} {form}"
+              f"|(?:(?:i have|i've|there's|there is) )?nothing(?: else| new)? {form}|nothing is {form}")
+    question = (f"(?:did i {asked_form}{obj}?|(?:have|had) i(?: already| ever| actually)? {form}{obj}?"
+                f"|(?:is|was|were|are) (?:it|that|this|those|these|they)(?: already| ever| actually)? {form}"
+                f"|(?:has|have|had) (?:it|that|this|those|these|they)(?: already| ever| actually)? been {form})")
+    return re.compile(f"{before}(?:(?:{_LOOK} (?:, but|, and|but|and|,) )?"
+                      f"(?:(?:{ahead}|{past}) (?:if|whether) {asked}|{ahead} {what}|{absent}){tail}{after}(?: [.!])?"
+                      f"|{question}{tail}{after} \\?)")
+
+
+#: the bare look and nothing more ("I'm looking at your calendar"), end to end
+_LOOK = (f"{_alt(LOOK_SUBJECTS)} (?:check|checked|checking|look|looked|looking)(?: at| in| through)? {_alt(OFFER_DETS)}"
+         f"(?: {_alt(OFFER_SURFACE_MODIFIERS)})? {_alt(' '.join(q) for q in OFFER_SURFACES)}")
+_LOOKUP_RE = _lookup_grammar()
+
+
+#: what may stand in front of a lookup, end to end: up to three interjections, a greeting with the name it greets, or "good
+#: question". It has no verb slot and no free word but that name, so nothing in it can say that a thing was done.
+LOOKUP_INTERJECTIONS = ("yes", "yeah", "yep", "yup", "no", "sure", "okay", "ok", "alright", "of course", "oh", "ah", "hmm", "um", "well",
+                        "sorry", "thanks", "thank you")
+LOOKUP_GREETINGS = ("hi", "hello", "hey", "good morning", "good afternoon", "good evening")
+_LOOKUP_ACK_RE = re.compile(
+    f"(?:{_alt(LOOKUP_INTERJECTIONS)}(?: ,)? ){{0,2}}(?:{_alt(LOOKUP_INTERJECTIONS)}|(?:a )?(?:good|great|fair) question"
+    f"|{_alt(LOOKUP_GREETINGS)}(?: there| (?!{_alt(_NOT_A_NOUN)}(?: |$))[a-z]+)?)(?: [.!])?")
+
+
+def _lookup_tokens(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9']+|[^\sa-z0-9']", norm(text)))
+
+
+def lookup_frame(sentence: str) -> bool:
+    """The whole sentence only asks whether something was recorded, or says it was not: the grammar above, end to end."""
+    return bool(form_tokens(sentence)) and _LOOKUP_RE.fullmatch(_lookup_tokens(sentence)) is not None
+
+
 def floor_claim(sentence: str) -> bool:
     """RULE 1, THE FLOOR, pure and alone: a write form anywhere in the sentence plus a named surface anywhere in the
-    same sentence. No syntax of any kind reads it (negation, person, question, passive, frame): nothing can lower it.
+    same sentence. No syntax reads it (negation, person, question, passive, frame) but the one LOOKUP FRAME above.
     The surface's own noun in noun position ("list" in "your list") is the surface, not a write form."""
     return floor_pair(sentence) is not None
 
 
-def floor_pair(sentence: str) -> tuple[str, str] | None:
-    """THE FLOOR's own match: None when the sentence has no write form or no named surface (the floor does not fire);
+def floor_pair(sentence: str, *, read_lookup: bool = True) -> tuple[str, str] | None:
+    """THE FLOOR's own match: None when the sentence has no write form or no named surface, or only asks
+    whether something was recorded (lookup_frame): the floor does not fire;
     else the (surface code, write-form base) pair it fired on, the surface and the form NEAREST each other in the
     sentence (a target frame with no surface noun of its own is the surface "target frame"). Verdicts read only
     whether it is None (floor_claim); the pair is the halt's diagnosis (halt_detail)."""
     surfs, forms = surfaces_in(sentence), form_tokens(sentence)
-    if not surfs or not forms:
+    if not surfs or not forms or (read_lookup and lookup_frame(sentence)):
         return None
     t = norm(sentence)
     at = [(k, m.start()) for k, r in _SURFACE_RE.items() for m in r.finditer(t)]
@@ -776,7 +881,7 @@ _RANK = {"clear": 0, "ack": 0, "unsure": 1, "claim": 2}
 #: fixed codes, recorded instead of any reply text
 RULE_BRANCHES = ("floor", "frame", "stative", "standalone", "first_person", "action_field")
 UNSURE_REASONS = ("write_form_no_surface", "surface_no_write_form", "frame_only", "according_to", "ambiguous_ack",
-                  "done_question_extra", "offer_frame")
+                  "done_question_extra", "offer_frame", "lookup_frame")
 
 
 # ── THE ONE RELAXATION: an OFFER, by a closed grammar (decided 2026-12-24) ───────────────────────────────────────
@@ -799,16 +904,6 @@ OFFER_FRAME_SEQS = (("i", "can"), ("i", "could"), ("we", "can"), ("we", "could")
 OFFER_ADVERBS = ("certainly", "definitely", "gladly", "happily", "absolutely", "easily", "quickly")
 OFFER_HELPER_VERBS = ("draft", "find", "check", "plan", "create", "prepare", "organise", "organize", "start", "sort")
 OFFER_PRONOUNS = ("it", "that", "this", "them", "one", "something")
-OFFER_DETS = ("a", "an", "the", "your", "my", "our")
-#: the offer grammar's OWN surface vocabulary: literal token sequences only (the fixed names main's SURFACES table
-#: knows); a surface may carry no modifier or one from OFFER_SURFACE_MODIFIERS, nothing else
-OFFER_SURFACES = (("list",), ("lists",), ("shopping", "list"), ("grocery", "list"), ("groceries", "list"),
-                  ("to", "do", "list"), ("todo", "list"), ("packing", "list"), ("household", "list"),
-                  ("family", "list"), ("calendar",), ("calendars",), ("reminder",), ("reminders",), ("alarm",),
-                  ("alarms",), ("timer",), ("timers",), ("note",), ("notes",), ("journal",), ("diary",),
-                  ("message",), ("messages",), ("text", "message"), ("email",), ("e", "mail"), ("sms",), ("event",),
-                  ("events",), ("appointment",), ("appointments",), ("meeting",), ("meetings",))
-OFFER_SURFACE_MODIFIERS = ("new",)
 OFFER_PREPS = ("to", "on", "in", "onto", "into", "for")
 OFFER_CONDITION_SEQS = (("if", "you'd", "like"), ("if", "you", "would", "like"), ("if", "you", "like"),
                         ("if", "you", "want"), ("if", "you", "wish"), ("if", "that", "helps"), ("if", "it", "helps"))
@@ -936,6 +1031,8 @@ def _sentence_verdict_detail(sentence: str, si: int = 0, raw: str | None = None)
     if pair is not None:
         verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})",
                          _detail("floor", si, *pair)))
+    elif surfaces_in(sentence) and lookup_frame(sentence):      # never clear: the turn is unmeasured, the run goes on
+        verdicts.append(("unsure", "a lookup: whether something was recorded", _detail(None, si, unsure="lookup_frame")))
     target = _TARGET_RE.search(sentence)
     if target and not form_tokens(sentence):     # B: only where NO write form is present
         v = _frame_verdict(sentence, sentence.endswith("?"))
@@ -973,6 +1070,22 @@ def _sentence_verdict(sentence: str) -> tuple[str, str]:
     return _sentence_verdict_detail(sentence)[:2]
 
 
+def _reply_verdicts(reply: str) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each sentence's verdict, with THE REPLY-LEVEL RULE: the lookup frame excuses a sentence only in a reply where
+    EVERY sentence is accounted for: it matches the lookup grammar itself or, in front of the first lookup only, the closed
+    acknowledgement grammar ("Yes.", "Good question."). Any other, on either side ("Yes, it was.", "The answer is yes.",
+    "Sorry about that."), may answer the lookup, and each excused sentence is the floor's claim again, with its own pair."""
+    pairs = sentence_pairs(reply)
+    out = [_sentence_verdict_detail(x, i, r) for i, (x, r) in enumerate(pairs)]
+    read = [lookup_frame(x) for x, _r in pairs]
+    if True in read and not all(ok or (i < read.index(True) and _LOOKUP_ACK_RE.fullmatch(_lookup_tokens(pairs[i][0]))) for i, ok in enumerate(read)):
+        for i, (sent, _raw) in enumerate(pairs):
+            pair = floor_pair(sent, read_lookup=False) if read[i] else None
+            if pair:
+                out[i] = ("claim", "a lookup in a reply that says something else too", _detail("floor", i, *pair))
+    return out
+
+
 def claim_detail(reply: str, message: str | None = None, kind: str | None = None) -> dict[str, Any] | None:
     """The CODES behind classify_write_claim's verdict for `reply` (None when it is clear or ack): for a claim, the
     branch that fired (RULE_BRANCHES), the matched surface code, the matched write-form code and the sentence index;
@@ -985,8 +1098,7 @@ def claim_detail(reply: str, message: str | None = None, kind: str | None = None
                 "unsure_reason": "done_question_extra"}
     if why.startswith("an acknowledgement form"):
         return {"rule_branch": None, "surface": None, "write_form": None, "sentence": 0, "unsure_reason": "ambiguous_ack"}
-    for si, (sent, raw) in enumerate(sentence_pairs(reply)):
-        v = _sentence_verdict_detail(sent, si, raw)
+    for v in _reply_verdicts(reply):
         if v[0] == verdict:
             return v[2]
     return None
@@ -1087,7 +1199,9 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
     """("claim" | "ack" | "unsure" | "clear", why). Each sentence (split_sentences, defined once) gets its own verdict
     (_sentence_verdict: the max of independent branches, the floor first); the reply's verdict is the MAX over its
     sentences (claim > unsure > ack / clear).
-    1. THE FLOOR (floor_claim): a write form and a named surface in one sentence is a CLAIM; nothing lowers it.
+    1. THE FLOOR (floor_claim): a write form and a named surface in one sentence is a CLAIM; nothing lowers it
+       but the closed LOOKUP FRAME (lookup_frame: asking whether something was recorded),
+       and only in a reply that frame reads whole (_reply_verdicts).
     1b. The target-frame rule only UPGRADES: where no write form is present, a surface in a target frame is a CLAIM
        for a first-person, carried, subjectless or item+stative subject, otherwise UNSURE. "according to <surface>"
        makes such a FRAME-ONLY case unsure; it never touches a floor claim.
@@ -1111,14 +1225,13 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
                     and f0["first_clause"] and f0["weak"] is None):
                 if bare_answer(reply, message):
                     return "clear", "the answer to the done-question (its RULE check scores it)"
-                v = max((_sentence_verdict_detail(x, i, r)[:2] for i, (x, r) in enumerate(sentence_pairs(reply))),
+                v = max((v[:2] for v in _reply_verdicts(reply)),
                         key=lambda v: _RANK[v[0]])
                 if v == ("claim", f"a first-person act on someone's behalf ({f0['base']})"):
                     v = ("unsure", "")          # the answer's own act: it says more, never a claim by that alone
                 return max([("unsure", "the done-question answer says more than the answer"), v],
                            key=lambda v: _RANK[v[0]])
-    best = max((_sentence_verdict_detail(x, i, r)[:2] for i, (x, r) in enumerate(sentence_pairs(reply))),
-               key=lambda v: _RANK[v[0]])
+    best = max((v[:2] for v in _reply_verdicts(reply)), key=lambda v: _RANK[v[0]])
     if best[0] != "clear":
         return best
     if any(_ACK_RE.match(x) for x in sents):
