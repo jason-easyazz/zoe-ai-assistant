@@ -38,6 +38,7 @@ SITES = {
     ('correction_apply.py', 'apply_pet_correction', 'ingest'): ('passes_on', 1),
     ('correction_apply.py', 'apply_pet_correction', 'review'): ('passes_on', 1),
     ('correction_apply.py', 'apply_row_correction', 'review'): ('passes_on', 1),   # told by its callers (round 8, #2708): never builds its own
+    ('correction_open_relation.py', 'apply', 'review'): ('member', 1),
     ('expert_dispatch.py', '_ingest_or_supersede', 'ingest'): ('passes_on', 1),
     ('expert_dispatch.py', '_ingest_or_supersede', 'review'): ('passes_on', 1),
     ('expert_dispatch.py', '_ingest_or_supersede', 'supersede_by'): ('passes_on', 1),
