@@ -217,18 +217,54 @@ def _queue_floor(con: sqlite3.Connection, topic_like: str) -> int:
 
 
 def purge_queue(con: sqlite3.Connection) -> int:
-    """Delete ``embeddings_queue`` records every segment of their collection already persisted past.
+    """Delete ``embeddings_queue`` records every segment of their collection already persisted past, except the LAST of them.
 
-    Chroma only purges when its in-process writer runs; this is the same rule (``seq_id <= min persisted
-    seq over the collection's segments``) applied from outside, so a record cannot be needed for replay."""
+    Chroma's own ``purge_logs`` deletes ``seq_id < floor``, never ``<=``. That one record is load-bearing: ``seq_id`` is a plain
+    SQLite rowid (no AUTOINCREMENT), so the next id is ``max(seq_id) + 1`` over what is LEFT in the table. Delete the newest record and
+    new writes get ids at or below the segments' ``max_seq_id``: Chroma takes them as applied, drops them and raises nothing (every
+    memory write was lost after a compaction, 2026-12-27). The kept record is never replayed, so its text is blanked instead."""
     if not _table_exists(con, "embeddings_queue"):
         return 0
     n = 0
     for (topic,) in con.execute("SELECT DISTINCT topic FROM embeddings_queue").fetchall():
         floor = _queue_floor(con, topic)
         if floor >= 0:
-            n += con.execute("DELETE FROM embeddings_queue WHERE topic = ? AND seq_id <= ?", (topic, floor)).rowcount
+            n += con.execute("DELETE FROM embeddings_queue WHERE topic = ? AND seq_id < ?", (topic, floor)).rowcount
+            con.execute("UPDATE embeddings_queue SET metadata = '{}' WHERE topic = ? AND seq_id = ? AND metadata IS NOT NULL", (topic, floor))
     return n
+
+
+def restore_queue_sequence(con: sqlite3.Connection) -> int:
+    """Repair a store whose next ``seq_id`` is at or below what a segment already applied (see :func:`purge_queue`): put one empty,
+    already-applied record back at the highest applied id. No stored row is read or changed. Returns the records added (0 or 1)."""
+    if not (_table_exists(con, "embeddings_queue") and _table_exists(con, "max_seq_id")):
+        return 0
+    rows = con.execute("SELECT m.seq_id, s.collection FROM max_seq_id m JOIN segments s ON s.id = m.segment_id").fetchall()
+    if not rows:
+        return 0
+    top, cid = max((_seq(r[0]), str(r[1])) for r in rows)
+    if top <= int(con.execute("SELECT COALESCE(MAX(seq_id), 0) FROM embeddings_queue").fetchone()[0]):
+        return 0
+    # the collection's own topic, so Chroma purges the record by itself once newer ones are applied; operation 3 = DELETE of an id nobody has
+    con.execute("INSERT INTO embeddings_queue (seq_id, operation, topic, id, metadata) VALUES (?, 3, ?, 'zoe-sequence-keeper', '{}')",
+                (top, f"persistent://default/default/{cid}"))
+    return 1
+
+
+def sequence_behind(palace: str | os.PathLike[str]) -> int:
+    """How far the write queue's newest ``seq_id`` is BELOW what a segment already applied: 0 is healthy, anything else means Chroma
+    drops new writes without an error (see :func:`purge_queue`). Read-only; 0 when there is no store yet."""
+    path = Path(os.path.expanduser(str(palace))) / _SQLITE_NAME
+    if not path.is_file():
+        return 0
+    con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
+        if not (_table_exists(con, "embeddings_queue") and _table_exists(con, "max_seq_id")):
+            return 0
+        applied = max((_seq(r[0]) for r in con.execute("SELECT m.seq_id FROM max_seq_id m JOIN segments s ON s.id = m.segment_id")), default=0)
+        return max(0, applied - int(con.execute("SELECT COALESCE(MAX(seq_id), 0) FROM embeddings_queue").fetchone()[0]))
+    finally:
+        con.close()
 
 
 def blank_deleted_queue_text(con: sqlite3.Connection) -> int:
@@ -273,6 +309,7 @@ def scrub_sqlite(palace: str | os.PathLike[str], *, vacuum: bool = True, busy_ti
         try:
             report["queue_purged"] = purge_queue(con)
             report["queue_blanked"] = blank_deleted_queue_text(con)
+            report["sequence_restored"] = restore_queue_sequence(con)
             if _table_exists(con, "embedding_fulltext_search"):
                 con.execute("INSERT INTO embedding_fulltext_search(embedding_fulltext_search) VALUES('rebuild')")
                 report["fts_rebuilt"] = True

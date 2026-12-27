@@ -758,6 +758,12 @@ nothing is re-embedded. Two ways:
   palace directory), or re-add from the JSON `export` with the manual script, verify with
   `scripts/maintenance/compact_drawers_index.py` (live rows == exported), then restart —
   the block is in-process state and a restart clears it.
+  **`status="unverified"` (HTTP 500, `MEMORY_INDEX_COMPACT ok=false`) = the rows are intact but
+  new writes would be DROPPED without an error**, forgets and edits included: Chroma's write queue is
+  behind what its segments applied (`sequence_behind` > 0; 2026-12-27). A restart does not clear it; the
+  start-up probe logs `new memory writes are being DROPPED`. Repair: back up the palace, then
+  `POST …/maintenance/scrub-residue` (`scrub.sqlite.sequence_restored` = 1; a second run gives 0), write
+  and read back one demo row, then redo every forget, member delete and correction made meanwhile.
 - **Automated weekly** (once the flag is armed): `zoe-nightly-dreaming.py` (the 02:30
   `zoe-dreaming.timer`) checks the health on `ZOE_MEMORY_INDEX_COMPACT_DAY` (default Sunday,
   Zoe-local) and POSTs the compaction only when `compaction_advised` is true. Its verdict is

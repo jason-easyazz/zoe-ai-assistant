@@ -56,7 +56,7 @@ Positive control first: 0 hits before ingest, 7 right after (the instrument sees
 
 | Piece | What it does |
 |---|---|
-| `services/zoe-data/memory_residue.py` (stdlib only) | `scan_palace` (byte-scan a COPY, attribute each SQLite hit to its table / free page), `scrub_sqlite` (blank the queue's copies of deleted rows, purge the queue below the persisted seq, FTS5 `rebuild`, `VACUUM`, WAL checkpoint), `remove_orphan_segments`, `enable_heap_scrub` |
+| `services/zoe-data/memory_residue.py` (stdlib only) | `scan_palace` (byte-scan a COPY, attribute each SQLite hit to its table / free page), `scrub_sqlite` (blank the queue's copies of deleted rows, purge the queue below the persisted seq - never the newest record: its text is blanked and it stays, or Chroma re-issues used sequence numbers and drops every new write -, put a sequence that fell behind back, FTS5 `rebuild`, `VACUUM`, WAL checkpoint), `remove_orphan_segments`, `enable_heap_scrub` |
 | `memory_service.erase_residue_sync` | under the maintenance gate (ops drained, openers blocked): scrub + orphan dirs, then VERIFY the live files for the forgotten text; text still in an HNSW file -> rebuild the index (`ZOE_MEMORY_INDEX_COMPACT`) and verify again. Never raises; `ok=False` + a WARNING (counts only) if text remains |
 | `MemoryService.delete_user` | calls it after the audited delete (and only when something was removed) |
 | `MemoryService.erase_rows` | the forget path: content-free `forget_erase` intent row, rows, their per-row audit trail, `forget_erase_done`, then the erase. Only the caller's rows; fail-closed |
