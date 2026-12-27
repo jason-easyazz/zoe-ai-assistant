@@ -231,6 +231,10 @@ NOT_RUN = {
     # with erase ON, where the replay is unchanged - its record still equals main's); pinned by ``test_memory_space_sources.py``
     # (``test_a_crash_with_physical_erase_off_is_finished_by_the_replay_every_row_rejected``).
     ("turn_forget.py", "finish_parked", "review"),
+    # The edit of a row that opens on a relation no list holds ("User's grandad Kevin ...", #3166). ``main`` cannot match such a row, so there is
+    # no main record for a scenario to equal; ``value_correction``'s own edit still runs through the caller in its scenario. Pinned by
+    # ``test_correction_open_relation.py`` (that edit through the same caller, and 1,410 stores in which every other row ends as on main).
+    ("correction_open_relation.py", "apply", "review"),
 }
 
 #: the writer scenarios: what each must reach AS THE DIRECT CALLER, and the negative control run for it (the change made at that
