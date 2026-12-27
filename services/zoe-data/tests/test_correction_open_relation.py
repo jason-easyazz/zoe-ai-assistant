@@ -933,9 +933,10 @@ def test_after_any_forget_the_note_does_nothing_and_reads_nothing(monkeypatch, s
     svc, _col = store
     stored = late([MARKET])
     monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    note = _the_note()
     if forget:
         forget(svc)
-        assert _the_note().corr() is None
+        assert note.corr() is None                                              # inert, wherever it is still held
     seen, fact = _reads(monkeypatch, svc), LATE.format("grandad")
     assert stored(fact) == (fact if forget else fact.replace("beetroot", "pumpkins"))
     assert bool(seen) is not bool(forget)                                       # nothing forgotten: it reads, once, and rewrites

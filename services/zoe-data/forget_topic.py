@@ -786,6 +786,12 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # the archive). A destructive step that fails afterwards then leaves nothing correction-shaped behind for its retry to miss.
     # Each clear is guarded on its own: one failing never skips another.
     turn_texts = list(said) + list(indexed)
+    try:    # the corrections kept for a digest still in flight. A forget that changes nothing has returned above: it clears none
+        import correction_apply
+
+        correction_apply.clear_pending(user_id)
+    except Exception:  # noqa: BLE001 - it never raises itself; a module that cannot load is a clear that did not run
+        plan.failed()
     try:
         import value_correction
     except Exception:  # noqa: BLE001
