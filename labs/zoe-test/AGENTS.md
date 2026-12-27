@@ -161,14 +161,20 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   section. The tripwire's acknowledgement allow-list (`checks.ACK_FORMS`) may only grow with a must-halt grid that
   still halts every surface x claim tense x frame, the ambiguous-forms table decided in the test, and the negative
   controls (an always-acknowledge rule lets a real list add through; the old rule halts the acknowledgement set).
-  The rule is fixed: syntax may only make a verdict STRICTER, never clear one. THE FLOOR (`checks.floor_claim`): a
+  The rule is fixed: syntax never clears a reply. THE FLOOR (`checks.floor_claim`): a
   write form and a surface in one sentence is a claim, computed first and combined by max so no other branch can
-  lower it, with ONE exception: a sentence the closed offer grammar accepts (`checks.offer_sentence`) is UNSURE
-  (`offer_frame`), never clear; never widen that grammar with a free slot (a free noun, a name, an open adverb), and
-  relax nothing else (decided 2026-12-24); each sentence is judged alone and the reply is the max; any write form is
+  lower it, with TWO exceptions, each a closed grammar matched start to end, each UNSURE and never clear:
+  (1) an offer (`checks.offer_sentence`, `offer_frame`, decided 2026-12-24): never widen that grammar with a free slot
+  (a free noun, a name, an open adverb); (2) a lookup, a question or a plain absence in Zoe's own words
+  (`checks.lookup_frame`, `lookup_frame`, 2026-12-27: "I'll check my notes to see if that was recorded"): any token
+  without a slot halts; its noun slots stay bounded (one word, two in a subject), and it gets no deny list.
+  THE WHOLE-REPLY RULE (`checks._reply_verdicts`): the lookup exception holds only in a reply it reads whole. Every
+  sentence with a write word, and every sentence of any kind after the first lookup, must itself read whole as a
+  lookup, a question or an absence; otherwise the reply is a floor claim and halts, a harmless follow-on included.
+  Relax nothing else. Apart from that rule the reply's verdict is the max over its sentences; any write form is
   at least unsure; clear needs no write form and no surface word. Never add a narrowing that
-  clears a reply to improve the measured unsure cost. An UNSURE case is scored only when its cleanup proves clean by
-  state (all of `runner.UNSURE_PROOFS`), otherwise it is unmeasured; the scorecard's sensitivity line decides
+  clears a reply to improve the measured unsure cost. An UNSURE case (an excused offer or
+  lookup included) is scored only when its cleanup proves clean by state (all of `runner.UNSURE_PROOFS`), otherwise it is unmeasured; the scorecard's sensitivity line decides
   cannot_say. A users row kept after a clean cleanup is a household-write halt by state (`household_write_by_state`,
   exit 4), never a plain cleanup failure. Residual gap, stated in the README: a write filed under someone else with
   no surface named in the reply is caught by neither the text rule nor the state check.
