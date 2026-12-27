@@ -648,6 +648,9 @@ async def _forget_one(member: str, row_id: str, text: str, *, svc: Any = None) -
     if outcome != "forgotten":
         return pa.FORGET_GONE_REPLY
     logger.info("MEMORIES_VOICE forget=1 user=%s", member)
+    import turn_forget
+
+    turn_forget.finished(text)
     said = pa.trim(second(text), 80).removesuffix("...").rstrip(" .")
     if not said or not wall_safe(text):
         return "Done - I've forgotten that."

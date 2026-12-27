@@ -1011,11 +1011,16 @@ async def _forget_turn(text: str, claim, user_id: str, session_id: str, kwargs: 
     res = await _provenance_tier(text, user_id, session_id, kwargs, forget=claim)
     try:
         import forget_route
-
+    except Exception:  # noqa: BLE001 - it claimed this turn, so it is loaded
+        return res
+    try:
         # an answered tap is spent already; one that is there again is a forget that stopped half way, and its repeat needs it
         forget_route.end_open_questions(user_id, session_id, str(ctx.get("panel_id") or "") if res is None else "")
-        if res is not None:
-            return res
+    except Exception as exc:  # noqa: BLE001 - bookkeeping: it decides nothing
+        logger.warning("fast_tiers: open questions not ended (%s)", type(exc).__name__)
+    if res is not None:
+        return res
+    try:
         res = await forget_route.answer(text, user_id, speaker_verified=ctx.get("speaker_verified"), lane=channel or "", claim=claim)
     except Exception as exc:  # never let the tier break a turn
         logger.warning("fast_tiers forget turn failed (non-fatal): %s", type(exc).__name__)
@@ -1065,6 +1070,16 @@ import functools as _functools
 _resolve_core = resolve
 
 
+def _on_record(write, *args, **kwargs):
+    """A ledger write around an answer, in its own ``try``: one that fails is logged and changes nothing. Inside the tier's ``try`` it dropped
+    the answer: a note Zoe had named was forgotten and then the turn before it as well. What ``write`` returns, or None when it failed."""
+    try:
+        return write(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("fast_tiers: a turn was not recorded (%s)", type(exc).__name__)
+        return None
+
+
 async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dict, *, forget=None):
     """The provenance / memory-control tier, or None. Numbers the turn and claims an off-the-record turn FIRST (every turn, so the
     ledger stays aligned), then answers a recognised shape. ``forget``: the forget route's claim on this turn, so only "forget that" said of
@@ -1077,8 +1092,8 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
         uid = (user_id or "").strip()
         if not uid:
             return None
-        _mp.note_user_turn(uid, text, session_id)
-        _mp.claim_turn(uid, text)
+        counted = _on_record(_mp.note_user_turn, uid, text, session_id)
+        _on_record(_mp.claim_turn, uid, text)
         import provenance_answers as _pa
 
         if forget is not None:
@@ -1088,25 +1103,35 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
         # memories by voice (ZOE_MEMORIES_VOICE, default OFF = returns before any work): on a panel, "what do you know about me?"
         # answers for the TURN's member (voice session / fresh PIN) with a private card; "forget that I ..." and the tapped-row
         # correction go through the existing audited forget / correction paths. Inside this tier so the turn is numbered first.
+        import forget_route as _fr
         import memories_voice as _mv
 
-        answered = await _mv.tier(text, uid, session_id, channel=kwargs.get("channel"), extra_ctx=kwargs.get("extra_ctx"),
-                                  allow_writes=kwargs.get("allow_writes") is not False)
+        async with _fr.exit_rules(uid):
+            answered = await _mv.tier(text, uid, session_id, channel=kwargs.get("channel"), extra_ctx=kwargs.get("extra_ctx"),
+                                      allow_writes=kwargs.get("allow_writes") is not False)
         # Words that are only a forget, answered here by the forget of the row they mean: finished, whoever claimed the turn ("delete that" is
         # no claim of the route's). The post-turn hook would take the turn before as well.
         forgot = _pa.is_forget_it(text) or bool(_mv.fact_forget(text))
         if answered is not None:
-            _mp.note_direct_reply(uid, "memories", session_id, domain="memory")
+            _on_record(_mp.note_direct_reply, uid, "memories", session_id, domain="memory")
             answered.forget_claimed = forgot
             return answered
-        reply = await _pa.handle(
-            text, uid, session_id, channel=kwargs.get("channel"),
-            speaker_verified=(kwargs.get("extra_ctx") or {}).get("speaker_verified"),
-            allow_writes=kwargs.get("allow_writes") is not False,
-        )
+        if forget is not None and not counted and _mp.is_tracked(uid):
+            # the count says whether "that" is the note Zoe has just named: without it nothing is guessed (it was the turn before), nothing goes
+            import expert_dispatch as _xd
+            import forget_topic
+
+            return _xd.DispatchResult(domain="memory", reply=forget_topic.UNFINISHED_REPLY, intent="provenance_answer", tier="provenance",
+                                      forget_claimed=True)
+        async with _fr.exit_rules(uid):
+            reply = await _pa.handle(
+                text, uid, session_id, channel=kwargs.get("channel"),
+                speaker_verified=(kwargs.get("extra_ctx") or {}).get("speaker_verified"),
+                allow_writes=kwargs.get("allow_writes") is not False,
+            )
         if not reply:
             return None
-        _mp.note_direct_reply(uid, "provenance", session_id)
+        _on_record(_mp.note_direct_reply, uid, "provenance", session_id)
         import expert_dispatch as _xd
 
         return _xd.DispatchResult(domain="memory", reply=reply, intent="provenance_answer", tier="provenance", forget_claimed=forgot)

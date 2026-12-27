@@ -162,11 +162,15 @@ def clear_turn_caches(user_id: str, name: Optional[str] = None) -> int:
     """Drop the per-turn text other modules keep in process for this user (the exact-words turn mark, the retirement turn / offer /
     decision notes, the voice-session bridge's held exchanges): they hold the last message verbatim and would hand it to the next read. Returns how many entries went.
     ``name``: the forget of one name (``clear_calendar_memo``); None is the whole member."""
+    n = clear_words(user_id)
+    n += _drop(user_id, (("intent_router", ("_JUST_SET_REMINDER",)),       # "cancel that"'s note of the reminder just set: an id, no words
+                         ("conversation_context", ("_DEVICE_BY_PERSON", "_WHICH_BY_PERSON"))))  # typed chat's "it" (#3035) + its "Which device?": ids / on-off, no words
+    return n + clear_calendar_memo(user_id, name)
+
+
+def _drop(user_id: str, stores: tuple) -> int:
     n = 0
-    for mod, attrs in (("exact_words", ("_marks",)), ("memory_retire", ("_turns", "_offers", "_decided")),
-                       ("voice_session_bridge", ("_by_user",)),
-                       ("intent_router", ("_JUST_SET_REMINDER",)),       # "cancel that"'s note of the reminder just set: an id, no words
-                       ("conversation_context", ("_DEVICE_BY_PERSON", "_WHICH_BY_PERSON"))):  # typed chat's "it" (#3035) + its "Which device?": ids / on-off, no words
+    for mod, attrs in stores:
         try:
             m = __import__(mod)
             for a in attrs:
@@ -174,12 +178,19 @@ def clear_turn_caches(user_id: str, name: Optional[str] = None) -> int:
                     n += 1
         except Exception:  # noqa: BLE001
             continue
+    return n
+
+
+def clear_words(user_id: str) -> int:
+    """The per-turn caches that hold the member's WORDS (``clear_turn_caches`` drops these and the ones that hold only ids). What the forget
+    route's exit drops after any finished forget (``forget_route.exit_rules``). Never raises."""
+    n = _drop(user_id, (("exact_words", ("_marks",)), ("memory_retire", ("_turns", "_offers", "_decided")), ("voice_session_bridge", ("_by_user",))))
     try:    # ZOE_VOICE_SESSION_PER_SPEAKER: the member's own panel conversation slots (their last words sit in the slot context)
         import voice_speaker_sessions
         n += voice_speaker_sessions.drop_member(user_id)
     except Exception:  # noqa: BLE001
         pass
-    return n + clear_calendar_memo(user_id, name)
+    return n
 
 
 ROSTER_ENV = "ZOE_PREFIX_PREWARM_MEMBERS"   # brain_prefix_keeper.ROSTER_ENV, read here so a flag-off caller imports nothing

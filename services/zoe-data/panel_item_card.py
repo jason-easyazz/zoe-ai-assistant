@@ -319,6 +319,10 @@ def close_naming(user_id: Optional[str], names: Callable[[str], bool]) -> set:
         if uid and c.owner == uid and any(names(t) for t in (c.line, *c.words) if t):
             _forget_card(c)
             gone.add(c.id)
+    for k, (owner, at, first, _gone) in list(_TURNS.items()):      # ... and a retry of the turn that made it no longer hears its line
+        if uid and owner == uid and first is not None and first.done() and not first.cancelled() and not first.exception():
+            if first.result().card_id in gone or names(first.result().line or ""):
+                _TURNS[k] = (owner, at, None, True)
     return gone
 
 

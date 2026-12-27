@@ -27,7 +27,6 @@ import asyncio
 import collections
 import logging
 import re
-import sys
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -1243,18 +1242,22 @@ def reply(res: Result, topic: str) -> str:
     return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
-def _close_cards_naming(user_id: str, topic: str) -> None:
-    """The just-added item cards of the member that name the topic close (``panel_item_card.close_naming``, by ``row_matches``); the item
-    itself is not touched, any other card stays open. Looked up, never imported: not loaded = no card. Never raises."""
-    card = sys.modules.get("panel_item_card")
-    if card is None:
-        return
-    try:
-        groups = topic_groups(topic)
-        if groups:
-            card.close_naming(user_id, lambda text: row_matches(groups, text))
-    except Exception as exc:  # noqa: BLE001 - a card is a view of a saved item: it never stops the forget
-        logger.warning("forget_topic: item cards not checked (%s)", type(exc).__name__)
+def _finished(res: Result, topic: str) -> None:
+    """Tell the forget route's exit that the topic is forgotten (``turn_forget.finished``): something was found and every step held."""
+    if not (_nothing_found(res) or res.store_down or res.too_many or res.failed or getattr(res, "walk_incomplete", False)):
+        import turn_forget
+
+        turn_forget.finished(topic)
+
+
+def names_it(words: str, text: str) -> bool:
+    """Does ``text`` (one field of a card) name the forgotten ``words``? It holds all of their content words, or it is itself made of nothing
+    but two or more of them ("Dinner with Yorrin" after "dinner with Yorrin on Friday" is forgotten). One shared word is not enough. Pure."""
+    groups = topic_groups(re.sub(r"(?i)\buser(?:['\u2019]s)?\b", " ", words or ""))
+    if row_matches(groups, text):
+        return True
+    own = topic_groups(text)
+    return len(own) >= 2 and row_matches(own, words)
 
 
 async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False, many: bool = False) -> str:
@@ -1273,7 +1276,6 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: service unavailable (%s)", type(exc).__name__)
         return "I couldn't reach the memory store right now, so nothing was changed."
-    _close_cards_naming(user_id, topic)
     if note:
         return await _forget_notes(svc, user_id, topic, acting=acting, many=many)
     return (await _general(svc, user_id, topic, acting=acting))[0]
@@ -1289,6 +1291,7 @@ async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.
         logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
         live = residue = None
     res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
+    _finished(res, topic)
     tail = await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
     if _nothing_found(res):
         if getattr(res, "rows_left", 0) and not removed:       # said, and stored in words this topic lacks: nothing was changed
@@ -1544,6 +1547,12 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
         return (head + ". " if head else "") + reply(res, topic) + kept
     remembered = res.forgotten or res.turns_retracted or res.words_erased or res.finished_earlier
     logger.info("forget_topic: user=%s notes_deleted=%d shared_left=%d", user_id, deleted, others)
+    if deleted:
+        import turn_forget
+
+        turn_forget.finished(topic)
+    else:
+        _finished(res, topic)
     if not deleted:
         tail = " I've forgotten what I'd remembered about it." if remembered else " Nothing was changed."
         return f"I couldn't find a note of yours {about}." + tail + kept

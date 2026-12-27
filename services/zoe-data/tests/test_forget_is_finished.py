@@ -191,6 +191,12 @@ def test_a_member_forgets_the_note_they_tapped_whatever_their_role(tapped, role,
     assert _gone(tapped) == {"note"} and tapped.hooked == [True] and tapped.mined == [] and tapped.who["asked"] == 0
 
 
+def test_a_tapped_forget_that_could_not_be_recorded_takes_nothing_else(tapped, monkeypatch):
+    monkeypatch.setattr(mp, "note_direct_reply", _down)
+    tapped.tap("note")
+    assert tapped.say("voice", "forget that").reply.startswith("Done") and _gone(tapped) == {"note"}
+
+
 def test_control_the_role_still_decides_a_correction(tapped):
     tapped.tap("note")
     assert tapped.say("voice", "it's cakes").reply == mv.NO_REVIEW_REPLY
@@ -249,6 +255,73 @@ def test_a_worded_forget_the_route_does_not_claim_asks_no_role_and_is_finished(t
     assert tapped.hooked == [True] and tapped.mined == [] and tapped.who["asked"] == 0
 
 
+def _down(*_a, **_k):
+    raise RuntimeError("down")
+
+
+async def _adown(*_a, **_k):
+    raise RuntimeError("down")
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("ledger", ["claim_turn", "note_direct_reply"])
+def test_a_ledger_that_fails_never_moves_the_forget_to_another_turn(home, monkeypatch, lane, ledger):
+    """Each sat inside the tier's ``try``: the named note was not looked up, or was forgotten and then the turn before it too."""
+    failed = []
+    _notes(home)
+    mp.mark_explained(home.rig.user, "note", text="User's neighbour Orla bakes bread")
+    monkeypatch.setattr(mp, ledger, lambda *_a, **_k: failed.append(1) or _down())
+    out = home.say(lane, "forget that")
+    assert failed and out.reply.startswith("Done") and _gone(home) == {"note"} and home.hooked == [True]
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_a_turn_that_could_not_be_counted_forgets_nothing_rather_than_the_wrong_thing(home, monkeypatch, lane):
+    """The count is what makes "that" the note just named. Without it the turn before was forgotten."""
+    import forget_topic
+
+    _notes(home)
+    mp.mark_explained(home.rig.user, "note", text="User's neighbour Orla bakes bread")
+    monkeypatch.setattr(mp, "_now", _down)                       # inside ``note_user_turn``, which then answers 0
+    out = home.say(lane, "forget that")
+    assert out.reply == forget_topic.UNFINISHED_REPLY and _gone(home) == set() and home.hooked == [True]
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_a_session_that_cannot_be_rotated_does_not_stop_the_forget(home, monkeypatch, lane):
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    monkeypatch.setattr(intent_router, "_note_forget_session", _adown)
+    _seed(home.svc, "jazz", "User's cat likes jazz", owner=home.rig.user, dist=NEAR)
+    assert home.say(lane, "forget that my cat likes jazz").reply.startswith("Done") and _status(home.svc, "jazz") != "approved"
+
+
+def test_open_questions_that_cannot_be_ended_do_not_send_the_forget_to_the_brain(home, monkeypatch):
+    import forget_route
+
+    monkeypatch.setattr(forget_route, "end_open_questions", _down)
+    _notes(home)
+    res = asyncio.run(fast_tiers.resolve(LIVE, home.rig.user, "s", channel="livekit"))        # a lane whose only other answer is the brain
+    assert res is not None and res.forget_claimed and _gone(home) == {"yorrin"}
+
+
+def test_a_hook_that_cannot_count_still_retracts(home, monkeypatch):
+    import memory_capture_stats
+
+    monkeypatch.setattr(memory_capture_stats, "started", _down)
+    _notes(home)
+    asyncio.run(REAL["chat"](home.rig.user, "s", RAW, "Okay."))
+    assert _gone(home) == {"turn"}
+
+
+def test_a_retraction_that_failed_is_not_mined_instead(home, monkeypatch):
+    monkeypatch.setattr(intent_router, "_execute_forget_last", _adown)
+    monkeypatch.setattr(struggle_detector, "observe", lambda *_a, **_k: None)
+    asyncio.run(REAL["chat"](home.rig.user, "s", RAW, "Okay."))
+    assert home.mined == []
+    asyncio.run(REAL["chat"](home.rig.user, "s", BEFORE, "Lovely."))         # control: other words are
+    assert home.mined
+
+
 def test_nothing_but_the_forget_handlers_sets_the_mark():
     """STRUCTURE: the route's own answer, and the tier that answers a forget of a named or tapped note."""
     root = pathlib.Path(fast_tiers.__file__).parent
@@ -265,7 +338,7 @@ def test_nothing_but_the_forget_handlers_sets_the_mark():
                     sets.append((path.name, fn.name))
                 if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "DispatchResult" and "forget_claimed" in {k.arg for k in n.keywords}:
                     sets.append((path.name, fn.name))
-    assert sorted(sets) == [("fast_tiers.py", "_provenance_tier"), ("fast_tiers.py", "_provenance_tier"), ("forget_route.py", "answer")]
+    assert sorted(sets) == [("fast_tiers.py", "_provenance_tier")] * 3 + [("forget_route.py", "answer")]
 
 
 def test_a_named_guests_claimed_forget_is_not_kept_for_them_either(monkeypatch):

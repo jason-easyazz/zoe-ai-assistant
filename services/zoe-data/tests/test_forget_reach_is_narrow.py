@@ -20,6 +20,7 @@ import memories_voice
 import memory_space
 import panel_item_card as pic
 import provenance_answers
+import turn_forget
 from test_forget_reworded_entity import A, B, NEAR, _seed, _status, svc  # noqa: F401  (svc: fixture)
 from test_forget_route import LANES, LIVE, _ask, _by_route, _says, denied, lanes  # noqa: F401  (fixtures)
 from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
@@ -168,6 +169,15 @@ def cards(svc, monkeypatch):  # noqa: F811
     pic._reset_for_tests()
 
 
+SHED = "forget what I told you about the garden shed"
+
+
+def _told(svc):  # noqa: F811
+    _seed(svc, "r-shed", "User painted the garden shed green", dist=NEAR)
+    _seed(svc, "r-jazz", LIKES, dist=NEAR)
+    turn_forget.note_user_turn(A, "the bees at Pellam's are asleep")
+
+
 def _open(*ids):
     return [not pic.get(i).closed for i in ids]
 
@@ -178,9 +188,13 @@ def _forget(text, user=A):
 
 
 @pytest.mark.parametrize("redact", ["1", "0"])
-@pytest.mark.parametrize("ask,named", [(LIVE, "Dinner with Yorrin"), ("forget what I told you about the garden shed", "Paint the garden shed")])
-def test_a_forget_closes_the_card_that_names_it_and_no_other(cards, monkeypatch, ask, named, redact):
+@pytest.mark.parametrize("ask,named", [(LIVE, "Dinner with Yorrin"), (SHED, "Paint the garden shed"), (SAID, "Jazz records for the cat who likes jazz"),
+                                       (SAID, "Cat likes jazz"), ("forget that", "Bees at Pellam's")])
+def test_a_forget_closes_the_card_that_names_it_and_no_other(cards, svc, monkeypatch, ask, named, redact):  # noqa: F811
+    """A name, a topic, a fact in the notes tier's wording, the last thing said: each by its real handler, one way out."""
     monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    _told(svc)
 
     async def two():
         return await cards("p1", named), await cards("p2", "Dentist"), await cards("p3", named, owner=B)
@@ -193,12 +207,132 @@ def test_a_forget_closes_the_card_that_names_it_and_no_other(cards, monkeypatch,
     assert gone.line == "" and gone.words == [] and kept.line == "Added: Dentist."
 
 
-@pytest.mark.parametrize("ask", [LIVE, "forget what I told you about the garden shed"])
-def test_a_card_left_open_still_works(cards, ask):
+def test_the_last_thing_said_and_already_noted_closes_its_card(cards, svc):  # noqa: F811
+    said = "the bees at Pellam's are asleep"
+    turn_forget.note_user_turn(A, said)
+    _seed(svc, "r-bees", "Pellam's bees are asleep", dist=NEAR, user_turn_id=sorted(turn_forget.extractor_turn_ids(said))[0])
+
+    async def two():
+        return await cards("p1", "Bees at Pellam's"), await cards("p2", "Dentist")
+
+    ids = asyncio.run(two())
+    _forget("forget that")
+    assert _status(svc, "r-bees") != "approved" and _open(*ids) == [False, True]
+
+
+@pytest.mark.parametrize("ask", [LIVE, SHED])
+def test_a_card_left_open_still_works(cards, svc, ask):  # noqa: F811
+    _told(svc)
     cid = asyncio.run(cards("p1", "Dentist"))
     _forget(ask)
     assert asyncio.run(pic.revise(cid, A, {"title": "Dentist, upstairs"})).status == "ok"
     assert asyncio.run(pic.read(cid, A))[1]["title"] == "Dentist, upstairs"
+
+
+def _caches(monkeypatch):
+    """The per-turn caches with words in them, one that holds only ids, and the brain's warm prefix."""
+    import conversation_context
+    import voice_session_bridge
+
+    purged: list = []
+
+    async def roster(user):
+        purged.append(user)
+
+    monkeypatch.setenv("ZOE_FORGET_REDACT", "1")
+    monkeypatch.setattr(forget_redact, "roster_forget", roster)
+    monkeypatch.setattr(voice_session_bridge, "_by_user", {A: "words", B: "words"})
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", {A: "id"})
+    return lambda: (sorted(voice_session_bridge._by_user), sorted(conversation_context._DEVICE_BY_PERSON), purged)
+
+
+@pytest.mark.parametrize("ask", [SAID, SHED, "forget that"])
+def test_a_finished_forget_drops_the_words_kept_for_the_next_turn_and_nothing_else(cards, svc, monkeypatch, ask):  # noqa: F811
+    """What ``on_forget`` does after a name, and the other branches skipped: the held words and the brain's warm prefix."""
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    _told(svc)
+    left = _caches(monkeypatch)
+    _forget(ask)
+    assert left() == ([B], [A], [A])
+
+
+@pytest.mark.parametrize("broken", ["nothing there", "says the opposite", "someone else's", "store down"])
+def test_a_forget_that_forgot_nothing_closes_nothing(cards, svc, monkeypatch, broken):  # noqa: F811
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    ask, named = SAID, "Cat likes jazz"
+    if broken == "nothing there":
+        ask, named = "forget what I told you about the garden shed", "Paint the garden shed"
+    elif broken == "says the opposite":
+        _seed(svc, "r-opposite", NO_LONGER, dist=NEAR)
+    elif broken == "someone else's":
+        _seed(svc, "r-curated", LIKES, dist=NEAR, origin=memory_space.CURATED_ORIGIN)
+    else:
+        async def down(*_a, **_k):
+            raise RuntimeError("down")
+
+        _seed(svc, "r-jazz", LIKES, dist=NEAR)
+        monkeypatch.setattr(memory_space, "forget_row", down)
+    cid = asyncio.run(cards("p1", named))
+    left = _caches(monkeypatch)
+    _forget(ask)
+    assert _open(cid) == [True] and left() == ([A, B], [A], [])
+
+
+@pytest.mark.parametrize("words", ["forget that", "delete that"])
+@pytest.mark.parametrize("how", ["tapped", "named"])
+def test_the_forget_of_a_tapped_or_named_note_closes_its_card_too(cards, svc, monkeypatch, how, words):  # noqa: F811
+    import fast_tiers
+    import memory_provenance as mp
+
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    _seed(svc, "r-jazz", LIKES, dist=NEAR)
+
+    async def two():
+        return await cards("p1", "Cat likes jazz"), await cards("p2", "Dentist")
+
+    ids = asyncio.run(two())
+    mp.note_user_turn(A, "why did you say that", "s")
+    if how == "tapped":
+        memories_voice.tap("p9", A, "r-jazz", "Your cat likes jazz")
+    else:
+        mp.mark_explained(A, "r-jazz", text=LIKES)
+    ctx = {"panel_id": "p9", "scope_user": A}
+    out = asyncio.run(fast_tiers.resolve(words, A, "s", channel="voice", extra_ctx=ctx, phase="forget" if words == "forget that" else "conversation"))
+    assert out.reply.startswith("Done") and _status(svc, "r-jazz") != "approved"
+    assert _open(*ids) == [False, True]
+
+
+def test_the_retry_of_the_turn_that_made_a_closed_card_hears_nothing_of_it(cards, svc, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    _told(svc)
+
+    async def go():
+        await cards("p1", "Cat likes jazz", turn_key="t1")
+        await cards("p2", "Dentist", turn_key="t2")
+        await forget_route.answer(SAID, A)
+        return [(await pic.add("thing", "p1", A, {"slots": {"title": "x"}}, turn_key=k, listening=True)) for k in ("t1", "t2")]
+
+    named, other = asyncio.run(go())
+    assert named.forgotten and "jazz" not in (named.line or "") and "Dentist" in other.line
+
+
+@pytest.mark.parametrize("words,text,names", [
+    ("the garden shed", "Paint the garden shed", True), ("the garden shed", "Garden party", False),
+    ("dinner with Yorrin on Friday", "Dinner with Yorrin", True), ("dinner with Yorrin on Friday", "Dinner", False),
+    ("User's neighbour Orla bakes bread", "Dinner with Orla", False), ("", "Dentist", False), ("the", "Dentist", False)])
+def test_what_names_the_forgotten_thing(words, text, names):
+    import forget_topic
+
+    assert forget_topic.names_it(words, text) is names
+
+
+def test_the_card_rule_lives_in_one_place():
+    """STRUCTURE: the route's exit is the only one that asks for the cards that name a topic, a fact or a note."""
+    import pathlib
+
+    root = pathlib.Path(forget_route.__file__).parent
+    users = sorted(p.name for p in [*root.glob("*.py"), *root.glob("routers/*.py")] if "card.close_naming(" in p.read_text())
+    assert users == ["forget_route.py"]
 
 
 def test_a_name_in_any_of_the_items_words_closes_it(cards):

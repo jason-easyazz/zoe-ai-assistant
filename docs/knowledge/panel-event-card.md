@@ -88,7 +88,8 @@ whose time ran out answers `gone` to anyone).
   the member's like any other row.
 - A member delete of the requester (`forget_redact.clear_calendar_memo` -> `panel_item_card.forget_member`, synchronous) closes
   all their open cards and drops their words from memory. A forget of one name or topic closes only the cards that name it
-  (`panel_item_card.close_naming`: the forget's own matcher, over the request, the line and every revision); any other card stays
+  (`panel_item_card.close_naming`: the forget's own matcher, over the request, the line and every revision); a fact, a tapped or named note and "forget that" do the same, at the forget route's
+  one exit (`forget_route.exit_rules`, `forget_topic.names_it`), only once the forget has finished; any other card stays
   open and still takes revisions. A forget landing while Zoe's line is made: the
   line names nothing. The turn is neither saved to the chat nor mined for memory when that forget is ABOUT it
   (`panel_item_card.forget_touches`): a member erase of the requester, or an entity forget whose name the event's title or the

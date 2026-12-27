@@ -29,6 +29,7 @@ questions and reported speech about forgetting, and "forget the milk".
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import sys
@@ -146,6 +147,48 @@ def decide(text: str) -> Optional[Claim]:
         return None
 
 
+@contextlib.asynccontextmanager
+async def exit_rules(user_id: str):
+    """THE way out of every forget of a turn, whichever handler did it (the topic, the fact, the tapped or named note, the last thing said):
+    what they say they FINISHED forgetting (``turn_forget.finished``) is cleaned off the surfaces here, in one place. Nothing finished (a
+    refusal, "couldn't find it", stopped half way) = nothing runs.
+
+    * an open just-added item card that names it closes, any other stays (``panel_item_card.close_naming``, ``forget_topic.names_it``);
+    * the per-turn caches holding the member's words go (``forget_redact.clear_words``, under its flag) and the brain's warm prefix is purged.
+
+    The forget of a NAME has all of it, and more, from ``forget_redact.on_forget``, which the forgets that never come this way (the router
+    head, the API) need too. Never raises on its own account."""
+    import turn_forget
+
+    done: list = []
+    token = turn_forget._FINISHED.set(done)
+    try:
+        yield
+    finally:
+        turn_forget._FINISHED.reset(token)
+        if done:
+            await _clean_surfaces(user_id, done)
+
+
+async def _clean_surfaces(user_id: str, done: list) -> None:
+    import forget_topic
+
+    card = sys.modules.get("panel_item_card")      # looked up, never imported: not loaded = no card
+    try:
+        if card is not None:
+            card.close_naming(user_id, lambda text: any(forget_topic.names_it(words, text) for words in done))
+    except Exception as exc:  # noqa: BLE001 - a card is a view of a saved item: it never undoes the forget
+        logger.warning("forget_route: item cards not checked (%s)", type(exc).__name__)
+    try:
+        import forget_redact
+
+        if forget_redact.enabled():
+            forget_redact.clear_words(user_id)
+        await forget_redact.roster_forget(user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget_route: caches not cleared (%s)", type(exc).__name__)
+
+
 async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = None, lane: str = "", claim: Optional[Claim] = None) -> Optional[Any]:
     """The forget route's ``DispatchResult`` for ``text`` (or for the ``claim`` its caller already has), or None when ``decide`` does not claim
     it. Never raises."""
@@ -172,12 +215,16 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
             import memories_voice
 
             fact = "" if is_guest_memory_user(user_id) else memories_voice.fact_forget(claim.normalised)
-            if fact:      # "forget that my cat likes jazz": the ONE note that says it. The topic forget takes every note with those words
-                outcome = "fact"
-                await intent_router._note_forget_session(user_id)      # as the other forgets: the brain's next turn starts without the old one
-                reply = (await memories_voice.forget_fact(user_id, fact) or "").strip()
-            else:
-                reply = (await intent_router.execute_intent(intent, user_id) or "").strip()
+            async with exit_rules(user_id):
+                if fact:      # "forget that my cat likes jazz": the ONE note that says it. The topic forget takes every note with those words
+                    outcome = "fact"
+                    try:
+                        await intent_router._note_forget_session(user_id)      # as the other forgets: the brain's next turn starts without the old one
+                    except Exception as exc:  # noqa: BLE001 - never what stops the forget
+                        logger.warning("forget_route: session not rotated (%s)", type(exc).__name__)
+                    reply = (await memories_voice.forget_fact(user_id, fact) or "").strip()
+                else:
+                    reply = (await intent_router.execute_intent(intent, user_id) or "").strip()
     except Exception as exc:  # noqa: BLE001 - a failed forget is said, never handed to a model that would call it done
         logger.warning("forget_route handler failed: %s", type(exc).__name__)
         reply = ""

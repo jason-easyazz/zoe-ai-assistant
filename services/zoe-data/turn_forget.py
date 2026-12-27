@@ -182,6 +182,18 @@ def is_forget_instruction(text: str) -> bool:
         return False
 
 
+#: what the forgets of THIS request have finished forgetting (``forget_route.exit_rules`` opens it and reads it); None = nobody is asking
+_FINISHED: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("zoe_forgets_finished", default=None)
+
+
+def finished(words: str) -> None:
+    """A forget handler says WHAT it has just forgotten (the topic, the note's or the turn's words), once every step held: never a refusal, a
+    "couldn't find it" or a forget that stopped half way. It cleans nothing up itself: the route's exit does. Never raises."""
+    said = _FINISHED.get()
+    if said is not None and (words or "").strip():
+        said.append(words)
+
+
 def claimed(text: str) -> bool:
     """Does the forget route answer this turn (``forget_route.decide``, the one place that says so)? What a caller of the detectors above adds to
     them: "could you forget that?" is a command none of them reads. They are never widened for it: every other caller would then treat a

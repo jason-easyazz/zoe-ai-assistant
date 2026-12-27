@@ -153,11 +153,17 @@ def test_what_runs_before_the_route_raises_and_the_forget_is_still_answered(lane
     assert len(ran) == 1 and raised
 
 
-def test_a_scope_gate_that_breaks_for_a_voice_nobody_knows_forgets_as_a_guest_only(lanes, monkeypatch):
+def test_a_step_up_that_cannot_be_recorded_is_still_asked_for(lanes, monkeypatch):
+    """The record used to sit inside the decision: it failed, and a voice nobody could place was answered as a guest."""
     from routers import voice_tts as vt
 
     rig, ran = lanes
     monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+
+    async def challenge(**_kw):
+        return {"ok": True, "reply": "PIN?", "status": "auth_required"}
+
+    monkeypatch.setattr(vt, "_request_voice_identity_challenge", challenge)
     raised: list = []
 
     def boom(*_a, **_k):
@@ -165,8 +171,57 @@ def test_a_scope_gate_that_breaks_for_a_voice_nobody_knows_forgets_as_a_guest_on
         raise RuntimeError("down")
 
     monkeypatch.setattr("guest_policy.record_policy_decision", boom)
-    asyncio.run(vt.voice_command({"text": LIVE, "panel_id": rig.panel, "session_id": "s"}, {**DEVICE, "panel_id": rig.panel}, stream=False, db=rig.db))
-    assert raised and {u for _n, _s, u in ran} == {"guest"}
+    out = asyncio.run(vt.voice_command({"text": LIVE, "panel_id": rig.panel, "session_id": "s"}, {**DEVICE, "panel_id": rig.panel}, stream=False, db=rig.db))
+    assert raised and out["status"] == "auth_required" and ran == []
+    _by_route(_says(rig, "voice", LIVE), "HANDLER REPLY")                     # and a known member is still let through
+    assert [u for _n, _s, u in ran] == [rig.user] and len(raised) == 2
+
+
+@pytest.mark.parametrize("ask", [LIVE, "what did I tell you about my mother"])
+def test_a_step_up_that_cannot_be_opened_is_a_refusal_never_a_guest(lanes, monkeypatch, ask):
+    from routers import voice_tts as vt
+
+    rig, ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(vt, "_request_voice_identity_challenge", boom)
+    monkeypatch.setattr(vt, "synthesize", boom)
+    out = asyncio.run(vt.voice_command({"text": ask, "panel_id": rig.panel, "session_id": "s"}, {**DEVICE, "panel_id": rig.panel}, stream=False, db=rig.db))
+    assert out["status"] == "auth_unavailable" and out["audio_base64"] is None and ran == [] and rig.brain_calls == []
+
+
+@pytest.mark.parametrize("broken", ["record", "speech"])
+def test_a_blocked_role_stays_blocked_when_the_refusal_cannot_be_recorded_or_spoken(lanes, monkeypatch, broken):
+    import voice_scope
+    from routers import voice_tts as vt
+
+    rig, _ran = lanes
+    monkeypatch.setenv("ZOE_VOICE_IDENT", "1")
+    text = "tell me about quokkas"
+    assert _says(rig, "voice", text).brain_reached                            # control: allowed, it is the brain's
+    before, spoken = len(rig.brain_calls), vt.synthesize
+
+    async def no(*_a, **_k):
+        return False
+
+    async def mute(payload, *_a, **_k):
+        if "blocked" in payload["text"]:
+            raise RuntimeError("down")
+        return await spoken(payload)
+
+    def unrecorded(*_a, **_k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr("guest_policy.can_use_voice_intent", no)
+    monkeypatch.setattr(voice_scope, "classify", lambda *_a: voice_scope.ScopeDecision("public", "x", "note_create"))
+    if broken == "record":
+        monkeypatch.setattr("guest_policy.record_policy_decision", unrecorded)
+    else:
+        monkeypatch.setattr(vt, "synthesize", mute)
+    assert "blocked for this role" in _says(rig, "voice", text).reply and len(rig.brain_calls) == before
 
 
 def test_with_the_experts_switched_off_a_forget_is_still_answered(lanes, monkeypatch):

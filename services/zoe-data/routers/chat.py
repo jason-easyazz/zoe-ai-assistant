@@ -1101,7 +1101,10 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         pass
     import memory_capture_stats
 
-    memory_capture_stats.started(user_id)
+    try:
+        memory_capture_stats.started(user_id)
+    except Exception as exc:  # noqa: BLE001 - a counter: it never stops the hook (the owner's own retraction runs below)
+        logger.warning("memory capture start not counted (%s)", type(exc).__name__)
     ok = False
     try:
         # The impl swallows extractor/digest exceptions (it must never crash the
@@ -1238,8 +1241,12 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
 
         _own = _capture_words(t).strip()
         if _tf.is_forget_turn(_own) and len(_own.split()) <= _mq.FORGET_MAX_WORDS:
-            from intent_router import _execute_forget_last
-            await _execute_forget_last(user_id)
+            try:
+                from intent_router import _execute_forget_last
+                await _execute_forget_last(user_id)
+            except Exception as exc:  # noqa: BLE001 - a retraction that failed is a failed capture, never words to mine
+                logger.warning("post-turn retraction failed (%s)", type(exc).__name__)
+                return False
             return True
         import forget_route as _fr
         if _fr.decide(_own) is not None:

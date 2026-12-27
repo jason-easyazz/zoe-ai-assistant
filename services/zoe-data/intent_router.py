@@ -5080,6 +5080,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         # every row is gone: the turn's words leave the notes (a further "forget that" is "already forgotten"). With no row
         # found the target stays - a store that answered nothing may simply have been down, so a retry must still work.
         turn_forget.mark_forgotten(user_id, turn)
+        turn_forget.finished(text)
         more = len(gone) - 1
         tail = f" (and {more} more from what you said there)" if more > 0 else ""
         return f"Done — I forgot: \"{_forget_preview(gone[0].text)}\"{tail}."
@@ -5087,6 +5088,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         turn_forget.mark_forgotten(user_id, turn)     # an earlier, unconfirmed "forget that" already rejected this turn's rows: finished now
     elif text.rstrip().endswith("?"):
         return FORGET_WHICH_REPLY       # a question keeps nothing to forget: they mean something else
+    turn_forget.finished(text)
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 

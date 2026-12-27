@@ -4845,27 +4845,30 @@ async def voice_command(
     async def _scope_gate(scope_intent: Any = _UNREAD_INTENT, *, forget: str = "") -> Optional[dict]:
         """The reply that ends the turn when its speaker may not have what it asks for (blocked role, PIN challenge), else None.
         ``forget``: the intent the forget route has claimed the turn as. WHO is asking is settled as for anything personal (nobody known = the PIN
-        challenge), but no role setting is asked: a person can always forget their own things, and that is all the route reaches."""
+        challenge), but no role setting is asked: a person can always forget their own things, and that is all the route reaches.
+        DECIDE, then record, then act: a record or a step of the answer that fails never changes what was decided."""
         # Check if this utterance needs a known user. If so, and we have none,
         # challenge via panel_auth rather than leaking personal data to guest.
-        if os.environ.get("ZOE_VOICE_IDENT", "").strip() in ("1", "true"):
-            # outside the `try` below: a gate that cannot load ends the turn, it is never skipped
-            from guest_policy import can_use_voice_intent as _can_use_voice_intent, record_policy_decision as _record_guest_policy
+        if os.environ.get("ZOE_VOICE_IDENT", "").strip() not in ("1", "true"):
+            return None
+        # outside the `try` below: a gate that cannot load ends the turn, it is never skipped
+        from guest_policy import can_use_voice_intent as _can_use_voice_intent, record_policy_decision as _record_guest_policy
 
-            _voice_policy_user = {"user_id": _scope_identity_user or "guest", "role": "user" if _has_scope_identity else "guest"}
-
+        _voice_policy_user = {"user_id": _scope_identity_user or "guest", "role": "user" if _has_scope_identity else "guest"}
+        _known = "auth_ok" if _scope_identity_user else "guest_allowed"
+        if forget:                       # nothing is looked up, so nothing can fail: who is asking is the whole question
+            _scope_name, _scope_action, _scope_allowed = "user_scoped", forget, True
+            _verdict = _known if _scope_identity_user else "auth_required"
+        else:
             try:
-                from voice_scope import classify as _vscope, ScopeDecision as _SD
+                from voice_scope import classify as _vscope
                 from intent_router import detect_intent as _detect_scope
-                if forget:
-                    _scope = _SD("user_scoped", "forget", forget)
-                else:
-                    # log_miss=False: this turn's miss, if it is one, is written once, by the keyword matcher above
-                    _scope_intent = _detect_scope(text, log_miss=False) if scope_intent is _UNREAD_INTENT else scope_intent
-                    _scope = _vscope(text, _scope_intent)
-                _scope_action = _scope.intent_name or "text"
-                _scope_allowed = True
-                if _scope.intent_name and not forget:
+
+                # log_miss=False: this turn's miss, if it is one, is written once, by the keyword matcher above
+                _scope_intent = _detect_scope(text, log_miss=False) if scope_intent is _UNREAD_INTENT else scope_intent
+                _scope = _vscope(text, _scope_intent)
+                _scope_name, _scope_action, _scope_allowed = _scope.scope, _scope.intent_name or "text", True
+                if _scope.intent_name:
                     # Detached-task safety: dedicated connection, not the released request db.
                     try:
                         from db_pool import get_db_ctx as _get_db_ctx
@@ -4879,52 +4882,54 @@ async def voice_command(
                         except Exception:
                             logger.warning("voice auth (scope) failed on both conns intent=%s", _scope.intent_name)
                             _scope_allowed = False
-                logger.info(
-                    "voice/scope panel=%s scope=%s intent=%s allowed=%s ident=%s policy_role=%s",
-                    panel_id, _scope.scope, _scope.intent_name, _scope_allowed,
-                    _scope_identity_user, _voice_policy_user.get("role"),
-                )
-                if _scope.intent_name and not _scope_allowed and not (_scope.scope == "user_scoped" and not _scope_identity_user):
-                    _record_guest_policy(
-                        "blocked",
-                        surface="voice",
-                        resource="scope_gate",
-                        action=_scope_action,
-                    )
-                    _blocked_phrase = "That request is blocked for this role. Please sign in with an allowed profile."
-                    _blocked_audio = await synthesize({"text": _blocked_phrase}, caller=caller)
-                    return {
-                        "ok": True,
-                        "panel_id": panel_id,
-                        "reply": _blocked_phrase,
-                        "status": "role_blocked",
-                        "audio_base64": base64.b64encode(_blocked_audio.body).decode("ascii"),
-                        "content_type": _blocked_audio.media_type,
-                    }
-                if _scope.scope == "user_scoped" and not _scope_identity_user:
-                    _record_guest_policy(
-                        "auth_required",
-                        surface="voice",
-                        resource="scope_gate",
-                        action=_scope_action,
-                    )
-                    return await _request_voice_identity_challenge(
-                        panel_id=panel_id,
-                        deliver_to=_deliver_to,
-                        text=text,
-                        session_id=session_id,
-                        caller=caller,
-                        reason="Voice command needs identity. Enter your PIN to continue.",
-                    )
-                _record_guest_policy(
-                    "guest_allowed" if not _scope_identity_user else "auth_ok",
-                    surface="voice",
-                    resource="scope_gate",
-                    action=_scope_action,
-                )
             except Exception as _scope_exc:
                 logger.debug("voice/command scope gate failed (non-fatal): %s", _scope_exc)
-        return None
+                return None
+            if _scope_name == "user_scoped" and not _scope_identity_user:
+                _verdict = "auth_required"
+            else:
+                _verdict = _known if _scope_allowed else "blocked"
+
+        try:
+            logger.info(
+                "voice/scope panel=%s scope=%s intent=%s allowed=%s ident=%s policy_role=%s",
+                panel_id, _scope_name, _scope_action, _scope_allowed, _scope_identity_user, _voice_policy_user.get("role"),
+            )
+            _record_guest_policy(_verdict, surface="voice", resource="scope_gate", action=_scope_action)
+        except Exception as _record_exc:  # noqa: BLE001 - the decision stands
+            logger.warning("voice/command scope decision not recorded (%s)", type(_record_exc).__name__)
+
+        if _verdict not in ("auth_required", "blocked"):
+            return None
+        _refusal, _status = "That request is blocked for this role. Please sign in with an allowed profile.", "role_blocked"
+        if _verdict == "auth_required":
+            try:
+                return await _request_voice_identity_challenge(
+                    panel_id=panel_id,
+                    deliver_to=_deliver_to,
+                    text=text,
+                    session_id=session_id,
+                    caller=caller,
+                    reason="Voice command needs identity. Enter your PIN to continue.",
+                )
+            except Exception as _auth_exc:  # noqa: BLE001 - refused all the same, never answered as a guest
+                logger.warning("voice/command scope challenge failed (%s)", type(_auth_exc).__name__)
+                _refusal, _status = ("I need to know who's asking before I can do that. I could not open the authentication screen just now.",
+                                     "auth_unavailable")
+        _refusal_b64, _refusal_type = None, "audio/wav"
+        try:
+            _refusal_audio = await synthesize({"text": _refusal}, caller=caller)
+            _refusal_b64, _refusal_type = base64.b64encode(_refusal_audio.body).decode("ascii"), _refusal_audio.media_type
+        except Exception as _tts_exc:  # noqa: BLE001 - a refusal nobody could speak is still a refusal
+            logger.warning("voice/command scope refusal TTS failed (%s)", type(_tts_exc).__name__)
+        return {
+            "ok": True,
+            "panel_id": panel_id,
+            "reply": _refusal,
+            "status": _status,
+            "audio_base64": _refusal_b64,
+            "content_type": _refusal_type,
+        }
 
     # Who these words are attributed to, for the confirmation window: on a panel the server-verified speaker (a claim the
     # gate accepted, or the PIN replay) - never the panel's recent-user fallback, which is what let anyone's "yes" run
