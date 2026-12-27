@@ -1,0 +1,247 @@
+"""A forget takes what was named and nothing beside it (#3156, two review findings on the early forget route).
+
+1. "forget that my cat likes jazz" is ONE note's forget. ``memories_voice`` (its flag on) erases the note that says it and asks about one
+   that says the opposite; the topic forget erases every note with those words, "my cat no longer likes jazz" too. The early route claims
+   the turn before that tier, so it runs the tier's own handler for the wording the tier's own detector accepts.
+2. A forget of one name closes the just-added item cards that name it, not every card of the member. A member erase closes them all.
+
+The REAL handlers run against a real ``MemoryService`` over an in-memory collection; only the card's item type is a stand-in (its rows are
+a dict). Invented people and facts only."""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import forget_redact
+import forget_route
+import intent_router
+import memories_voice
+import memory_space
+import panel_item_card as pic
+import provenance_answers
+from test_forget_reworded_entity import A, B, NEAR, _seed, _status, svc  # noqa: F401  (svc: fixture)
+from test_forget_route import LANES, LIVE, _ask, _by_route, _says, denied, lanes  # noqa: F401  (fixtures)
+from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
+
+pytestmark = pytest.mark.ci_safe
+
+SAID = "forget that my cat likes jazz"
+LIKES = "User's cat likes jazz"
+NO_LONGER = "User's cat no longer likes jazz"
+
+
+# ── 1. the fact: the narrower handler keeps its place ──────────────────────────
+
+@pytest.fixture
+def notes(svc, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    memories_voice.reset()
+    yield svc
+    memories_voice.reset()
+
+
+@pytest.mark.parametrize("ask", [SAID, "could you forget that my cat likes jazz?", "no, please forget that my cat likes jazz"])
+def test_the_opposite_note_survives(notes, ask):
+    _seed(notes, "r-opposite", NO_LONGER, dist=NEAR, user_turn_id="t-later")
+    assert _ask(ask) == memories_voice.DIFFERENT_REPLY and _status(notes, "r-opposite") == "approved"
+    _seed(notes, "r-says-it", LIKES, dist=NEAR, user_turn_id="t-first")                                       # and the note that says it still goes
+    reply = _ask(ask)
+    assert reply.startswith("Done") and _status(notes, "r-says-it") != "approved", reply
+    assert _status(notes, "r-opposite") == "approved"
+
+
+def test_two_notes_that_say_it_are_asked_about(notes):
+    for rid, text in (("r-1", "User's cat likes jazz piano"), ("r-2", "User's cat likes jazz drums")):
+        _seed(notes, rid, text, dist=NEAR)
+    assert _ask(SAID) == memories_voice.WHICH_REPLY
+    assert _status(notes, "r-1") == _status(notes, "r-2") == "approved"
+
+
+def test_control_the_topic_handler_erases_the_opposite_note(notes, monkeypatch):
+    """Why the order matters: the same request with the notes tier off (as on main) is a topic, and takes both."""
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "0")
+    _seed(notes, "r-opposite", NO_LONGER, dist=NEAR)
+    _ask(SAID)
+    assert _status(notes, "r-opposite") != "approved"
+
+
+def test_a_note_a_grown_up_added_is_not_the_members_to_erase(notes):
+    _seed(notes, "r-curated", LIKES, dist=NEAR, origin=memory_space.CURATED_ORIGIN)
+    assert _ask(SAID) == memories_voice.CURATED_REPLY and _status(notes, "r-curated") == "approved"
+
+
+@pytest.fixture
+def facts(monkeypatch):
+    """The notes tier on, its handler recorded."""
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    got: list = []
+
+    async def forget_fact(member, words, **_k):
+        got.append((member, words))
+        return "ONE NOTE"
+
+    monkeypatch.setattr(memories_voice, "forget_fact", forget_fact)
+    return got
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_every_lane_sends_the_fact_wording_to_the_notes_handler(lanes, facts, lane):  # noqa: F811
+    rig, ran = lanes
+    _by_route(_says(rig, lane, "please forget that my cat likes jazz"), "ONE NOTE")
+    assert facts == [(rig.user, "my cat likes jazz")] and ran == []
+    for other in (LIVE, "forget that Yorrin moved to Lunbridge", "forget that"):       # wording its detector does not accept
+        _by_route(_says(rig, lane, other), "HANDLER REPLY")
+    assert len(facts) == 1 and len(ran) == 3
+
+
+def test_a_role_setting_does_not_block_it_either(denied, facts, monkeypatch):  # noqa: F811
+    async def child(_member):
+        return "child"
+
+    monkeypatch.setattr(memories_voice, "review_verdict", child)
+    rig, ran, asked = denied
+    _by_route(_says(rig, "voice", SAID), "ONE NOTE")
+    assert len(facts) == 1 and ran == [] and asked == []
+
+
+def test_who_is_asking_is_still_checked(facts):
+    def ask(user, verified=None):
+        return asyncio.run(forget_route.answer(SAID, user, speaker_verified=verified)).reply
+
+    assert ask(A, False) == provenance_answers.UNVERIFIED_SPEAKER_REPLY and facts == []
+    assert "who you are" in ask("guest") and facts == []
+    assert ask(A) == "ONE NOTE" and len(facts) == 1
+
+
+def test_a_notes_handler_that_breaks_is_said(facts, monkeypatch):
+    import forget_topic
+
+    async def broken(*_a, **_k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(memories_voice, "forget_fact", broken)
+    assert asyncio.run(forget_route.answer(SAID, A)).reply == forget_topic.UNFINISHED_REPLY
+
+
+def test_the_brains_next_turn_starts_without_the_old_conversation(facts, monkeypatch):
+    fresh: list = []
+
+    async def note(user):
+        fresh.append(user)
+
+    monkeypatch.setattr(intent_router, "_note_forget_session", note)
+    asyncio.run(forget_route.answer(SAID, A))
+    assert fresh == [A]
+
+
+# ── 2. the card: closed only when it names what was forgotten ──────────────────
+
+@pytest.fixture
+def cards(svc, monkeypatch):  # noqa: F811
+    """``add(panel, title, ...)``: one real card per panel, whose item is a dict here. The forget handlers are the real ones."""
+    pic._reset_for_tests()
+    rows: dict = {}
+
+    async def save(_owner, req):
+        rows[str(len(rows))] = dict(req["slots"])
+        return pic.Saved([str(len(rows) - 1)], f"Added: {req['slots']['title']}.")
+
+    async def fetch(_owner, item_id):
+        return rows.get(item_id)
+
+    async def revise(_owner, item_id, updates, still_open):
+        if not still_open():
+            return "late"
+        rows[item_id].update(updates)
+        return "ok"
+
+    async def nothing(*_a, **_k):
+        return "ok"
+
+    monkeypatch.setitem(pic._TYPES, "thing", pic.Adapter("thing", lambda: True, save, fetch, revise, nothing, nothing, lambda *_a: None))
+
+    async def add(panel, title, *, owner=A, turn_key="", **slots):
+        return (await pic.add("thing", panel, owner, {"slots": {"title": title, **slots}}, turn_key=turn_key, listening=True)).card_id
+
+    yield add
+    pic._reset_for_tests()
+
+
+def _open(*ids):
+    return [not pic.get(i).closed for i in ids]
+
+
+def _forget(text, user=A):
+    out = asyncio.run(forget_route.answer(text, user))
+    assert out.tier == "forget_route"
+
+
+@pytest.mark.parametrize("redact", ["1", "0"])
+@pytest.mark.parametrize("ask,named", [(LIVE, "Dinner with Yorrin"), ("forget what I told you about the garden shed", "Paint the garden shed")])
+def test_a_forget_closes_the_card_that_names_it_and_no_other(cards, monkeypatch, ask, named, redact):
+    monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
+
+    async def two():
+        return await cards("p1", named), await cards("p2", "Dentist"), await cards("p3", named, owner=B)
+
+    ids = asyncio.run(two())
+    assert _open(*ids) == [True, True, True]
+    _forget(ask)
+    assert _open(*ids) == [False, True, True]                       # another member's card is theirs
+    gone, kept = pic.get(ids[0]), pic.get(ids[1])
+    assert gone.line == "" and gone.words == [] and kept.line == "Added: Dentist."
+
+
+@pytest.mark.parametrize("ask", [LIVE, "forget what I told you about the garden shed"])
+def test_a_card_left_open_still_works(cards, ask):
+    cid = asyncio.run(cards("p1", "Dentist"))
+    _forget(ask)
+    assert asyncio.run(pic.revise(cid, A, {"title": "Dentist, upstairs"})).status == "ok"
+    assert asyncio.run(pic.read(cid, A))[1]["title"] == "Dentist, upstairs"
+
+
+def test_a_name_in_any_of_the_items_words_closes_it(cards):
+    """Not only in the line Zoe said: a field she did not read back, and a name a later edit brought in."""
+    async def two():
+        cid = await cards("p2", "Dinner")
+        await pic.revise(cid, A, {"title": "Dinner with Yorrin"})
+        return await cards("p1", "Dinner", location="Yorrin's house"), cid, await cards("p3", "Dinner", location="Lunbridge")
+
+    ids = asyncio.run(two())
+    _forget(LIVE)
+    assert _open(*ids) == [False, False, True]
+
+
+def test_a_retried_turn_about_something_else_keeps_its_answer(cards):
+    async def go():
+        named, other = await cards("p1", "Dinner with Yorrin", turn_key="t1"), await cards("p2", "Dentist", turn_key="t2")
+        await forget_route.answer(LIVE, A)
+        return named, other, await cards("p1", "Dinner with Yorrin", turn_key="t1"), await cards("p2", "Dentist", turn_key="t2")
+
+    named, other, named_again, other_again = asyncio.run(go())
+    assert named and not named_again and other_again == other
+
+
+def test_the_erase_of_the_member_still_closes_every_card(cards):
+    async def two():
+        return await cards("p1", "Dinner with Yorrin", turn_key="t1"), await cards("p2", "Dentist", turn_key="t2"), await cards("p3", "Dentist", owner=B)
+
+    ids = asyncio.run(two())
+    forget_redact.clear_turn_caches(A)                              # what ``MemoryService.delete_user`` calls
+    assert _open(*ids) == [False, False, True] and pic.get(ids[1]).line == "" and pic._TURNS["t2"][3] is True
+
+
+def test_a_save_still_running_when_a_name_is_forgotten_is_not_started_again(cards):
+    """What it will say is not known yet, so it is taken as named (as before): its retry saves nothing."""
+    async def go():
+        first = asyncio.ensure_future(cards("p1", "Dentist", turn_key="t1"))
+        await asyncio.sleep(0)
+        assert not pic._TURNS["t1"][2].done()
+        pic.forget_member(A, lambda text: "Yorrin" in text)
+        assert pic._TURNS["t1"][2:] == (None, True)
+        again = await pic.add("thing", "p1", A, {"slots": {"title": "Dentist"}}, turn_key="t1", listening=True)
+        await first
+        return again
+
+    assert asyncio.run(go()).forgotten

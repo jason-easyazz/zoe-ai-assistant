@@ -158,9 +158,10 @@ async def sweep_transcripts(user_id: str, *, hours: int = 72, db=None, apply: bo
     return rows, spans
 
 
-def clear_turn_caches(user_id: str) -> int:
+def clear_turn_caches(user_id: str, name: Optional[str] = None) -> int:
     """Drop the per-turn text other modules keep in process for this user (the exact-words turn mark, the retirement turn / offer /
-    decision notes, the voice-session bridge's held exchanges): they hold the last message verbatim and would hand it to the next read. Returns how many entries went."""
+    decision notes, the voice-session bridge's held exchanges): they hold the last message verbatim and would hand it to the next read. Returns how many entries went.
+    ``name``: the forget of one name (``clear_calendar_memo``); None is the whole member."""
     n = 0
     for mod, attrs in (("exact_words", ("_marks",)), ("memory_retire", ("_turns", "_offers", "_decided")),
                        ("voice_session_bridge", ("_by_user",)),
@@ -178,7 +179,7 @@ def clear_turn_caches(user_id: str) -> int:
         n += voice_speaker_sessions.drop_member(user_id)
     except Exception:  # noqa: BLE001
         pass
-    return n + clear_calendar_memo(user_id)
+    return n + clear_calendar_memo(user_id, name)
 
 
 ROSTER_ENV = "ZOE_PREFIX_PREWARM_MEMBERS"   # brain_prefix_keeper.ROSTER_ENV, read here so a flag-off caller imports nothing
@@ -213,17 +214,20 @@ async def persist_roster_forget(user_id: str) -> None:
         pass
 
 
-def clear_calendar_memo(user_id: str) -> int:
+def clear_calendar_memo(user_id: str, name: Optional[str] = None) -> int:
     """Typed chat's "No, Friday" memo (``fast_tiers._CALENDAR_READS``: a session id and a date range, no words): dropped, and
     the module is told a forget ran so a calendar read in flight cannot put one back. Also the just-added item card
-    (``panel_item_card.forget_member``: the member's open cards close and their words leave memory). A cache drop, not a
+    (``panel_item_card.forget_member``: the member's open cards close and their words leave memory; with ``name``, the forget of one
+    name, only the cards that name it, by the forget's own ``memory_forgotten.name_pattern``). A cache drop, not a
     redaction, so every forget (and a member delete, via ``clear_turn_caches``) does it whatever ZOE_FORGET_REDACT says.
     Never raises."""
     n = 0
     card = sys.modules.get("panel_item_card")      # the just-added item card: their open cards close, their words go
     if card is not None:
         try:
-            n += int(card.forget_member(user_id))
+            import memory_forgotten
+            names = memory_forgotten.name_pattern(name).search if (name or "").strip() else None
+            n += int(card.forget_member(user_id, None if names is None else lambda text: bool(names(text))))
         except Exception:  # noqa: BLE001
             pass
     try:
@@ -278,11 +282,11 @@ async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
-        clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
+        clear_calendar_memo(user_id, name)  # ONLY this memo: with the flag off the other per-turn caches are left as on main
         await roster_forget(user_id)        # the brain prefix roster + slot 0 are not a redaction: purged whatever ZOE_FORGET_REDACT says
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
-    clear_turn_caches(user_id)
+    clear_turn_caches(user_id, name)
     await roster_forget(user_id)
     logger.info("FORGET_REDACT user=%s rows=%d spans=%d", user_id, rows, spans)
     return rows, spans

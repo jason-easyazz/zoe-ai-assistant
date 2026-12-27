@@ -115,6 +115,7 @@ class Card:
     deadline: Optional[float] = None    # a card WITHOUT a voice session: when it closes (set once it is shown)
     closed: bool = False
     utt: str = ""               # the daemon's id of the utterance that made it: that utterance's RETRY is not a new turn
+    words: list = field(default_factory=list)    # every text the item was given (asked for, read back, revised): what a named forget is matched against
 
 
 _CARDS: dict[str, Card] = {}
@@ -295,27 +296,61 @@ async def forget_touches(s: Seen, texts) -> bool:
         return True
 
 
-def forget_member(user_id: Optional[str]) -> int:
+def _texts(value: Any) -> list:
+    """Every text inside a request or an update (nested values too)."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, (list, tuple, set)):
+        return [t for v in value for t in _texts(v)]
+    return [value] if isinstance(value, str) and value else []
+
+
+def _forget_card(card: Card) -> None:
+    card.line, card.words = "", []
+    if not card.closed:
+        _close(card)
+
+
+def close_naming(user_id: Optional[str], names: Callable[[str], bool]) -> set:
+    """The forget of ONE name or topic: closes the member's cards that name it (``names`` is that forget's own matcher, asked about every
+    text the item was given) and drops their words. Any other card stays open. Returns the ids it closed."""
+    uid, gone = str(user_id or "").strip(), set()
+    for c in list(_CARDS.values()):
+        if uid and c.owner == uid and any(names(t) for t in (c.line, *c.words) if t):
+            _forget_card(c)
+            gone.add(c.id)
+    return gone
+
+
+def forget_member(user_id: Optional[str], names: Optional[Callable[[str], bool]] = None) -> int:
     """A forget or member delete (``forget_redact.clear_calendar_memo``, synchronous): stamps it (a write or a line in flight sees
-    it), closes the member's open cards and drops their words. What was saved is the member's calendar like any other row: the
+    it), closes the member's open cards and drops their words. ``names``: a forget of one name, which closes only the cards that name it
+    (``close_naming``); None is the whole member, every card. What was saved is the member's calendar like any other row: the
     forget's own erasers decide its fate (and a create racing a member erase removes itself: ``add``)."""
     uid = str(user_id or "").strip()
     if not uid or (not _CARDS and not _TURNS and not any(a.enabled() for a in list(_TYPES.values()))):
         return 0      # every item type off and nothing in process: main's forget, nothing more
     _FORGOTTEN[uid] = time.monotonic()
-    n = 0
-    for c in list(_CARDS.values()):
-        if c.owner == uid:
-            n += 1
-            c.line = ""
-            if not c.closed:
-                _close(c)
+    if names is None:
+        closed = {c.id for c in _CARDS.values() if c.owner == uid}
+        for cid in closed:
+            _forget_card(_CARDS[cid])
+    else:
+        closed = close_naming(uid, names)
+
+    def _spared(first: Optional[asyncio.Future]) -> bool:
+        """A turn answered before this named forget, about something else: its retry still gets that answer."""
+        if names is None or first is None or not first.done() or first.cancelled():
+            return False      # still saving: what it will say is not known yet
+        said = first.result()
+        return said.card_id not in closed and not names(said.line)
+
     # The member's turns stay KNOWN (marked forgotten, their answer dropped): a save still running would otherwise be started
     # a second time by a retry of the same utterance, with a snapshot taken after this forget. The retry gets the neutral line.
-    for k, (owner, at, _fut, _gone) in list(_TURNS.items()):
-        if owner == uid:
+    for k, (owner, at, first, _gone) in list(_TURNS.items()):
+        if owner == uid and not _spared(first):
             _TURNS[k] = (owner, at, None, True)
-    return n
+    return len(closed)
 
 
 async def _erase_created(ad: Adapter, owner: str, ids: list) -> bool:
@@ -394,7 +429,8 @@ async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict,
     if len(saved.ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
         return Added(line=saved.line)
     card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=panel_id, owner=owner, item_id=str(saved.ids[0]),
-                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic(), utt=utt)
+                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic(), utt=utt,
+                words=_texts(request))
     for old in list(_CARDS.values()):      # the panel shows ONE card: an older one is retired (its item stands), so nothing
         if old.panel_id == panel_id and not old.closed:      # said or tapped later can reach a card nobody sees any more
             _close(old)
@@ -491,6 +527,7 @@ async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel: O
     if not _open(card):
         return Outcome("closed", CLOSED_LINE)
     s = seen(card.owner)
+    card.words += _texts(updates)      # before the write: a forget that lands during it is matched against the new words too
     res = await adapter(card.kind).revise(card.owner, card.item_id, dict(updates), lambda: _open(card) and not forgot_since(s))
     if forgot_since(s):
         return Outcome("forgotten", OK_LINE)

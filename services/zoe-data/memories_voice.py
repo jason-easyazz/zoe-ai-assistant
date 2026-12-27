@@ -147,6 +147,15 @@ def parse(text: str) -> Optional[Ask]:
     return None
 
 
+def fact_forget(text: str) -> str:
+    """What "forget that I ... / my ..." asks to forget, by this module's own detector, or "" (not that wording, or the flag is off). Pure.
+    The forget route asks this: words it accepts are ``forget_fact``'s, never the wider topic forget's (``forget_route.answer``)."""
+    if not enabled():
+        return ""
+    ask = parse(text)
+    return ask.value if ask is not None and ask.kind == "forget" else ""
+
+
 _TOKEN_STOP = frozenset({
     "i", "i'm", "im", "me", "my", "mine", "we", "we're", "our", "a", "an", "the", "that", "this", "it", "is", "am", "are", "was",
     "were", "be", "been", "have", "has", "had", "do", "does", "did", "user", "user's", "users", "to", "of", "in", "on", "at", "for",

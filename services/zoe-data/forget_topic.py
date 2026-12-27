@@ -27,6 +27,7 @@ import asyncio
 import collections
 import logging
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -1242,6 +1243,20 @@ def reply(res: Result, topic: str) -> str:
     return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
+def _close_cards_naming(user_id: str, topic: str) -> None:
+    """The just-added item cards of the member that name the topic close (``panel_item_card.close_naming``, by ``row_matches``); the item
+    itself is not touched, any other card stays open. Looked up, never imported: not loaded = no card. Never raises."""
+    card = sys.modules.get("panel_item_card")
+    if card is None:
+        return
+    try:
+        groups = topic_groups(topic)
+        if groups:
+            card.close_naming(user_id, lambda text: row_matches(groups, text))
+    except Exception as exc:  # noqa: BLE001 - a card is a view of a saved item: it never stops the forget
+        logger.warning("forget_topic: item cards not checked (%s)", type(exc).__name__)
+
+
 async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False, many: bool = False) -> str:
     """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed. ``acting``: the
     snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits.
@@ -1258,6 +1273,7 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: service unavailable (%s)", type(exc).__name__)
         return "I couldn't reach the memory store right now, so nothing was changed."
+    _close_cards_naming(user_id, topic)
     if note:
         return await _forget_notes(svc, user_id, topic, acting=acting, many=many)
     return (await _general(svc, user_id, topic, acting=acting))[0]

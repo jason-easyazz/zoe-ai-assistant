@@ -13,6 +13,8 @@ The contract:
   turn was claimed" (``turn_forget.claimed``): widening the detector itself put "could you forget about dinner" off the record.
 * ``answer`` runs the EXISTING handlers (``execute_intent``) and always returns a reply for a turn ``decide`` claimed: a handler
   that fails or says nothing becomes the honest unfinished line, a target nobody can name is asked for. Never the brain.
+  The narrower handler comes first: "forget that I ... / my ..." in ``memories_voice``'s own wording (its flag on) is ONE note's forget
+  (``forget_fact``: the opposite, or two notes, is asked about, never erased); the topic forget is for wording it does not accept.
 * Caller: ``fast_tiers.resolve`` (``_forget_turn``), first of every tier but the distress hand-off. The voice lane asks for it itself
   (``phase="forget"``) after its identity steps and before everything that could take the words as an answer: the item card, the open
   form, a waiting confirmation, any other question of Zoe's. Those questions are then over (``end_open_questions``).
@@ -167,8 +169,15 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
             outcome = "no_target"
         else:
             import intent_router
+            import memories_voice
 
-            reply = (await intent_router.execute_intent(intent, user_id) or "").strip()
+            fact = "" if is_guest_memory_user(user_id) else memories_voice.fact_forget(claim.normalised)
+            if fact:      # "forget that my cat likes jazz": the ONE note that says it. The topic forget takes every note with those words
+                outcome = "fact"
+                await intent_router._note_forget_session(user_id)      # as the other forgets: the brain's next turn starts without the old one
+                reply = (await memories_voice.forget_fact(user_id, fact) or "").strip()
+            else:
+                reply = (await intent_router.execute_intent(intent, user_id) or "").strip()
     except Exception as exc:  # noqa: BLE001 - a failed forget is said, never handed to a model that would call it done
         logger.warning("forget_route handler failed: %s", type(exc).__name__)
         reply = ""
