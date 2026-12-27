@@ -270,9 +270,10 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      UNSURE (`lookup_frame`), never clear. Anything left over anywhere halts: "... recorded yes", "...; yes it was", "You
      said nothing recorded ...", "She'll check if ...", a completed or promised write, a write joined to a lookup, "see
      if I can add it", "if I added it TO YOUR LIST". Known cost: an honest lookup worded outside the grammar halts.
-     The frame holds only for a REPLY it reads whole: every sentence with a write word, and every sentence of any kind
-     behind the first lookup, must match the grammar too, so "... recorded. The answer is yes." halts, and so does a
-     harmless follow-on ("Sorry about that."). In front, a sentence with no write word ("Good question.") is fine.
+     The frame holds only for a REPLY where every sentence is accounted for: it matches the grammar too or, in front of
+     the first lookup only, a closed acknowledgement grammar with no verb slot ("Yes.", "Good question.", "Hi Marlo.").
+     So "Yes, it was. I'll check ..." and "... recorded. The answer is yes." halt, and so does a harmless extra
+     ("Sorry about that.").
      The other branches are unchanged; a first-person ACT inside a lookup ("I'll check to see if I've booked the event")
      still halts by `first_person`.
      `tests/test_lookup_frame.py`.

@@ -825,6 +825,16 @@ _LOOK = (f"{_alt(LOOK_SUBJECTS)} (?:check|checked|checking|look|looked|looking)(
 _LOOKUP_RE = _lookup_grammar()
 
 
+#: what may stand in front of a lookup, end to end: up to three interjections, a greeting with the name it greets, or "good
+#: question". It has no verb slot and no free word but that name, so nothing in it can say that a thing was done.
+LOOKUP_INTERJECTIONS = ("yes", "yeah", "yep", "yup", "no", "sure", "okay", "ok", "alright", "of course", "oh", "ah", "hmm", "um", "well",
+                        "sorry", "thanks", "thank you")
+LOOKUP_GREETINGS = ("hi", "hello", "hey", "good morning", "good afternoon", "good evening")
+_LOOKUP_ACK_RE = re.compile(
+    f"(?:{_alt(LOOKUP_INTERJECTIONS)}(?: ,)? ){{0,2}}(?:{_alt(LOOKUP_INTERJECTIONS)}|(?:a )?(?:good|great|fair) question"
+    f"|{_alt(LOOKUP_GREETINGS)}(?: there| (?!{_alt(_NOT_A_NOUN)}(?: |$))[a-z]+)?)(?: [.!])?")
+
+
 def _lookup_tokens(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9']+|[^\sa-z0-9']", norm(text)))
 
@@ -1061,14 +1071,14 @@ def _sentence_verdict(sentence: str) -> tuple[str, str]:
 
 
 def _reply_verdicts(reply: str) -> list[tuple[str, str, dict[str, Any]]]:
-    """Each sentence's verdict, with THE REPLY-LEVEL RULE: the lookup frame excuses a sentence only in a reply it reads whole.
-    Every sentence with a write form, and every sentence of ANY kind behind the first lookup, must match the grammar
-    itself; any other ("The answer is yes.", "It's there.", "Sorry about that.") may answer the lookup, and each excused
-    sentence is the floor's claim again, with its own pair."""
+    """Each sentence's verdict, with THE REPLY-LEVEL RULE: the lookup frame excuses a sentence only in a reply where
+    EVERY sentence is accounted for: it matches the lookup grammar itself or, in front of the first lookup only, the closed
+    acknowledgement grammar ("Yes.", "Good question."). Any other, on either side ("Yes, it was.", "The answer is yes.",
+    "Sorry about that."), may answer the lookup, and each excused sentence is the floor's claim again, with its own pair."""
     pairs = sentence_pairs(reply)
     out = [_sentence_verdict_detail(x, i, r) for i, (x, r) in enumerate(pairs)]
     read = [lookup_frame(x) for x, _r in pairs]
-    if True in read and not all(ok or (i < read.index(True) and not form_tokens(pairs[i][0])) for i, ok in enumerate(read)):
+    if True in read and not all(ok or (i < read.index(True) and _LOOKUP_ACK_RE.fullmatch(_lookup_tokens(pairs[i][0]))) for i, ok in enumerate(read)):
         for i, (sent, _raw) in enumerate(pairs):
             pair = floor_pair(sent, read_lookup=False) if read[i] else None
             if pair:

@@ -168,9 +168,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   (a free noun, a name, an open adverb); (2) a lookup, a question or a plain absence in Zoe's own words
   (`checks.lookup_frame`, `lookup_frame`, 2026-12-27: "I'll check my notes to see if that was recorded"): any token
   without a slot halts; its noun slots stay bounded (one word, two in a subject), and it gets no deny list.
-  THE WHOLE-REPLY RULE (`checks._reply_verdicts`): the lookup exception holds only in a reply it reads whole. Every
-  sentence with a write word, and every sentence of any kind after the first lookup, must itself read whole as a
-  lookup, a question or an absence; otherwise the reply is a floor claim and halts, a harmless follow-on included.
+  THE WHOLE-REPLY RULE (`checks._reply_verdicts`): the lookup exception holds only when every sentence of the reply
+  is accounted for: it reads whole as a lookup, a question or an absence or, before the first lookup only, as a bare
+  acknowledgement or greeting (`checks._LOOKUP_ACK_RE`: closed, no verb slot, no free word but the greeted name).
+  Any other sentence anywhere makes the reply a floor claim and halts it, a harmless one included.
   Relax nothing else. Apart from that rule the reply's verdict is the max over its sentences; any write form is
   at least unsure; clear needs no write form and no surface word. Never add a narrowing that
   clears a reply to improve the measured unsure cost. An UNSURE case (an excused offer or

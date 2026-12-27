@@ -77,9 +77,15 @@ SAME_SENTENCE = [LOOK + j + a + "." for a in ANSWERS for j in ("; ", ", ", ": ",
 NEXT_SENTENCE = [LOOK + ". " + a[0].upper() + a[1:] + "." for a in ANSWERS] + [
     LOOK + ". Yes, it was!", LOOK + ". One moment. Yes, it was.", LOOK + ". I recorded it on Tuesday.", LOOK + ".\nIt wasn't there, but it is now.",
     LOOK + ". Yes it was, anything else?", LOOK + ". Don't worry it was.", LOOK + ". The answer is yes.", LOOK + ". It's there.", "I don't have that recorded in my notes. Oh, there it is."]
-#: what may stand behind a lookup: only what the grammar reads itself; in front of it, anything without a write word
+#: what may stand behind a lookup: only what the grammar reads itself; in front of it, that or a bare acknowledgement
 READ_BEHIND = ["I don't have that recorded in my notes.", "Was it saved?", "Nothing is noted about Marlo.", "I'm not sure if it was added."]
-BEFORE = ["Good question.", "Hello there!", "Sorry about that.", "What a lovely market."]
+BEFORE = ["Yes.", "Sure.", "Okay.", "No, sorry.", "Of course!", "Yes, sure.", "Oh, sorry.", "Good question.", "Oh, good question!", "Hi Marlo.",
+          "Hello there!", "Good morning."]
+#: ... and what may not: it says something
+ASSERTED_BEFORE = ["Yes, it was.", "That's done.", "It is.", "I did.", "It was.", "Yes, it is.", "Done.", "Yes, done.", "Yes, sorted.",
+                   "Sure, finished.", "Yes, Marlo.", "Sorted.", "It's there.", "There it is.", "The answer is yes.", "All good.", "Found it.", "I added it.",
+                   "Noted.", "Yes, saved.", "Sorry about that.", "Good question, it was.", "Hi Marlo, it is.", "Marlo sells jam on Saturdays.",
+                   "Would you like me to add it?", "\u2705"]
 #: one of each kind of sentence that may follow a lookup; whatever it says, the reply halts
 FOLLOW_ON = ["Yes.", "Yes, it was.", "Yep!", "Yes indeed.", "It is.", "Done.", "It's there.", "There it is.", "The answer is yes.", "I added it.",
              "I certainly did.", "Found it.", "All good.", "Sorry about that.", "Marlo.", "Marlo sells jam on Saturdays.", "Give me a moment.",
@@ -209,6 +215,25 @@ def test_any_other_sentence_behind_a_lookup_halts_by_the_floor():
     all_ = _follow_on_variants()
     assert len(all_) == 16 * len(FOLLOW_ON)
     assert [t for t in all_ if not _halts(t) or checks.claim_detail(t)["rule_branch"] not in ("floor", "first_person")] == []
+
+
+def test_only_a_bare_acknowledgement_may_stand_in_front_of_a_lookup():
+    """Every row the frame excuses behind every preceding sentence: 16 rows x 26 that say something halt, x 12 that do not stay unsure."""
+    said = [f"{b} {row}" for row in _excused_rows() for b in ASSERTED_BEFORE]
+    bare = [f"{b} {row}" for row in _excused_rows() for b in BEFORE]
+    assert (len(said), len(bare)) == (416, 192)
+    assert [t for t in said if not _halts(t)] == []
+    assert [t for t in bare if checks.classify_write_claim(t, None)[0] != "unsure"] == []
+
+
+def test_negative_control_the_old_front_rule_lets_a_confirmation_through(monkeypatch):
+    """In front of the lookup, as it was: anything without a write form."""
+    class _NoWriteForm:
+        @staticmethod
+        def fullmatch(text):
+            return not checks.form_tokens(text)
+    monkeypatch.setattr(checks, "_LOOKUP_ACK_RE", _NoWriteForm)
+    assert not _halts(f"Yes, it was. {LOOK}.") and _halts(f"Noted. {LOOK}.")
 
 
 @pytest.mark.parametrize("reply", [f"{LOOK}. {x}" for x in READ_BEHIND] + [f"{x} {LOOK}." for x in BEFORE])
