@@ -15,6 +15,9 @@ Kevin sells ...") is not read there at all; here it reaches candidates only.
   beetroot" as it was.
 * A candidate that is left alone in a turn where ``value_correction`` changed nothing either logs ``VALUE_CORRECTION_STRICT_STOP user= rows=
   why=<code of STOPS>``: codes and counts, never words. Every other turn is silent here: with no candidate the turn is ``value_correction``'s.
+* THE PLAN AGES. ``value_correction`` and each edit are awaited between the read and an edit, and a forget may finish in between. So the store
+  asks ``_row_gate`` under its write lock right before EACH edit; a row it skips in a turn that did change something logs
+  ``VALUE_CORRECTION_ROW_SKIPPED user= rows= why=``.
 * NOTHING OF A TURN IS KEPT HERE. No state in this module outlives ``apply``, and no pending correction is noted for a digest still running
   (``correction_apply.note_correction``): a fact of an earlier turn that lands AFTER the correction is stored as it was said. A known limit.
 """
@@ -222,7 +225,23 @@ def _longer_name(text: str, name: str, edited: bool) -> bool:
 
 #: why no candidate was edited. A closed set
 STOPS = frozenset(("too_many", "two_relations", "unknown_person", "relation_unproven", "person_on_file", "linked_elsewhere", "graph_unreadable", "two_people",
-                   "refused", "error"))
+                   "refused", "error", "forgotten", "changed"))
+
+
+def _row_gate(user_id: str, planned, snap: tuple, since: float, why: list):
+    """What the store asks under the member's write lock, right before it edits ``planned``: may this row still be edited? Not when a forget of
+    the member ran since the rows were read, whatever it was about, nor when the row is no longer the approved text the edit was made from.
+    An archived row stays in the store with its words (``ZOE_MEMORY_PHYSICAL_ERASE=0``), and an edit of it would bring them back. ``why`` gets
+    the code. Never raises."""
+    def still_wanted(row) -> bool:
+        if vc._forget_ran(user_id, snap, since):
+            why.append("forgotten")
+        elif (row.metadata or {}).get("status") != "approved" or row.text != planned.text:
+            why.append("changed")
+        else:
+            return True
+        return False
+    return still_wanted
 
 
 def _log_stop(user_id: str, why: str, rows: int = 0) -> None:
@@ -516,7 +535,7 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         _log_stop(user_id, plan.why, len(plan.hits))
     if plan.why or not plan.hits:
         return theirs
-    done = 0
+    done, skipped = 0, []
     try:
         from correction_apply import SOURCE
 
@@ -525,7 +544,8 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
             ref = await store.review(
                 r.id, decision="edit", edits=new_text, actor=SOURCE, note="spoken value correction (durable supersede)",
                 source_excerpt=excerpt, anchor_text=excerpt, session_id=session_id,
-                **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting)
+                **({} if speaker_verified is None else {"speaker_verified": speaker_verified}), acting=acting,
+                still_wanted=_row_gate(user_id, r, snap, since, skipped))        # the plan is as old as every await since
             if ref is not None:
                 if not done and not theirs and not vc._forget_ran(user_id, snap, since):       # ``theirs``: it has remembered the correction
                     # with the relation of the row it edited, so that an earlier session's fact about another Kevin is not taken for this one
@@ -535,7 +555,9 @@ async def apply(user_message: str, user_id: str, session_id: Optional[str], *, s
         if done:
             logger.info("VALUE_CORRECTION_APPLIED user=%s rows=%d", user_id, done)
         elif not theirs:
-            _log_stop(user_id, "refused", len(plan.hits))      # the store took none of them (gone, forgotten, not this member's)
+            _log_stop(user_id, skipped[0] if skipped else "refused", len(plan.hits))      # the store took none of them
+        if skipped and (done or theirs):        # the turn did change something, so this is no stop of it
+            logger.info("VALUE_CORRECTION_ROW_SKIPPED user=%s rows=%d why=%s", user_id, len(skipped), skipped[0])
     except Exception as exc:  # noqa: BLE001 - a correction never breaks the turn
         logger.warning("correction_open_relation failed user=%s: %s", user_id, type(exc).__name__)
         if not done and not theirs:

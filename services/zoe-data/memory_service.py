@@ -3658,8 +3658,12 @@ class MemoryService:
         claim: Any = None,
         claim_siblings: Any = (),
         source_ref: Optional[Mapping[str, str]] = None,
+        still_wanted: Optional[Callable[[MemoryRef], bool]] = None,
     ) -> Optional[MemoryRef]:
         """Approve / reject / edit a pending memory.
+
+        ``still_wanted``: for a writer that chose this row earlier and awaited since. It is asked first and again under the member's write lock, with
+        the row as it is NOW: anything but True, or a row that is gone, returns ``None`` and writes nothing. Sync, must not raise.
 
         ``source_ref`` (``edit`` only): an ``external_source`` writer's edit must RE-SUPPLY the pointer of the feed item the new
         text came from (``MemoryServiceError`` without it); the edited row's pointer is never carried forward, because only the
@@ -3709,7 +3713,11 @@ class MemoryService:
         stamps_at = _memory_door.contacts_stamper(acting, decision).stamps_now()
         current = await self.get(mem_id)
         if current is None:
+            if still_wanted is not None:
+                return None
             raise MemoryServiceError(f"memory {mem_id} not found")
+        if still_wanted is not None and still_wanted(current) is not True:      # before the authority wall, which can file a disputed copy
+            return None
         user_id = current.metadata.get("user_id") or current.metadata.get("wing")
         self._require(user_id, "reviewed row is missing user_id metadata")
         _household = current.metadata.get("visibility") == "family"
@@ -3838,8 +3846,13 @@ class MemoryService:
                 if turn_forget.blocks_write(user_id, source_excerpt or anchor_text or ""):    # its turn was retracted since the check above
                     self._bump("turn_forgotten_drop", actor)
                     return None
-            if await self._run_sync(self._get_sync, mem_id) is None:
+            live = await self._run_sync(self._get_sync, mem_id)
+            if live is None:
                 return None      # read before the lock, erased since (this process's erase holds this lock): never written back
+            if still_wanted is not None:
+                if still_wanted(live) is not True:
+                    return None
+                current = live
             phase = origin or actor or "review"
 
             async def _undo(created):      # a night pass's write raced an erase in the API process: exactly what it CREATED goes

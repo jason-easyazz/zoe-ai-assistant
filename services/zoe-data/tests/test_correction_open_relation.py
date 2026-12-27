@@ -19,12 +19,15 @@ import pytest
 
 import correction_open_relation as cor
 import forget_topic
+import memory_actor
 import memory_service
 import own_words
 import person_extractor
 import value_correction as vc
 from test_correction_verb_phrase import _approved, _packet, _pending, _seed, _seed_linked, effects, store  # noqa: F401  (fixtures)
+from test_forget_reworded_entity import A as OWNER, _seed as _forget_seed, svc as forget_svc  # noqa: F401  (fixture)
 from test_memory_implicit_supersede import UID, _flag, _svc
+from test_value_correction_forget import forget_env  # noqa: F401  (fixture)
 
 pytestmark = pytest.mark.ci_safe
 
@@ -1084,8 +1087,17 @@ STOPS = {        # the rows, and how many candidates the line counts
     "too_many": ([MARKET, GOATS.format("grandad")], 2),
     "two_relations": ([MARKET, "User's workmate Kevin likes tea"], 1), "two_people": ([MARKET, "Kevin Moss likes tea"], 1), "unknown_person": ([MARKET], 1),
     "relation_unproven": ([MARKET], 1), "person_on_file": ([MARKET], 1), "linked_elsewhere": ([MARKET], 1), "graph_unreadable": ([MARKET], 1),
-    "refused": ([MARKET], 1), "error": ([MARKET], 1),
+    "refused": ([MARKET], 1), "error": ([MARKET], 1), "forgotten": ([MARKET], 1), "changed": ([MARKET], 1),
 }
+
+
+def _retexted(svc):
+    """The store, whose row reads otherwise by the time it is edited."""
+    real = svc.review
+
+    async def review(row_id, still_wanted=None, **kw):
+        return await real(row_id, still_wanted=lambda row: still_wanted(row.__class__(row.id, row.text + " now", row.metadata)), **kw)
+    return review
 
 
 def test_every_code_has_a_case():
@@ -1101,6 +1113,8 @@ def test_every_stop_says_why_once_and_nothing_else(monkeypatch, store, graph, ef
     caplog.clear()
     if why in ("refused", "error"):
         _refuse(svc, monkeypatch, why)
+    if why in ("forgotten", "changed"):         # what the store sees under its lock; the real forgets are driven below
+        monkeypatch.setattr(*((vc, "_forget_ran", lambda *_a: True) if why == "forgotten" else (svc, "review", _retexted(svc))))
     if why in ("linked_elsewhere", "person_on_file"):
         next(iter(col.rows.values()))[1].update(entity_type="person", entity_id="p-kev" if why == "person_on_file" else "p-9")
     graph({"graph_unreadable": None, "unknown_person": TWO, "relation_unproven": _on_file("nephew"), "person_on_file": [("p-kev", "Kevin Moss")]}.get(why, ONE))
@@ -1199,6 +1213,164 @@ def test_the_post_turn_pass_corrects_such_a_row(monkeypatch, store):
     monkeypatch.setattr(memory_service, "get_memory_service", lambda: svc)
     asyncio.run(memory_extractor.extract_and_ingest(KEV, user_id=UID, session_id="s2"))
     assert MARKET.replace("beetroot", "pumpkins") in _approved(col) and MARKET not in _approved(col)
+
+
+# ── a forget that runs while the correction is at work (law 2) ──────────────────────────────────────────────────────────────
+
+MARKET_TOPIC = "the weekend market"
+
+
+@pytest.fixture
+def forgets(forget_svc, monkeypatch):
+    """The real topic forget over the store it is tested with, physical erase OFF: an archived row stays, words and all."""
+    import memory_service as ms
+
+    assert not ms.physical_erase_enabled()
+    monkeypatch.setattr(vc, "_REMEMBERED", {})
+    return forget_svc
+
+
+def _put_row(svc, rid, text):
+    _forget_seed(svc, rid, text, source="voice_fact", memory_type="fact", confidence=0.9)
+
+
+def _live(svc):
+    return sorted(text for text, meta in svc._col.rows.values() if meta["status"] == "approved")
+
+
+async def _topic_forget(svc):
+    assert (await forget_topic.forget(svc, OWNER, MARKET_TOPIC)).forgotten >= 1
+
+
+def _pause_in(monkeypatch, svc, where, run):
+    """Run ``run`` to its end at one await of the correction."""
+    ran = []
+
+    async def once():
+        if not ran:
+            ran.append(1)
+            await run(svc)
+    if where == "after value_correction":
+        real = vc.apply
+
+        async def apply(*a, **kw):
+            out = await real(*a, **kw)
+            await once()
+            return out
+        monkeypatch.setattr(vc, "apply", apply)
+    elif where == "inside the edit, before its lock":
+        real_wall = svc._authority_refuses
+
+        async def wall(current, *, decision, **kw):
+            if decision == "edit":
+                await once()
+            return await real_wall(current, decision=decision, **kw)
+        monkeypatch.setattr(svc, "_authority_refuses", wall)
+    else:
+        real_review = svc.review
+
+        async def review(row_id, *, decision, **kw):
+            out = await real_review(row_id, decision=decision, **kw)
+            if decision == "edit":
+                await once()
+            return out
+        monkeypatch.setattr(svc, "review", review)
+    return ran
+
+
+def _correct(svc):
+    return asyncio.run(cor.apply(KEV, OWNER, "s2", svc=svc, own=KEV))
+
+
+PAUSES = ["after value_correction", "inside the edit, before its lock"]
+
+
+@pytest.mark.parametrize("where", PAUSES)
+def test_a_topic_forgotten_mid_correction_does_not_come_back(forgets, graph, monkeypatch, log, where):
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    ran = _pause_in(monkeypatch, forgets, where, _topic_forget)
+    assert _correct(forgets) == 0 and ran
+    assert [(t, m["status"]) for t, m in forgets._col.rows.values()] == [(MARKET, "archived")]        # no replacement row of any status
+    assert _why(log) == ["forgotten"] and not vc._REMEMBERED.get(OWNER)
+
+
+@pytest.mark.parametrize("where", PAUSES)
+def test_control_the_same_pause_without_a_forget_edits_the_row(forgets, graph, monkeypatch, log, where):
+    async def nothing(_svc):
+        await asyncio.sleep(0)
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    ran = _pause_in(monkeypatch, forgets, where, nothing)
+    assert _correct(forgets) == 1 and ran and _live(forgets) == [MARKET.replace("beetroot", "pumpkins")] and _why(log) == []
+
+
+@pytest.mark.parametrize("where", PAUSES)
+def test_control_without_the_re_read_the_forgotten_words_come_back(forgets, graph, monkeypatch, where):
+    monkeypatch.setattr(cor, "_row_gate", lambda *_a: None)
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    _pause_in(monkeypatch, forgets, where, _topic_forget)
+    assert _correct(forgets) == 1 and _live(forgets) == [MARKET.replace("beetroot", "pumpkins")]
+
+
+def test_a_forgotten_row_never_reaches_the_authority_wall(forgets, graph, monkeypatch):
+    """The wall can file a disputed copy of the new text before the lock is taken: the store asks before it as well."""
+    async def wall(_current, *, decision, **_kw):
+        asked.append(decision)
+        return True
+    asked: list = []
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    monkeypatch.setattr(forgets, "_authority_refuses", wall)
+    assert _correct(forgets) == 0 and asked == ["edit"]                 # control: with no forget it is asked
+    _pause_in(monkeypatch, forgets, "after value_correction", _topic_forget)
+    monkeypatch.setattr(forgets, "_authority_refuses", lambda current, *, decision, **kw: wall(current, decision=decision) if decision == "edit" else _no())
+    assert _correct(forgets) == 0 and asked == ["edit"] and len(forgets._col.rows) == 1
+
+
+async def _no():
+    return False
+
+
+def test_the_second_edit_asks_again(forgets, graph, monkeypatch, log):
+    """Two rows of one correction, and the forget runs between the two edits: the first replacement goes with it, the second is never made."""
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    _put_row(forgets, "r2", "The u" + MARKET[1:])
+    ran = _pause_in(monkeypatch, forgets, "between the edits", _topic_forget)
+    assert _correct(forgets) == 1 and ran and _live(forgets) == [] and len(forgets._col.rows) == 3
+    assert _why(log) == [] and f"VALUE_CORRECTION_ROW_SKIPPED user={OWNER} rows=1 why=forgotten" in log.text
+
+
+@pytest.mark.parametrize("told_again", [False, True])
+@pytest.mark.parametrize("where", PAUSES)
+def test_a_member_deleted_mid_correction_gets_no_row(forgets, graph, monkeypatch, log, where, told_again):
+    left = []
+    monkeypatch.setattr(forgets, "_append_audit_sync", lambda *_a, **_k: None)       # the audit collection is another store
+    monkeypatch.setattr(forgets, "_audit_collection", lambda: forgets._col.__class__())
+
+    async def delete(svc):
+        await svc.delete_user(OWNER, acting=memory_actor.member(OWNER), actor=OWNER)
+        left.append(len(svc._col.rows))
+        if told_again:
+            _put_row(svc, "r1", MARKET)          # the same words said anew: the old correction is not about them
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    ran = _pause_in(monkeypatch, forgets, where, delete)
+    assert _correct(forgets) == 0 and ran and _live(forgets) == ([MARKET] if told_again else [])
+    assert left == [0] and len(forgets._col.rows) == int(told_again)
+
+
+def test_an_archived_row_is_refused_whatever_archived_it(forgets, graph, monkeypatch, log):
+    """No forget ran (another process archived it): the status alone stops the edit."""
+    async def archive(svc):
+        text, meta = svc._col.rows["r1"]
+        svc._col.rows["r1"] = (text, {**meta, "status": "archived"})
+    graph([])
+    _put_row(forgets, "r1", MARKET)
+    _pause_in(monkeypatch, forgets, "after value_correction", archive)
+    assert _correct(forgets) == 0 and len(forgets._col.rows) == 1 and _why(log) == ["changed"]
 
 
 # ── structure ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
