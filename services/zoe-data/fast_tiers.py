@@ -1080,6 +1080,17 @@ def _on_record(write, *args, **kwargs):
         return None
 
 
+def _needs_the_count(text: str, claim) -> bool:
+    """Is this a forget that names nothing itself, so that only the turn count says what it means? Claimed: the route's own reading. Not
+    claimed ("forget it", "delete that"): the words the named note, the router head and the post-turn hook read as one."""
+    if claim is not None:
+        return claim.kind in ("last", "which")
+    import provenance_answers
+    import turn_forget
+
+    return provenance_answers.is_forget_it(text) or turn_forget.is_forget_turn(text)
+
+
 async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dict, *, forget=None):
     """The provenance / memory-control tier, or None. Numbers the turn and claims an off-the-record turn FIRST (every turn, so the
     ledger stays aligned), then answers a recognised shape. ``forget``: the forget route's claim on this turn, so only "forget that" said of
@@ -1096,10 +1107,21 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
         _on_record(_mp.claim_turn, uid, text)
         import provenance_answers as _pa
 
+        # THE RULE: a turn that could not be counted stops ONLY the forgets that need the count to pick their target ("forget that" / "forget it",
+        # the named turn, the last turn): the wrong turn is a wrong delete, so nothing goes and she says it is unfinished. A forget whose target is
+        # in its words or an id (a name, a topic, a fact, a tapped note) goes ahead, and the failure is only logged.
+        blind = None
+        if not counted and _mp.is_tracked(uid) and _needs_the_count(text, forget):
+            import expert_dispatch as _xd
+            import forget_topic
+
+            logger.warning("fast_tiers: turn not counted, a forget without its own target was stopped")
+            blind = _xd.DispatchResult(domain="memory", reply=forget_topic.UNFINISHED_REPLY, intent="provenance_answer", tier="provenance",
+                                       forget_claimed=True)
         if forget is not None:
             text = forget.normalised
             if not _pa.is_forget_it(text):
-                return None
+                return blind
         # memories by voice (ZOE_MEMORIES_VOICE, default OFF = returns before any work): on a panel, "what do you know about me?"
         # answers for the TURN's member (voice session / fresh PIN) with a private card; "forget that I ..." and the tapped-row
         # correction go through the existing audited forget / correction paths. Inside this tier so the turn is numbered first.
@@ -1116,13 +1138,8 @@ async def _provenance_tier(text: str, user_id: str, session_id: str, kwargs: dic
             _on_record(_mp.note_direct_reply, uid, "memories", session_id, domain="memory")
             answered.forget_claimed = forgot
             return answered
-        if forget is not None and not counted and _mp.is_tracked(uid):
-            # the count says whether "that" is the note Zoe has just named: without it nothing is guessed (it was the turn before), nothing goes
-            import expert_dispatch as _xd
-            import forget_topic
-
-            return _xd.DispatchResult(domain="memory", reply=forget_topic.UNFINISHED_REPLY, intent="provenance_answer", tier="provenance",
-                                      forget_claimed=True)
+        if blind is not None:       # after the tap above: that is an exact id
+            return blind
         async with _fr.exit_rules(uid):
             reply = await _pa.handle(
                 text, uid, session_id, channel=kwargs.get("channel"),

@@ -287,6 +287,73 @@ def test_a_turn_that_could_not_be_counted_forgets_nothing_rather_than_the_wrong_
     assert out.reply == forget_topic.UNFINISHED_REPLY and _gone(home) == set() and home.hooked == [True]
 
 
+def _uncounted(home, monkeypatch):
+    _notes(home)
+    mp.mark_explained(home.rig.user, "note", text="User's neighbour Orla bakes bread")
+    monkeypatch.setattr(mp, "_now", _down)
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text", ["forget that", "could you forget that?", RAW, "forget that note", "forget what I just said", "forget it", "delete that"])
+def test_an_uncounted_turn_stops_every_forget_that_names_nothing(home, monkeypatch, lane, text):
+    """forget-it, the named turn and the last turn: nothing goes, said honestly, and the post-turn hook takes nothing either."""
+    import forget_topic
+
+    _uncounted(home, monkeypatch)
+    out = home.say(lane, text)
+    assert out.reply == forget_topic.UNFINISHED_REPLY and not out.brain_reached
+    assert _gone(home) == set() and home.hooked == [True] and home.mined == []
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text,gone,done", [
+    ("forget everything about Yorrin", "yorrin", "I've forgotten 1 thing about Yorrin."), (LIVE, "yorrin", "I've forgotten 1 thing about Yorrin."),
+    ("forget what I told you about the garden shed", "shed", 'I forgot: "User painted the garden shed green".')])
+def test_an_uncounted_turn_never_blocks_a_forget_that_says_what(home, monkeypatch, lane, text, gone, done):
+    """A name and a topic: erased, an honest done line, and the post-turn hook forgets nothing more."""
+    monkeypatch.setenv("ZOE_FORGET_LEDGER_SALT", "invented-salt-for-this-test-only-0123456789")
+    _uncounted(home, monkeypatch)
+    out = home.say(lane, text)
+    assert out.reply.endswith(done) and _gone(home) == {gone} and home.hooked == [True] and home.mined == []
+
+
+@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("text,note", [("forget that my cat likes jazz", "User's cat likes jazz"), ("forget that I like jazz", "User likes jazz")])
+def test_an_uncounted_turn_never_blocks_a_fact_forget(home, monkeypatch, lane, text, note):
+    """Claimed by the route or not: the tier that knows the note by its words goes before the check."""
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    _uncounted(home, monkeypatch)
+    _seed(home.svc, "jazz", note, owner=home.rig.user, dist=NEAR)
+    out = home.say(lane, text)
+    assert out.reply.startswith("Done") and _status(home.svc, "jazz") != "approved" and _gone(home) == set() and home.hooked == [True]
+
+
+@pytest.mark.parametrize("text", ["forget that", "forget that note", "delete that"])
+def test_an_uncounted_turn_never_blocks_a_tapped_forget(tapped, monkeypatch, text):
+    monkeypatch.setattr(mp, "_now", _down)
+    tapped.tap("note")
+    out = tapped.say("voice", text)
+    assert out.reply.startswith("Done") and _gone(tapped) == {"note"} and tapped.hooked == [True]
+
+
+@pytest.mark.parametrize("text,needs", [
+    ("forget that", True), ("forget that note", True), ("forget what I just said", True), (RAW, True), ("forget it", True), ("delete that", True),
+    (LIVE, False), ("forget everything about Yorrin", False), ("forget about Yorrin", False), ("forget about dinner", False),
+    ("forget that my cat likes jazz", False), ("forget what I told you about the garden shed", False),
+    ("delete my note about the garden shed", False), ("forget everything about her", False), ("why did you say that?", False)])
+def test_which_words_need_the_count(text, needs):
+    import forget_route
+
+    assert fast_tiers._needs_the_count(text, forget_route.decide(text)) is needs
+
+
+@pytest.mark.parametrize("lane", LANES)
+def test_control_an_uncounted_turn_that_is_no_forget_goes_on(home, monkeypatch, lane):
+    _uncounted(home, monkeypatch)
+    home.say(lane, "I think Orla's sourdough beats the shop one by miles")
+    assert home.hooked == [False] and _gone(home) == set()
+
+
 @pytest.mark.parametrize("lane", LANES)
 def test_a_session_that_cannot_be_rotated_does_not_stop_the_forget(home, monkeypatch, lane):
     monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
