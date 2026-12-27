@@ -204,10 +204,17 @@ class _Lang:
     claim_deferrals: tuple = ()               # token tuples, longest first: closing a completed claim they make it a promise (``_deferred``)
     deferral_objects: frozenset = frozenset() # "a note FOR later": the time is the thing's, not the writing's
     detail_openers: frozenset = frozenset()   # "a note TO call her later"
-    # What Zoe KNOWS as the object of a removal ("removed EVERYTHING ... ABOUT Quillon"): ``_removes_what_is_known``.
+    # What Zoe KNOWS as the object of a removal ("removed all the information I HAD ABOUT Quillon"), read by ``_known_object``.
+    knowing_verbs: frozenset = frozenset()    # "all I KNOW", "what I'd NOTED"
+    holding_verbs: frozenset = frozenset()    # "all I HAD": knowledge only with nothing else done to it ("the salt I had added")
+    telling_verbs: frozenset = frozenset()    # "everything you TOLD me"
+    knowledge_nouns: frozenset = frozenset()  # what "on" / "of" may follow ("the INFORMATION on Quillon", "every TRACE of Quillon")
+    own_things: frozenset = frozenset()       # a piece of a text or a state of talk: "the PARAGRAPH about cats", "the CONFUSION about Friday"
+    settling: frozenset = frozenset()         # "I've cleared that UP" settles something, it removes nothing
+    not_memory_verbs: frozenset = frozenset() # a removal nobody says of a memory ("cancelled the class about pottery")
     universals: frozenset = frozenset()
-    knowledge_heads: frozenset = frozenset()  # those that name it without a forget order ("all the lines about cats" may be a text's)
     abouts: frozenset = frozenset()
+    pointers: frozenset = frozenset()
     containers: frozenset = frozenset()       # "... FROM the draft": something else's content, not Zoe's memory
     forget_negators: frozenset = frozenset()  # "DON'T forget the milk" orders no forget
     honest_pending: str = ""                  # a completed save claimed while its capture is only queued: true whatever the capture then does
@@ -325,7 +332,10 @@ def _langs() -> tuple:
             claim_deferrals=tuple(sorted((tuple(p.split()) for p in phrases("claim_deferrals")), key=len, reverse=True)),
             deferral_objects=words("deferral_objects"), detail_openers=words("detail_openers"),
             content_kinds=frozenset(str(k) for k in (lex.get("content_kinds") or [])),
-            universals=words("universals"), knowledge_heads=words("knowledge_heads"), abouts=words("abouts"), containers=words("containers"),
+            universals=words("universals"), knowing_verbs=words("knowing_verbs"), telling_verbs=words("telling_verbs"),
+            holding_verbs=words("holding_verbs"),
+            knowledge_nouns=words("knowledge_nouns"), own_things=words("own_things"), settling=words("settling"),
+            not_memory_verbs=words("not_memory_verbs"), abouts=words("abouts"), pointers=words("pointers"), containers=words("containers"),
             forget_negators=words("forget_negators"), honest_pending=str(lex.get("honest_pending") or "").strip(),
             honest_recap={str(k): str(v).strip() for k, v in (lex.get("honest_recap") or {}).items() if str(v).strip()},
         ))
@@ -551,8 +561,9 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         # promise into a list / calendar write that needs a different receipt.
                         kinds = (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
                             else _named_kinds(padded, lang, tok)
-                        if not kinds and p_action == "remove" and _removes_what_is_known(toks, i, padded, lang, forget_turn, removes_elsewhere):
-                            kinds = _known_removal_kinds(toks, i, lang)         # "I'll remove everything I had about Quillon"
+                        if p_action == "remove" and (not kinds or _known_object(toks, i, lang)):
+                            # "I'll remove everything I had about Quillon's appointment": the appointment is the topic, not the target
+                            kinds = _removes_what_is_known(toks, i, lang, forget_turn, removes_elsewhere) or kinds
                         if not kinds:
                             if any(_has_phrase(padded, o) for o in lang.other_targets):
                                 continue
@@ -605,16 +616,18 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                 kinds = (verb_kind,) if ((verb_kind == "forget" and not needs_target) or own) else _named_kinds(padded, lang, tok)
                 # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
                 implied = bool(progressive and implied_kind and cued)
+                known = _removes_what_is_known(toks, i, lang, forget_turn, removes_elsewhere) if removal and (
+                    not kinds or _known_object(toks, i, lang)) else ()
                 if not pre and not _completion_ellipsis(toks[i + 1:], bool(kinds) or implied, lang) \
-                        and not (removal and toks[i + 1] in lang.universals):       # "Removed everything about Quillon."
+                        and not (known and _known_object(toks, i, lang)):            # "Removed everything about Quillon."
                     continue
-                if not kinds and removal:
+                if known and (not kinds or _known_object(toks, i, lang)):
+                    kinds = known
+                if removal and (not kinds or kinds == (UNTARGETED,)):
                     # A generic noun ("details", "a bit") names something of Zoe's MEMORY only when the person asked her to
                     # forget (``forget_turn_only_targets``): "I've removed a few details from the draft" edits a draft.
-                    kinds = tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)
+                    kinds = kinds or tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)
                                   and (k not in lang.forget_turn_only_targets or _truth(forget_asked) or _truth(forget_turn)))
-                    if not kinds and _removes_what_is_known(toks, i, padded, lang, forget_turn, removes_elsewhere):
-                        kinds = _known_removal_kinds(toks, i, lang)
                 if not kinds:
                     if any(_has_phrase(padded, o) for o in lang.other_targets):
                         continue
@@ -691,34 +704,84 @@ def _content_from(toks: list, i: int, lang: "_Lang") -> int:
 def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:
     """The verb's own object is a negative ("I've added nothing", "I've made absolutely no note of it"): no write is claimed."""
     k = i + 1
-    while k < len(toks) and lang.is_modifier(toks[k], by_suffix=True):
-        k += 1
+    while k < len(toks) and (lang.is_modifier(toks[k], by_suffix=True) or toks[k] == "of"):
+        k += 1                                          # "I've got rid OF nothing"
     return k < len(toks) and toks[k] in lang.negated_objects
 
 
-def _about_what_is_known(toks: list, i: int, lang: "_Lang") -> bool:
-    """The removal verb at ``toks[i]`` has "everything / what ... about <someone>" as its object ("I've removed everything I had noted
-    about Quillon") or its passive subject ("Everything about Quillon has been removed"), and takes it out of nothing else ("...
-    from the draft")."""
-    k = i + 1
-    while k < len(toks) and lang.is_modifier(toks[k], by_suffix=True):
-        k += 1
-    headed = (k < len(toks) and toks[k] in lang.knowledge_heads) or any(t in lang.knowledge_heads for t in toks[:i])
-    return headed and not set(toks) & lang.containers and any(t in lang.abouts for t in toks)
+def _known_object(toks: list, i: int, lang: "_Lang") -> str:
+    """What the removal at ``toks[i]`` took away, read by the STRUCTURE of its object (or of its passive subject), whatever noun heads
+    it: "memory" when the object is tied to a topic ("... about Quillon", "everything on Quillon") or to what Zoe held ("all I know",
+    "what I'd noted"); ``UNTARGETED`` when it is only what the person said ("everything you told me": which store held it is not
+    said); "" when it is neither. Never when the head is a stored thing with a kind of its own ("the reminder about the ferns"), a piece
+    of text or talk (``own_things``), or when it was taken out of something ("... from the draft", "... on your list")."""
+    if toks[i] in lang.not_memory_verbs:
+        return ""
+    regions = [toks[i + 1:]]
+    if _passive_aux(toks[max(0, i - 4):i], lang):
+        regions.append(toks[:i])
+    for r in regions:
+        about = next((k for k, t in enumerate(r[:-1]) if k and (
+            (t in lang.abouts and (set(r[:k]) & lang.universals or not (r[k + 1] in lang.when_words or r[k + 1].isdigit())))
+            or (t in ("on", "of") and (r[k - 1] in lang.knowledge_nouns | lang.universals or r[k - 1] in lang.knowing_verbs)))), None)
+        knew = next((k for k, t in enumerate(r) if k and t in lang.subjects | lang.progressive_subjects | {"i'd", "we'd"}
+                     and _held(r[k + 1:], lang)), None)
+        told = next((k for k, t in enumerate(r) if k and t in lang.second_person and set(r[k + 1:k + 3]) & lang.telling_verbs
+                     and set(r[:k]) & lang.universals), None)
+        found = [k for k in (about, knew, told) if k is not None]
+        if not found:
+            continue
+        head = r[:min(found)]
+        if all(t in lang.determiners or t in lang.pointers for t in head) or not _no_other_thing(head, lang) or _taken_out_of(r, lang):
+            continue
+        return "memory" if about is not None or knew is not None else UNTARGETED
+    return ""
 
 
-def _removes_what_is_known(toks: list, i: int, padded: str, lang: "_Lang", forget_turn, removes_elsewhere) -> bool:
-    """A removal that names no stored kind but means Zoe's MEMORY: by its shape on any turn (``_about_what_is_known``, unless the
-    person asked for something else to be edited), and, when the person ordered a forget, whatever it says was removed that is not
-    another store's ("I've deleted that", "I've removed Quillon")."""
-    if _about_what_is_known(toks, i, lang) and not _truth(removes_elsewhere):
-        return True
-    return _truth(forget_turn) and not any(_has_phrase(padded, o) for o in lang.other_targets)
+def _held(said: list, lang: "_Lang") -> bool:
+    """What follows "I": it knew or kept something ("I'd noted", "I have saved", "I had" and no more). "The salt I had ADDED" is not that."""
+    while said and lang.is_modifier(said[0], by_suffix=True):
+        said = said[1:]
+    if not said or said[0] in lang.knowing_verbs:
+        return bool(said)
+    return said[0] in lang.holding_verbs and (len(said) < 2 or said[1] in lang.knowing_verbs | lang.abouts | {"on", "of", "for", "in"})
 
 
-def _known_removal_kinds(toks: list, i: int, lang: "_Lang") -> tuple:
-    """"Everything ... about Quillon" is Zoe's memory (a forget); "I've removed it" on a forget order names nothing (``UNTARGETED``)."""
-    return ("memory",) if _about_what_is_known(toks, i, lang) else (UNTARGETED,)
+def _no_other_thing(head: list, lang: "_Lang") -> bool:
+    """The words name no store with a kind of its own, no thing this guard does not own, no piece of text, and settle nothing."""
+    padded = " " + " ".join(head) + " "
+    stores = [p for k, ps in lang.targets.items() if k not in ("note", "memory") for p in ps]
+    return not (set(head) & (lang.own_things | lang.settling) or any(_has_phrase(padded, p) for p in (*stores, *lang.other_targets)))
+
+
+def _taken_out_of(region: list, lang: "_Lang") -> bool:
+    """"... FROM THE draft", "... ON YOUR list": a container, unless it is Zoe's own memory ("from my notes")."""
+    stores = {p for k, ps in lang.targets.items() if k not in ("note", "memory") for p in ps} | set(lang.other_targets)
+    mine = {p for k in ("note", "memory") for p in lang.targets.get(k, ())}
+    for k in range(len(region) - 2):
+        rest = region[k + 2:]
+        if region[k + 1] not in lang.determiners:
+            continue
+        if region[k] in lang.containers and not set(rest) & mine:
+            return True
+        if region[k] in ("on", "in") and any(" ".join(rest).startswith(p) or p in rest for p in stores):
+            return True
+    return False
+
+
+def _removes_what_is_known(toks: list, i: int, lang: "_Lang", forget_turn, removes_elsewhere) -> tuple:
+    """The kinds of a removal that means Zoe's MEMORY, or (): by the structure of its object on any turn (``_known_object``, unless
+    the person asked for something else to be edited); and, when the person ordered a forget, whatever it says was removed that is
+    not something else ("I've deleted that", "I've removed Quillon") - named by nothing, so any removal may back it.
+    ("I've forgotten ..." is not read here: its verb row takes "that / it / all / everything", and anything on a forget order; "I've
+    forgotten the details about Quillon" is Zoe failing to recall.)"""
+    known = _known_object(toks, i, lang)
+    if known and (_truth(forget_turn) or not _truth(removes_elsewhere)):
+        return (known,)
+    if _truth(forget_turn) and toks[i] not in lang.not_memory_verbs \
+            and not any(_has_phrase(" " + " ".join(toks) + " ", o) for o in lang.other_targets):
+        return (UNTARGETED,)
+    return ()
 
 
 #: the claim kind of a removal that names no target; what backs it is its row in ``write_receipts.BACKED_BY``

@@ -252,9 +252,15 @@ removed.
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not
   counted as a failure (no `WRITE_CLAIM_BLOCKED`, no `claim_correction` note); its decision line says `action=pending`.
-* **A removal claim needs a `forget` receipt** (`memory_forgotten.add`, `memory_retire`). "Everything / what ... about <name>" as the
-  object of a removal is a forget claim on any turn (`_about_what_is_known`, not "... from the draft"); on a turn that orders a forget
-  (`turn_forget.is_forget_instruction`, or the lexicon's own reading, `_forget_ordered`) so is any removal naming no other store. A
+* **A removal claim needs a `forget` receipt** (`memory_forgotten.add`, `memory_retire`). What was removed is read
+  from the STRUCTURE of the object, never from the noun that heads it (`_known_object`): tied to a topic ("... about <name>",
+  "everything on <name>", "every trace of <name>") or to what Zoe held ("all I know", "what I'd noted", "all I had") it is a forget
+  claim on any turn. Not when the head is a stored thing with its own kind ("the reminder about the ferns" -> `reminder_removed`), a
+  thing this guard does not own (`other_targets`: routine steps, scenes, songs, queues), a piece of a text or of talk
+  (`own_things`: "the paragraph about cats", "the confusion about Friday"), taken out of something else ("... from the draft", "...
+  on your calendar"), or settled rather than removed ("cleared that up"). `own_things` is a list of EXCEPTIONS: a noun missing from
+  it is judged. "I've forgotten the details about <name>" with no order is Zoe failing to recall, not a removal. On a turn that orders a forget (`turn_forget.is_forget_instruction`, or the lexicon's own reading,
+  `_forget_ordered`) any removal naming no other store is judged too, exceptions included. A
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
@@ -267,7 +273,12 @@ removed.
   says ("that you'll call later", "to call her later") or that the thing is for ("for later") defers nothing.
 * **Paths.** Every brain turn passes `brain_streaming` / `brain_oneshot`; `expert_dispatch._run_expert` (the recall expert) calls the core
   lane itself and guards its own answer. `tests/test_write_claim_truth_gaps.py` drives them and pins who may call a raw lane.
-* **Not covered.** False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
+* **What the brain can really remove:** a list item (`list_removed`) and a memory or note (`forget`); it can also switch a device off
+  (`device`). It has no tool to delete a calendar event, reminder, timer, alarm, routine, song, contact or journal entry; the code
+  that does those answers in its own words, which this guard does not read, and records no receipt. A new brain tool that removes
+  something MUST record its `*_removed` receipt.
+* **Not covered.** A removal of a bare thing with no forget order ("I've deleted Quillon", "I've removed it", "I've removed the milk")
+  names neither knowledge nor a store and is spoken. False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
   an acknowledgement, not a claim. A contrast inside a passive SUBJECT ("The milk, not the bread, has been added") still cancels.
 
 ## Open (see `open-problems.md`, "False write claims")

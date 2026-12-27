@@ -11,7 +11,9 @@ Negative controls (each run by hand; the named tests go red):
   B  ``_backed`` counts ``pending_capture`` for ``done_kinds``                   -> test_a_queued_capture_never_backs_...
      ``_deferred`` returns False                                                 -> test_a_deferred_write_is_judged_as_a_promise
      ``_settled`` never returns the pending line                                 -> same
-  C  ``_removes_what_is_known`` returns False                                    -> test_an_unbacked_removal_... , the three path tests
+  C  ``_known_object`` returns ""                                                -> test_what_zoe_knew_... , test_the_other_forms_...
+     ``_no_other_thing`` returns True                                            -> test_a_removal_that_is_not_from_memory_...
+     ``_removes_what_is_known`` returns ()                                       -> test_an_unbacked_removal_... , the three path tests
      ``write_receipts.BACKED_BY["forget"]`` also holds "list_removed"            -> test_everything_noted_..., test_each_claim_kind_...
   paths: drop the ``guard_text`` call in ``expert_dispatch._run_expert``         -> test_the_recall_expert_...
 """
@@ -245,6 +247,62 @@ def test_each_claim_kind_stands_only_on_its_own_receipts(kind, receipt):
 def test_everything_noted_about_someone_stands_on_a_forget_only(reply, receipt):
     for said in (ORDER, "tell me about the garden"):
         assert (_say(reply, receipt, said=said) == reply) is (receipt == "forget"), (reply, receipt, said)
+
+
+# ── what was removed: Zoe's memory whatever noun heads it, another store, or a piece of a text ──────────────────────────────
+
+VERBS = ["removed", "deleted", "erased", "wiped", "cleared", "forgotten", "got rid of"]
+KNOWN = ["all the information I had about Quillon", "all I know about Quillon", "anything about Quillon", "the stuff about Quillon",
+         "everything on Quillon", "every trace of Quillon", "all the details I had saved about Quillon", "all I had on Quillon",
+         "everything I know", "everything about Quillon's family", "everything I had about Quillon's appointment"]
+NOT_KNOWN = [       # her own words, a thing of the household this guard does not own, or a time
+    "I've cleared that up.", "I've cleared all that up.", "I've removed the confusion.", "I've cleared up the confusion about Friday.",
+    "I've got rid of the typo in the message I drafted.", "I've removed the paragraph about cats.", "I've removed the word I had used.",
+    "I've removed the extra salt I had added.", "I've deleted the email about the refund.", "I've wiped the table about noon.",
+    "I've removed about half of it.", "I've cancelled the class about pottery.", "Sorry, I've forgotten what you said about Quillon.",
+    "I've forgotten the details about Quillon.", "I've cleared the scene.", "I've cleared the queue.", "I've removed the song about rain from the playlist.",
+    "I've removed the tea step from your morning routine.", "I've deleted the bedtime routine."]
+
+
+@pytest.mark.parametrize("verb", VERBS)
+@pytest.mark.parametrize("known", KNOWN)
+def test_what_zoe_knew_is_a_forget_claim_whatever_noun_heads_it(known, verb):
+    for reply in (f"I've {verb} {known}.", f"Okay, I have now {verb} {known}."):
+        admits = verb == "forgotten" and not {"all", "everything"} & set(known.split())       # "I've forgotten the stuff about her": cannot recall
+        for said in (ORDER,) if admits else ("", ORDER):
+            assert _say(reply, said=said) == FORGET, reply
+            assert _say(reply, "forget", said=said) == reply
+            assert _say(reply, "list_removed", said=said) == FORGET, reply                    # another removal is no proof of this one
+
+
+@pytest.mark.parametrize("reply", ["All the information I had about Quillon has been deleted.", "I'll get rid of everything about Quillon.",
+                                   "Deleted all the information about Quillon.", "I've removed all the information about Quillon from my notes."])
+def test_the_other_forms_of_the_same_claim(reply):
+    assert _say(reply) == FORGET and _say(reply, "forget") == reply
+
+
+@pytest.mark.parametrize("reply", NOT_KNOWN)
+def test_a_removal_that_is_not_from_memory_is_not_replaced(reply):
+    assert _say(reply, said="tell me about the garden") == reply
+
+
+@pytest.mark.parametrize("reply,receipt", [
+    ("I've removed the milk from the list.", "list_removed"), ("I've got rid of the milk on your list.", "list_removed"),
+    ("I've deleted everything on the shopping list.", "list_removed"),
+    ("I've cancelled the pasta timer.", "timer_removed"), ("I've deleted your 7am alarm.", "timer_removed"),
+    ("I've removed the dentist from your calendar.", "calendar_removed"),
+    ("I've removed everything about the party on your calendar.", "calendar_removed"),
+    ("I've deleted the reminder about the ferns.", "reminder_removed"), ("I've turned off the lamp.", "device"),
+])
+def test_a_store_of_its_own_is_judged_by_its_own_receipt(reply, receipt):
+    assert _say(reply, receipt) == reply
+    assert _say(reply) != reply and _say(reply, "forget") != reply
+
+
+@pytest.mark.parametrize("reply", ["I've got rid of nothing about Quillon.", "I haven't deleted all I know about Quillon.",
+                                   "Should I delete all the information about Quillon?", "I can't get rid of everything about Quillon."])
+def test_no_removal_is_claimed_by_a_negation_or_a_question(reply):
+    assert _say(reply) == reply and _say(reply, said=ORDER) == reply
 
 
 # ── a deferral at the end of the clause: the write is promised, not claimed ────────────────────────────────────────────
