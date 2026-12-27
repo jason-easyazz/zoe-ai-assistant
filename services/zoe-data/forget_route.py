@@ -154,10 +154,11 @@ async def exit_rules(user_id: str):
     refusal, "couldn't find it", stopped half way) = nothing runs.
 
     * an open just-added item card that names it closes, any other stays (``panel_item_card.close_naming``, ``forget_topic.names_it``);
-    * the per-turn caches holding the member's words go (``forget_redact.clear_words``, under its flag) and the brain's warm prefix is purged.
+    * the per-turn caches holding the member's words go (``forget_redact.clear_words``) and the brain's warm prefix is purged. Both are cache
+      drops, not redactions: they run whatever ZOE_FORGET_REDACT says. That kill switch is the transcript's alone.
 
-    The forget of a NAME has all of it, and more, from ``forget_redact.on_forget``, which the forgets that never come this way (the router
-    head, the API) need too. Never raises on its own account."""
+    The forget of a NAME comes out here too; ``forget_redact.on_forget`` keeps its own part for the forgets that never come this way (the
+    router head, the API). Never raises on its own account."""
     import turn_forget
 
     done: list = []
@@ -182,8 +183,7 @@ async def _clean_surfaces(user_id: str, done: list) -> None:
     try:
         import forget_redact
 
-        if forget_redact.enabled():
-            forget_redact.clear_words(user_id)
+        forget_redact.clear_words(user_id)
         await forget_redact.roster_forget(user_id)
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget_route: caches not cleared (%s)", type(exc).__name__)

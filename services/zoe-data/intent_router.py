@@ -5555,6 +5555,9 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             # A row this request already erased above (a pending / older version holding the words) makes it "removed", never
             # "nothing removed": the producer then gives the removed reply
             _none, _ = await forget_topic.nothing_saved_reply(svc, user_id, name, entity=True, removed=_no_plan.removed)
+            if _no_plan.removed:
+                import turn_forget
+                turn_forget.finished(name)
             return (_none + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden
@@ -5616,6 +5619,9 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
         if not _cascade_ok:
             return _FORGET_CASCADE_INCOMPLETE
+        if not (suffix or _sib_tail):
+            import turn_forget
+            turn_forget.finished(name)
         return (f"Okay — I've forgotten {forgotten + _sib} {things} about {name}.{suffix}{_sib_tail}" + _cascade + _forget_permanence_note()
                 + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
 

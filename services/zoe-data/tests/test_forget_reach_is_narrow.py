@@ -229,7 +229,7 @@ def test_a_card_left_open_still_works(cards, svc, ask):  # noqa: F811
     assert asyncio.run(pic.read(cid, A))[1]["title"] == "Dentist, upstairs"
 
 
-def _caches(monkeypatch):
+def _caches(monkeypatch, redact="1"):
     """The per-turn caches with words in them, one that holds only ids, and the brain's warm prefix."""
     import conversation_context
     import voice_session_bridge
@@ -239,21 +239,46 @@ def _caches(monkeypatch):
     async def roster(user):
         purged.append(user)
 
-    monkeypatch.setenv("ZOE_FORGET_REDACT", "1")
+    monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
     monkeypatch.setattr(forget_redact, "roster_forget", roster)
     monkeypatch.setattr(voice_session_bridge, "_by_user", {A: "words", B: "words"})
     monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", {A: "id"})
     return lambda: (sorted(voice_session_bridge._by_user), sorted(conversation_context._DEVICE_BY_PERSON), purged)
 
 
-@pytest.mark.parametrize("ask", [SAID, SHED, "forget that"])
-def test_a_finished_forget_drops_the_words_kept_for_the_next_turn_and_nothing_else(cards, svc, monkeypatch, ask):  # noqa: F811
-    """What ``on_forget`` does after a name, and the other branches skipped: the held words and the brain's warm prefix."""
+@pytest.mark.parametrize("redact", ["1", "0"])
+@pytest.mark.parametrize("ask", [LIVE, SAID, SHED, "forget that"])
+def test_a_finished_forget_drops_the_words_kept_for_the_next_turn(cards, svc, monkeypatch, ask, redact):  # noqa: F811
+    """The held words and the brain's warm prefix, whatever ZOE_FORGET_REDACT says: only the transcript follows that switch. Another member's
+    stay, and so do the caches of ids after a forget that is not of a name (``on_forget`` drops those with the switch on)."""
     monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
     _told(svc)
-    left = _caches(monkeypatch)
+    _seed(svc, "r-yorrin", "User's friend Yorrin keeps goats", dist=NEAR)
+    left = _caches(monkeypatch, redact)
     _forget(ask)
-    assert left() == ([B], [A], [A])
+    words, ids, purged = left()
+    assert words == [B] and set(purged) == {A} and ids == ([] if ask == LIVE and redact == "1" else [A])
+
+
+def test_a_name_left_only_in_a_waiting_row_comes_out_the_same_way(cards, svc, monkeypatch):  # noqa: F811
+    """No saved note has the name, an unconfirmed one does: that row goes, so the forget finished. The erase of the bytes is the one stand-in."""
+    async def erase_rows(user_id, ids, **_k):
+        for rid in ids:
+            svc._col.rows.pop(rid)
+        return {"rows_removed": len(ids), "physical": {"ok": True}}
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    monkeypatch.setattr(svc, "erase_rows", erase_rows)
+    _seed(svc, "r-old", "User's neighbour Marlo mends clocks", dist=NEAR, status="pending")
+    left = _caches(monkeypatch, "0")
+    _forget("forget everything I told you about Marlo")
+    assert "r-old" not in svc._col.rows and left()[0] == [B]
+
+
+def test_a_name_nobody_told_her_clears_no_words(cards, svc, monkeypatch):  # noqa: F811
+    left = _caches(monkeypatch, "0")
+    _forget("forget everything I told you about Marlo")
+    assert left()[0] == [A, B]
 
 
 @pytest.mark.parametrize("broken", ["nothing there", "says the opposite", "someone else's", "store down"])
