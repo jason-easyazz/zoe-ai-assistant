@@ -419,3 +419,59 @@ def test_compaction_negative_control_erase_off_leaves_the_orphan_directory(real_
     # the pre-rebuild HNSW directory is still there (whether the text also is depends on page reuse: the live
     # palace kept 3 byte-hits after a compaction, a tiny test palace may overwrite them)
     assert len(memory_residue.orphan_segment_dirs(data_dir)) >= 1
+
+
+# ── the queue purge must not hand out a sequence number twice (2026-12-27: every memory write was lost after a compaction) ─────
+
+def _lands(svc, rid: str) -> bool:
+    svc._write_row(rid, f"Ordinary household sentence {rid}", {"user_id": OTHER, "status": "approved"})
+    return bool(svc._collection().get(ids=[rid])["ids"])
+
+
+def _compacted(svc, data_dir, tmp_path, n=520):          # enough for Chroma to persist the vector segment (300 is not)
+    svc._append_audit_sync("zoe_a", OTHER, OTHER, "ingest", None, None, "")      # an older record: what is left in the queue afterwards
+    for i in range(n):
+        svc._write_row(f"zoe_k{i}", f"Ordinary household sentence {i} about gardens", {"user_id": OTHER, "status": "approved"})
+    assert memory_service.compact_drawers_index_sync(data_dir, backups_dir=str(tmp_path / "bk"))["status"] == "ok"
+
+
+def _purge_like_before(con) -> int:
+    """``purge_queue`` as it was: ``<=``, so the newest record went too."""
+    n = 0
+    for (topic,) in con.execute("SELECT DISTINCT topic FROM embeddings_queue").fetchall():
+        floor = memory_residue._queue_floor(con, topic)
+        n += con.execute("DELETE FROM embeddings_queue WHERE topic = ? AND seq_id <= ?", (topic, floor)).rowcount if floor >= 0 else 0
+    return n
+
+
+def test_writes_updates_and_deletes_land_after_a_compaction(real_compaction_palace):
+    svc, data_dir, tmp_path = real_compaction_palace
+    _compacted(svc, data_dir, tmp_path)
+    assert _lands(svc, "zoe_new")
+    svc._update_row("zoe_k1", "Changed", {"user_id": OTHER, "status": "superseded"})
+    svc._delete_ids(["zoe_k2"])
+    assert svc._collection().get(ids=["zoe_k1", "zoe_k2"])["documents"] == ["Changed"]
+    assert memory_service.erase_residue_sync(data_dir)["scrub"].get("error") is None and _lands(svc, "zoe_after_erase")
+
+
+def test_control_the_old_purge_loses_every_write_and_the_scrub_repairs_the_store(real_compaction_palace, monkeypatch):
+    svc, data_dir, tmp_path = real_compaction_palace
+    with monkeypatch.context() as m:
+        m.setattr(memory_residue, "purge_queue", _purge_like_before)
+        m.setattr(memory_residue, "restore_queue_sequence", lambda _con: 0)
+        _compacted(svc, data_dir, tmp_path)
+        assert not _lands(svc, "zoe_lost")                                   # no exception, and no row
+    assert memory_residue.scrub_sqlite(data_dir)["sequence_restored"] == 1    # what an operator's scrub does
+    assert _lands(svc, "zoe_back") and svc._collection().count() == 521
+    assert memory_residue.scrub_sqlite(data_dir)["sequence_restored"] == 0    # a healthy store is left alone
+
+
+def test_the_kept_queue_record_holds_no_text(real_compaction_palace):
+    svc, data_dir, tmp_path = real_compaction_palace
+    _compacted(svc, data_dir, tmp_path)
+    con = sqlite3.connect(os.path.join(data_dir, "chroma.sqlite3"))
+    try:
+        cid = con.execute("SELECT id FROM collections WHERE name = 'mempalace_drawers'").fetchone()[0]
+        assert con.execute("SELECT metadata FROM embeddings_queue WHERE topic LIKE '%/' || ?", (cid,)).fetchall() == [("{}",)]
+    finally:
+        con.close()
