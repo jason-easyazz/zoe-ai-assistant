@@ -5038,6 +5038,8 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         import value_correction
         value_correction.forget_turns(user_id, [value_correction.turn_id_of(user_id, text)])
         value_correction.forget_in_texts(user_id, [text])
+        import correction_apply
+        correction_apply.clear_pending(user_id)
     except Exception:  # noqa: BLE001 - in-process memory only: nothing durable is left, so it never fails the plan
         pass
     try:    # a short note about an earlier conversation that rests on the same words goes too (conversation_notes; over-forgets)
