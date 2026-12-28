@@ -394,6 +394,58 @@ def test_these_never_delete_a_note(text):
     assert not (intent and intent.slots.get("note")), intent
 
 
+# ── another keyword inside the topic claims the words ("panel status"): the forget route still reads the note ────────────
+
+@pytest.fixture
+def route(monkeypatch):
+    """``forget_route.answer`` with the real ``execute_intent``: what the topic forget was asked. Only the brain's session and prefix are stubbed."""
+    import forget_redact
+
+    async def nothing(*_a, **_k):
+        return None
+
+    real, asked = forget_topic.execute, []
+
+    async def execute(user_id, topic, **kw):
+        asked.append((topic, kw["note"], kw["many"]))
+        return await real(user_id, topic, **kw)
+
+    monkeypatch.setattr(intent_router, "_note_forget_session", nothing)
+    monkeypatch.setattr(forget_redact, "roster_forget", nothing)
+    monkeypatch.setattr(forget_topic, "execute", execute)
+    return asked
+
+
+@pytest.mark.parametrize("text,many", [
+    ("delete my note about panel status", False),
+    ("could you please delete the note about panel status?", False),
+    ("delete my notes about panel status", True),
+    ("Zoe, forget all my notes about panel status please", True),
+])
+def test_a_note_forget_whose_words_another_keyword_claims_deletes_the_notes(world, memory, route, text, many):
+    import forget_route
+
+    found = intent_router.detect_intent(forget_route._normalise(text), log_miss=False)
+    assert found.name != "memory_forget_entity", "the precondition: another keyword claims the words"
+    _note(world, "n-1", A, "panel status", "the hall one is plover-42")
+    if many:
+        _note(world, "n-2", A, "panel status again", "the shed one is plover-43")
+    _note(world, "n-other", A, "garden hose", "buy a washer")
+    _note(world, "n-theirs", B, "panel status", "theirs")
+    out = run(forget_route.answer(text, A))
+    assert route == [("panel status", True, many)], "the forget of the named notes ran, not the general topic forget"
+    assert _live_ids(world) == {"n-other", "n-theirs"} and _search(world, A, "plover") == []
+    assert "deleted" in out.reply and out.forget_claimed
+
+
+def test_a_topic_another_keyword_claims_deletes_no_note_it_does_not_name(world, memory, route):
+    import forget_route
+
+    _note(world, "n-1", A, "panel status", "the hall one is plover-42")
+    run(forget_route.answer("forget what I told you about panel status", A))
+    assert route == [("panel status", False, False)] and _live_ids(world) == {"n-1"}
+
+
 # ── erase only the exact revision matched (outside audit, 2026-12-06) ────────────────────────────────────────────────
 # The race, made deterministic: the step between the match (``_topic_notes``) and the erase (``_delete_note``) is wrapped so the
 # row is changed first, by the real tools where one exists.

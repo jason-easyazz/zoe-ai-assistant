@@ -2252,15 +2252,16 @@ async def _skip_forgotten_turns(user_id: str, turns: list, reader: str) -> list:
     ``TranscriptLoadError`` (the existing retried-next-run path), idle consolidation leaves its watermark un-advanced,
     and the per-fact / per-loop / per-turn callers drop the item for this run.
 
-    A turn that IS a forget command (``turn_forget.is_forget_instruction``) is skipped too, whatever the ledger says: a TOPIC
-    forget writes no ledger entry, so "forget that I told you about my brother" was re-mined into a row about the brother (QA
+    A turn that IS a forget command (``turn_forget.is_forget_instruction``, or ``claimed`` by the forget route) is skipped too,
+    whatever the ledger says: a TOPIC forget writes no ledger entry, so "forget that I told you about my brother" was re-mined into a row about the brother (QA
     round 10a). New command rows are saved off the record; this also covers the rows saved before that, inside the lookback."""
     import memory_forgotten
     import turn_forget
 
-    commands = sum(1 for t in turns if isinstance(t, str) and turn_forget.is_forget_instruction(t))
+    kept = [t for t in turns if not (isinstance(t, str) and (turn_forget.is_forget_instruction(t) or turn_forget.claimed(t)))]
+    commands = len(turns) - len(kept)
     if commands:
-        turns = [t for t in turns if not (isinstance(t, str) and turn_forget.is_forget_instruction(t))]
+        turns = kept
         logger.info("memory_digest: %s skipped %d forget-command turn(s) user=%s", reader, commands, user_id)
     try:
         kept, dropped = await memory_forgotten.keep_unforgotten(user_id, turns, strict=True)

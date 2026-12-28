@@ -242,6 +242,11 @@ def parse_stateless(text: str) -> Optional[Ask]:
     return None
 
 
+def is_forget_it(text: str) -> bool:
+    """"forget it" / "forget that" / "delete this note": words that mean the row the previous answer named, when it named one. Pure."""
+    return bool(_FORGET_IT_RE.match((text or "").strip()))
+
+
 def parse_stateful(text: str) -> Optional[Ask]:
     """The shapes that mean the row the previous answer named: "forget it", "that's wrong, it's X", "actually X". Only ever
     consulted on the turn right after an answer named a row. Pure."""
@@ -1718,6 +1723,13 @@ def _rearm(user_id: str, exp: "mp.Explained") -> None:
     mp.mark_explained(user_id, exp.row_id, text=exp.text, quote=exp.quote, turn_id=exp.turn_id)
 
 
+def _finished(words: Optional[str]) -> None:
+    """Tell the forget route's exit what is forgotten (``turn_forget.finished``)."""
+    import turn_forget
+
+    turn_forget.finished(words or "")
+
+
 async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speaker_verified: Optional[bool] = None) -> str:
     """"forget it" right after an answer named a row: reject THAT row and its twins, erase the text for real (when physical erase is
     on), and delete the owner's quoted turn from the exact-words index. NEVER raises."""
@@ -1762,6 +1774,8 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
                 _rearm(user_id, exp)
                 return STORE_DOWN_REPLY
             mp.clear_explained(user_id)
+            if left:
+                _finished(ref.text)
             return f"Done - I forgot: \"{trim((ref.text or '').strip(), 80)}\"." if left else FORGET_GONE_REPLY
         twins = await twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops the forget BEFORE it starts
         twins += await earlier_versions(user_id, ref, svc=svc)          # ... and the versions it replaced go with it
@@ -1810,6 +1824,7 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
         await plan.ok()
         mp.clear_explained(user_id)
         logger.info("PROVENANCE_FORGET user=%s rows=%d", user_id, len(gone))
+        _finished(ref.text)
         return f"Done - I forgot: \"{trim((ref.text or '').strip(), 80)}\"."
     except Exception as exc:  # noqa: BLE001
         logger.warning("provenance_answers: forget failed (%s)", type(exc).__name__)
@@ -1842,6 +1857,7 @@ async def _forget_turn(user_id: str, exp: "mp.Explained", *, svc: Any = None, ac
         logger.info("PROVENANCE_FORGET user=%s turn=1 rows=%d erased=%d", user_id, gone, erased)
         if not erased and not gone:
             return FORGET_GONE_REPLY
+        _finished(exp.text or exp.quote)
         return "Done - I forgot what you said there."
     except Exception as exc:  # noqa: BLE001
         logger.warning("provenance_answers: forget turn failed (%s)", type(exc).__name__)

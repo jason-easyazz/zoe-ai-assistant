@@ -122,8 +122,9 @@ def note_rollover(old_session_id: str, new_session_id: str) -> None:
 
 
 def note_exchange(session_id: str, user_id: str, user_text: str, reply: str,
-                  speaker_verified: Optional[bool], *, now: Optional[float] = None) -> None:
-    """Hold one completed voice exchange for a possible bridge. Only a CONFIRMED speaker's turn is held. Never raises."""
+                  speaker_verified: Optional[bool], *, now: Optional[float] = None, forget_claimed: bool = False) -> None:
+    """Hold one completed voice exchange for a possible bridge. Only a CONFIRMED speaker's turn is held. ``forget_claimed``: the forget
+    route owned the turn, whatever its words ("delete everything I told you about Dana" holds no cue below). Never raises."""
     try:
         if not enabled():
             return
@@ -131,7 +132,7 @@ def note_exchange(session_id: str, user_id: str, user_text: str, reply: str,
         text = (user_text or "").strip()
         if not uid or not session_id or not text:
             return
-        if _FORGET_CUE_RE.search(text):
+        if forget_claimed or _FORGET_CUE_RE.search(text):
             forget_member(uid)          # "forget that": nothing said before it may come back, nor the cue itself
             return
         if speaker_verified is not True:
