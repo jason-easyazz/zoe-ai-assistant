@@ -64,7 +64,7 @@ A static test pins that `memories_voice.py` and `routers/memories_card.py` never
   (`voice_tts._resolve_fresh_panel_member`, the idle-logout window). A voice session alone is not enough. Private words never.
 - **Forgetting a person needs a fresh PIN** (the voice path's step-up rule, kept for touch): 403 `pin_needed` otherwise.
 - **Who may:** forgetting one's OWN note by voice or chat (worded, or "forget it" after a tap) asks no role: a person can always forget
-  their own things. A correction, and every button on the card, asks `memories.review` (`memories_voice.review_verdict`).
+  their own things. A correction asks `memories.review` (`memories_voice.review_verdict`); the card's buttons are covered below.
 - **Children (owner D7 / D9):** a curated row (`origin="curator"`, memories-space 2.3) is `protected` from a child's forget or
   correction (`memory_space.curated_locked`, fail-closed on an unreadable role); an adult's own word still wins. No curated rows
   exist yet (P7 builds the curator grant); the guard is in place for when they do.
