@@ -587,3 +587,22 @@ def test_no_reply_path_reaches_a_brain_lane_around_the_guard(tmp_path):
     (tmp_path / "new_lane.py").write_text("from zoe_core_client import run_zoe_core as ask\n")       # control: the scan sees one
     (tmp_path / "quiet.py").write_text('"""run_zoe_core"""\n')
     assert _callers(RAW_LANES, tmp_path) == {"new_lane.py"}
+
+
+@pytest.mark.parametrize("said,ordered", [
+    (ORDER, True), ("could you forget everything I told you about Quillon, please?", True), ("forget that", True),
+    ("forget the milk", False), ("forget about Quillon", False), ("don't forget the milk", False), ("remove milk from my list", False),
+    ("did you forget what I told you about Quillon?", False),
+])
+def test_the_forget_route_says_what_is_a_forget_order(said, ordered, monkeypatch):
+    """One decision (#3172): what the route does not claim is no order for the guard either, and the guard reads no words for it."""
+    import forget_route
+    import turn_forget
+
+    assert g._is_forget_request(said) is ordered
+    assert (_say("I've removed it.", said=said) == FORGET) is ordered
+    monkeypatch.setattr(turn_forget, "is_forget_turn", lambda t: False)
+    monkeypatch.setattr(forget_route, "decide", lambda t: None)
+    assert not g._is_forget_request(said)
+    monkeypatch.setattr(forget_route, "decide", lambda t: object())
+    assert g._is_forget_request(said)

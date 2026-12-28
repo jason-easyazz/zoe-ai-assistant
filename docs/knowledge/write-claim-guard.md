@@ -273,6 +273,10 @@ removed.
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
+* **Whether a forget was ordered is not decided here.** `_is_forget_request` asks the forget route (`turn_forget.claimed` ->
+  `forget_route.decide`) or `turn_forget.is_forget_turn`, and holds no words of its own. What the route does not claim ("forget the
+  milk", "forget about <name>", "wipe everything about <name>") is no order here either: a bare "I've removed it" is then ordinary talk,
+  while a removal that names what Zoe knew is judged on every turn.
 * **One splitter, one reader.** A unit is split ONCE into statements (`_parts`) and each is judged by the same reader (`_read_part`),
   completed or promised, for every kind. Behind "and" / "plus" / "&" / a comma, words open a statement when they have a subject or
   a predicate of their own (`_opens`); without a subject they go on with the one in front ("I've added X and also deleted Y" is read as "I've
@@ -285,7 +289,7 @@ removed.
   `tests/test_write_claim_joined_statements.py` holds the cross product of claim kinds and joins.
 * **One evidence table** (`write_receipts.BACKED_BY`): claim kind -> the receipt kinds that back it, read by every lookup. Each kind
   stands on itself; calendar / reminder and note / memory are one act under two names. "I've removed everything I had noted about
-  <name>" stands on a `forget` only. A removal that names no target after a forget order ("forget the milk" -> "I've removed it") is
+  <name>" stands on a `forget` only. A removal that names no target after a forget order ("forget what I said about the milk" -> "I've removed it") is
   the kind `removed`: any removal or forget backs it, a write never does.
 * **A deferral that closes the claim's clause makes it a promise** (`_deferred`, `claim_deferrals`): "I've made a note of that, not
   yet" / "... later" / "... when I can" is held to the end of the turn and a queued capture backs it. A time inside what the note

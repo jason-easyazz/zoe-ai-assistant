@@ -229,7 +229,6 @@ class _Lang:
     abouts: frozenset = frozenset()
     pointers: frozenset = frozenset()
     containers: frozenset = frozenset()       # "... FROM the draft": something else's content, not Zoe's memory
-    forget_negators: frozenset = frozenset()  # "DON'T forget the milk" orders no forget
     honest_pending: str = ""                  # a completed save claimed while its capture is only queued: true whatever the capture then does
     honest_recap: dict = None                 # receipt kind -> the line for an unbacked claim about an EARLIER turn
 
@@ -353,7 +352,7 @@ def _langs() -> tuple:
             holding_verbs=words("holding_verbs"),
             knowledge_nouns=words("knowledge_nouns"), own_things=words("own_things"), settling=words("settling"), object_ends=words("object_ends"),
             not_memory_verbs=words("not_memory_verbs"), abouts=words("abouts"), pointers=words("pointers"), containers=words("containers"),
-            forget_negators=words("forget_negators"), honest_pending=str(lex.get("honest_pending") or "").strip(),
+            honest_pending=str(lex.get("honest_pending") or "").strip(),
             honest_recap={str(k): str(v).strip() for k, v in (lex.get("honest_recap") or {}).items() if str(v).strip()},
         ))
     return tuple(out)
@@ -1836,14 +1835,9 @@ def note_pending_capture(user_id: Optional[str], user_text: str) -> bool:
         if is_unidentified(user_id):
             return False
         import memory_provenance
-        import turn_forget
 
-        if memory_provenance.is_off_record(user_id or "", user_text) or turn_forget.is_forget_turn(user_text):
-            return False
-        import forget_topic
-
-        if forget_topic.parse(user_text):
-            return False        # a TOPIC forget ("forget what I said about X") queues no capture either
+        if memory_provenance.is_off_record(user_id or "", user_text) or _is_forget_request(user_text):
+            return False        # a forget queues no capture
         import user_prefs
 
         opted_out = user_prefs.cached_memory_opt_out(user_id or "")
@@ -1967,32 +1961,13 @@ def _is_reclaim(claim: Claim, session_id: str, user_text: str, sentence: str) ->
     return not (len(toks) <= 4 and any(toks[0] in lang.affirmatives for lang in _langs()))
 
 
-def _forget_ordered(user_text: str) -> bool:
-    """The person's own turn ORDERS a forget, read from the lexicon: a forget verb nobody negated ("forget everything I told you about
-    Quillon", not "don't forget the milk"), or a removal verb over what Zoe knows ("wipe everything about Quillon"). It covers the
-    wordings the forget detectors miss, which are exactly the turns the brain answers. A question about an earlier forget ("did you
-    forget ...?") orders none."""
-    toks = tokenize(user_text or "")
-    if not toks or is_recap_question(user_text):
-        return False
-    for lang in _langs():
-        verbs = lang.promise_verbs or {}
-        if any(t in verbs and verbs[t][0] == "forget" and not (i and toks[i - 1] in lang.forget_negators) for i, t in enumerate(toks)):
-            return True
-        if any(t in verbs and verbs[t][2] == "remove" for t in toks) and set(toks) & lang.universals and set(toks) & lang.abouts \
-                and not set(toks) & lang.containers and not requested_kinds(user_text):
-            return True
-    return False
-
-
 def _is_forget_request(user_text: str) -> bool:
+    """Is the person's turn a forget? The guard reads no words for it: the answer is the forget route's own (``turn_forget.claimed`` asks
+    ``forget_route.decide``, the one place that says so), or a retraction as every other caller reads one (``turn_forget.is_forget_turn``)."""
     try:
-        import forget_topic
-        import memory_quality
         import turn_forget
 
-        t = user_text or ""
-        return bool(turn_forget.is_forget_instruction(t) or forget_topic.parse(t) is not None or memory_quality.has_forget_wording(t) or memory_quality.is_forget_command(t))
+        return turn_forget.claimed(user_text or "") or turn_forget.is_forget_turn(user_text or "")
     except Exception:  # noqa: BLE001
         return False
 
@@ -2132,7 +2107,7 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     try:
         if not claim.kinds or not set(claim.kinds) <= _FORGET_CLAIM_KINDS or claim.kinds == ("forget",):
             return claim
-        if not (_is_forget_request(user_text) or _forget_ordered(user_text)):
+        if not _is_forget_request(user_text):
             return claim
         for lang in _langs():
             if lang.code == claim.lang and (lang.honest_by_kind or {}).get("forget"):
@@ -2177,7 +2152,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         implied_kind = implied_kind or request_kind(user_text)
         # asked only when a clause needs it, and only once warm: the check imports two modules, and before the warm-up a
         # one-shot turn judges exactly as main does (main has no bare-"forgotten" recognition)
-        forget_turn = _lazy(lambda: _WARMED and (_is_forget_request(user_text) or _forget_ordered(user_text)))
+        forget_turn = _lazy(lambda: _WARMED and _is_forget_request(user_text))
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
         carried = None
@@ -2258,7 +2233,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     standing = standing_allowed(user_text)
     emotional = _emotional(user_text)
     implied_kind = implied_kind or request_kind(user_text)
-    forget_turn = _lazy(lambda: _WARMED and (_is_forget_request(user_text) or _forget_ordered(user_text)))   # (the stream is always warm by here)
+    forget_turn = _lazy(lambda: _WARMED and _is_forget_request(user_text))   # (the stream is always warm by here)
     cal_turn = calendar_turn(user_text)
     hm_turn = home_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
@@ -2476,7 +2451,8 @@ def warm() -> bool:
         _load_tools()
         _emotional("warm-up line with nothing in it")     # memory_gate's cue file, read lazily by the first judged turn
         standing_allowed("warm-up line with nothing in it")
-        _is_forget_request("warm-up line with nothing in it")   # imports forget_topic and memory_quality: never on a turn
+        for line in ("warm-up line with nothing in it", "forget everything I told you about the garden"):
+            _is_forget_request(line)    # the modules the forget route decides a plain turn and a claimed one with: never imported on a turn
         request_kind("warm-up line with nothing in it")
         _first_clause_head("Warm-up line, with nothing in it.")   # imports first_clause (and its flag reader)
         import claim_correction  # noqa: F401 - imported by the first REPLACED claim of a session otherwise

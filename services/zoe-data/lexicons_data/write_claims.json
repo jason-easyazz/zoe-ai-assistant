@@ -232,7 +232,6 @@
     "pointers": ["it", "that", "this", "them", "those", "these"],
     "abouts": ["about", "regarding", "concerning"],
     "containers": ["from", "off"],
-    "forget_negators": ["don't", "dont", "not", "never", "won't", "wont", "didn't", "didnt", "can't", "cant", "cannot"],
     "honest_pending": "I heard you. It isn't saved yet, so check with me in a minute if it matters.",
     "honest_recap": {"forget": "I can't tell whether that's been forgotten. Tell me what to forget, like \"forget what I said about the holiday\", and I'll do it now.", "removed": "I can't tell whether that's been forgotten. Tell me what to forget, like \"forget what I said about the holiday\", and I'll do it now."},
     "honest": "I didn't manage to add that; want me to try again?",
