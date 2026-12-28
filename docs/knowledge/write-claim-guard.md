@@ -108,15 +108,15 @@ chat, Telegram, LiveKit). `_claim_guarded` wraps the lane stream (`write_claim_g
   that; want me to try again?"), and `WRITE_CLAIM_BLOCKED action=replaced lane= user= lang= kinds= reason=no_receipt` is
   logged (kinds and counts only: the sentence is household text). `shadow` logs `action=shadow` and changes nothing.
 * **Units and streaming**: a reply is judged in units - a sentence, or (once a sentence has run `LEAD_TOKENS` = 12 words)
-  the part of it up to its next comma / semicolon / colon / dash. A claim verb must sit in the first 12 words of its unit. So
-  the stream can decide from those 12 words alone whether a unit can ever become a claim: it holds a unit until then (or until
+  the part of it up to its next comma / semicolon / colon / dash. A word that can claim must sit in the first 12 words of its unit
+  (`_may_claim`); then the whole unit is held and read to its end. So the stream can decide from those 12 words alone whether a unit can ever become a claim: it holds a unit until then (or until
   it ends), and releases everything after at once, in its original deltas. Because the units and the verb bound are functions
   of the text, never of the cut, the streamed output is byte-identical to `guard_text` of the whole reply at every cut
   (`tests/test_write_claim_guard.py`: every single cut, char-by-char, word-by-word, and a seeded random property test).
   The cost: a sentence's first words reach a text-chat listener up to ~12 words later (about 0.35 s at the brain's decode
   rate); the voice path's first speakable unit is not delayed at all (it waits for a sentence end or ~60 characters anyway -
-  simulated against `voice_tts._extract_first_unit`). Limit: a claim verb 13+ words into a unit with no comma / dash / full
-  stop before it is not seen - in either mode. Tool sentinels pass through untouched.
+  simulated against `voice_tts._extract_first_unit`). Limit: a claim verb 13+ words into a unit whose first 12 words
+  hold no claim word at all is not seen - in either mode. Tool sentinels pass through untouched.
 * **Turn binding**: `write_receipts.begin()` mints a turn id bound to the calling context (`contextvars`); `record` stamps each
   receipt with the turn of the context it runs in; a verdict counts only its own turn's receipts and unstamped ones. A panel
   turn and a chat turn overlapping for one user therefore cannot vouch for each other's in-process write. A brain TOOL write
@@ -266,12 +266,23 @@ removed.
   classifier takes from the person's words; the container is read from the reply. No verb skips a conjunct. "Forgotten" names the
   store (`forget`) only of its own first object and of a part that names none; a thing joined to it is read as after "removed", so
   "I've forgotten everything about <name> and the milk" needs a list removal too. Where no part is marked as memory ("I've forgotten
-  that and the milk") the bare part is memory on a forget order and a list item without one. A joined verb ("and deleted",
-  "and also deleted", "and I've deleted") is read to the end of the clause. "I've forgotten the details
+  that and the milk") the bare part is memory on a forget order and a list item without one. Another verb ("and deleted", "and also
+  deleted", "and I've deleted") is another statement, see the next point; the kinds one statement removes stand beside the other's
+  bare things. "I've forgotten the details
   about <name>" with no order is Zoe failing to recall. A
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
+* **One splitter, one reader.** A unit is split ONCE into statements (`_parts`) and each is judged by the same reader (`_read_part`),
+  completed or promised, for every kind. Behind "and" / "plus" / "&" / a comma, words open a statement when they have a subject or
+  a predicate of their own (`_opens`); without a subject they go on with the one in front ("I've added X and also deleted Y" is read as "I've
+  added X", "I've also deleted Y"); without a verb they are more of the verb in front ("and the eggs"). The subject also goes on
+  behind ";", a dash, "but", "then", "while" (`carrying_joiners`), behind an aside ("..., as you asked, and ..."), and over the cut a
+  long sentence is judged in (`carry_over`); never over a full stop. What does not go on: somebody else's act ("and you deleted",
+  "and Robin deleted"), what the person is told to do ("I'll remind you to buy X and delete Y", unless a forget was ordered), and a
+  promise the person has to act for first ("tell me the day and I'll add it": `request_verbs`). "Added milk", naming no store, takes
+  the one of its neighbour: any store from one that claims nothing ("I've opened your list and added milk"), only the list from one that does.
+  `tests/test_write_claim_joined_statements.py` holds the cross product of claim kinds and joins.
 * **One evidence table** (`write_receipts.BACKED_BY`): claim kind -> the receipt kinds that back it, read by every lookup. Each kind
   stands on itself; calendar / reminder and note / memory are one act under two names. "I've removed everything I had noted about
   <name>" stands on a `forget` only. A removal that names no target after a forget order ("forget the milk" -> "I've removed it") is

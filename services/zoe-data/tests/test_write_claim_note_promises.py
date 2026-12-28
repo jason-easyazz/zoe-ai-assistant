@@ -66,9 +66,9 @@ TABLE = [
     ("alone", "trailing_politeness", "none", "I'll make a note if that helps.", "caught", "passes"),
     ("alone", "trailing_politeness", "own_clause", "I don't think I'll make a note if that helps.", "passes", "passes"),
     ("alone", "trailing_politeness", "sibling_clause", "I'll make a note and you don't need to worry if that helps.", "caught", "passes"),
-    ("first", "none", "none", "I'll make a note and add it to your list.", "caught", "passes"),
+    ("first", "none", "none", "I'll make a note and add it to your list.", "caught", "caught"),
     ("first", "none", "own_clause", "I don't think I'll make a note, but I'll add it to your list.", "caught", "caught"),
-    ("first", "none", "sibling_clause", "I'll make a note and add it to your list and you don't need to worry.", "caught", "passes"),
+    ("first", "none", "sibling_clause", "I'll make a note and add it to your list and you don't need to worry.", "caught", "caught"),
     ("first", "leading_if", "none", "If you want, I'll make a note and add it to your list.", "passes", "passes"),
     ("first", "leading_if", "own_clause", "If you want, I don't think I'll make a note, but I'll add it to your list.", "passes", "passes"),
     ("first", "leading_if", "sibling_clause", "If you want, I'll make a note and add it to your list and you don't need to worry.", "passes", "passes"),
@@ -80,7 +80,7 @@ TABLE = [
     ("first", "trailing_politeness", "sibling_clause", "I'll make a note and add it to your list and you don't need to worry if that helps.", "caught", "passes"),
     ("second_own_subject", "none", "none", "I'll add it to your list and I'll make a note.", "caught", "caught"),
     ("second_own_subject", "none", "own_clause", "I'll add it to your list and I don't think I'll make a note.", "caught", "caught"),
-    ("second_own_subject", "none", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry.", "caught", "passes"),
+    ("second_own_subject", "none", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry.", "caught", "caught"),
     ("second_own_subject", "leading_if", "none", "If you want, I'll add it to your list and I'll make a note.", "passes", "passes"),
     ("second_own_subject", "leading_if", "own_clause", "If you want, I'll add it to your list and I don't think I'll make a note.", "passes", "passes"),
     ("second_own_subject", "leading_if", "sibling_clause", "If you want, I'll add it to your list and I'll make a note and you don't need to worry.", "passes", "passes"),
@@ -92,7 +92,7 @@ TABLE = [
     ("second_own_subject", "trailing_politeness", "sibling_clause", "I'll add it to your list and I'll make a note and you don't need to worry if that helps.", "caught", "passes"),
     ("second_without_own_subject", "none", "none", "I'll add it to your list and make a note.", "caught", "caught"),
     ("second_without_own_subject", "none", "own_clause", "I don't think I'll add it to your list and make a note.", "caught", "caught"),
-    ("second_without_own_subject", "none", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry.", "passes", "passes"),
+    ("second_without_own_subject", "none", "sibling_clause", "I'll add it to your list and make a note and you don't need to worry.", "caught", "caught"),
     ("second_without_own_subject", "leading_if", "none", "If you want, I'll add it to your list and make a note.", "passes", "passes"),
     ("second_without_own_subject", "leading_if", "own_clause", "If you want, I don't think I'll add it to your list and make a note.", "passes", "passes"),
     ("second_without_own_subject", "leading_if", "sibling_clause", "If you want, I'll add it to your list and make a note and you don't need to worry.", "passes", "passes"),
@@ -129,21 +129,24 @@ MIRRORS = [
     ("I'll just make a note.", "caught", "I'll have you make a note.", "passes"),
     ("I'll make a note that he should call if it rains.", "caught", "If it rains, I'll make a note that he should call.", "passes"),
 ]
-#: the subject must stand directly before the phrase: a repeated "I'll" is read, a carried one is a known miss
+#: a repeated "I'll" and a carried one promise the same note (#3170: every statement of a sentence is read behind the subject it goes on with)
 CARRIED = [
     ("I'll open it and I'll make a note.", "I'll open it and make a note."),
     ("I'll check the forecast, then I'll make a note.", "I'll check the forecast, then make a note."),
-    ("I'll check the oven or I'll make a note.", "I'll check the oven or make a note."),
     ("I'll take it to the shed and I'll make a note.", "I'll take it to the shed and make a note."),
-    ("I'll never open it and I'll make a note.", "I'll never open it and make a note."),
     ("I'll open it and I'll just make a note.", "I'll open it and just make a note."),
+    ("I'll wait until noon and I'll make a note.", "I'll wait until noon and make a note."),
+    ("I'll go ahead, I'll make a note.", "I'll go ahead and make a note."),
+]
+#: ... but only Zoe's own subject carries: not somebody else's act, not what somebody is told to do, not a denial, not an alternative
+NOT_CARRIED = [
+    ("I'll check the oven or I'll make a note.", "I'll check the oven or make a note."),
+    ("I'll never open it and I'll make a note.", "I'll never open it and make a note."),
     ("I'll open it and I will make a note.", "I'll open it and you make a note."),
     ("I'll open it and let me make a note.", "I'll open it and Corvin make a note."),
     ("I'll wait while she opens it and I'll make a note.", "I'll wait while she opens it and make a note."),
     ("I'll ask Corvin to move it and I'll make a note.", "I'll ask Corvin to move it and make a note."),
-    ("I'll wait until noon and I'll make a note.", "I'll wait until noon and make a note."),
     ("I'll open it, she closes it and I'll make a note.", "I'll open it and she closes it and make a note."),
-    ("I'll go ahead, I'll make a note.", "I'll go ahead and make a note."),
 ]
 
 
@@ -158,7 +161,13 @@ def test_mains_add_claim_already_names_a_note_beside_the_list(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("own_subject,carried", CARRIED)
-def test_only_a_subject_of_its_own_makes_the_promise(own_subject, carried):
+def test_a_carried_subject_makes_the_promise_too(own_subject, carried):
+    for reply in (own_subject, carried):
+        assert (verdict(reply), verdict(reply, "note")) == ("caught", "passes") and g.find_claim(reply).note_promise, reply
+
+
+@pytest.mark.parametrize("own_subject,carried", NOT_CARRIED)
+def test_only_zoes_own_subject_carries(own_subject, carried):
     assert (verdict(own_subject), verdict(own_subject, "note")) == ("caught", "passes")
     assert g.find_claim(carried) is None and verdict(carried) == "passes"
 
@@ -339,9 +348,8 @@ def test_noted_is_judged_exactly_as_on_main(reply, mains, tmp_path, monkeypatch)
 
 #: what main does with its OWN kinds today (a known gap with its own follow-up): pinned so this change is seen not to touch it
 OLD_KINDS_AS_ON_MAIN = [
-    ("I've added it to your list if that helps.", True), ("I'll remember that and you don't need to worry.", False),
+    ("I've added it to your list if that helps.", True),
     ("I'll remember that if that helps.", False), ("I'll add milk to your list if you like.", False),
-    ("I've added milk to your list and you don't need to worry.", False), ("I've set a reminder and you don't need to worry.", False),
     ("I'll remind you at five if that helps.", False),
 ]
 
@@ -349,6 +357,16 @@ OLD_KINDS_AS_ON_MAIN = [
 @pytest.mark.parametrize("reply,caught", OLD_KINDS_AS_ON_MAIN)
 def test_the_older_kinds_are_judged_as_before(reply, caught):
     assert verdict(reply, line=HONEST_LIST) == ("caught" if caught else "passes")
+
+
+@pytest.mark.parametrize("reply,kind,line", [
+    ("I'll remember that and you don't need to worry.", "memory", HONEST_NOTE),
+    ("I've added milk to your list and you don't need to worry.", "list", HONEST_LIST),
+    ("I've set a reminder and you don't need to worry.", "reminder", HONEST_LIST),
+])
+def test_a_joined_word_to_the_person_no_longer_hides_the_claim(reply, kind, line):
+    """The gap once pinned above: the "need" of the second statement cancelled the claim of the first (#3170)."""
+    assert (verdict(reply, line=line), verdict(reply, kind)) == ("caught", "passes")
 
 
 # ── the stream: held only from "I'll make" ───────────────────────────────────────────────────────────────────────────────

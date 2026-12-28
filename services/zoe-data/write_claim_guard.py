@@ -17,13 +17,17 @@ with no row simply claims nothing. Questions, offers ("want me to add it?"), ref
 ("I'll add it") are never claims.
 
 Units: a reply is judged in UNITS - a sentence, or (once a sentence has run ``LEAD_TOKENS`` words) the part of it up to its next
-comma / semicolon / colon / dash. A claim verb must sit within the first ``LEAD_TOKENS`` words of its unit, so streaming can
-decide, from the first ``LEAD_TOKENS`` words alone, whether a unit can EVER become a claim: it holds a unit back until then (or
+comma / semicolon / colon / dash. A word that can claim must sit within the first ``LEAD_TOKENS`` words of its unit (``_may_claim``;
+then ALL of the unit is held and read), so streaming can decide, from the first ``LEAD_TOKENS`` words alone, whether a unit can EVER become a claim: it holds a unit back until then (or
 until the unit ends) and releases everything else at once. That bound is what makes streaming and one-shot output identical at
 every delta cut - however the text is cut, the same units are judged on the same words. A claim verb counts in the active
 ("I've added …") and the completed passive ("… was added", "… has been added"); "is scheduled for Friday" describes the calendar
 and is not a claim (only "is added" is, ``state_claim`` in the lexicon). Flag ``ZOE_WRITE_CLAIM_GUARD`` = ``enforce`` (default) | ``shadow`` (log only) |
 ``off``. The replay harness (``replay_isolation``) is never guarded - its writes are deliberately not committed.
+
+Statements: a unit is split ONCE (``_parts``) into statements, each with at most one claim verb behind the subject it has or goes on
+with, and ONE reader (``_read_part``) judges each of them, completed or promised, for every kind. "I've added X and also deleted Y"
+is read exactly like "I've added X." and "I've also deleted Y.": no claim is looked for by its place beside another one.
 
 In-progress claims (live 2026-11-04: typed "add balloons, blue streamers and goldfish crackers to the shopping list" was answered
 "Adding balloons, blue streamers, and goldfish crackers to your shopping list now." and nothing was written): "Adding X to your
@@ -77,6 +81,7 @@ def mode() -> str:
 # ── text folding / tokenising ──────────────────────────────────────────────────────────────────────────────────────────
 
 def _fold(text: str) -> str:
+    text = (text or "").replace("&", " and ")
     if text.isascii():          # the common case on the hot path: NFKC / NFD / accent-stripping are the identity on ASCII
         return text.casefold()
     s =unicodedata.normalize("NFKC", text or "").replace("’", "'").replace("‘", "'").casefold()
@@ -188,6 +193,12 @@ class _Lang:
     change_blockers: tuple = ()               # "changed my mind": a change verb with one of these is no change of a stored thing
     coordinators: frozenset = frozenset()     # "and": joins two claimed objects
     determiners: frozenset = frozenset()
+    carrying_joiners: tuple = ()              # "but" / "then": the clause behind one goes on with the subject before it ("..., but deleted ...")
+    request_verbs: frozenset = frozenset()    # "SAY it again and I'll ...": the person is asked to act first
+    adding_verbs: frozenset = frozenset()     # "added milk" goes on whatever list is spoken of; "SET it aside", "MADE sure" do not
+    perfect_auxiliaries: frozenset = frozenset()     # what a joined participle shares ("I HAVEN'T added X and deleted Y"; not "I couldn't find X and deleted Y")
+    affirming_negations: tuple = ()           # "NOT ONLY added X but ...": no denial
+    reporting_verbs: frozenset = frozenset()  # "I THINK Robin looked and added it": what follows is not Zoe's own act
     home_request_tail: frozenset = frozenset()   # what may follow open / close / lock when the request names no thing ("close it please")
     # Phrases that hold a target word but name something this guard does not own ("your people list" is the contacts, not a
     # list): taken out of the clause before its kinds are named (live 2026-12-06: a saved contact was answered "didn't manage").
@@ -327,6 +338,8 @@ def _langs() -> tuple:
                         if not str(k).startswith("_")},
             forget_turn_only_targets=frozenset(str(k) for k in (lex.get("forget_turn_only_targets") or [])),
             change_blockers=phrases("change_blockers"), coordinators=words("coordinators"), determiners=words("determiners"),
+            carrying_joiners=tuple(tuple(p.split()) for p in phrases("carrying_joiners")), reporting_verbs=words("reporting_verbs"), request_verbs=words("request_verbs"),
+            adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
             home_request_tail=words("home_request_tail"),
             compound_other_targets=phrases("compound_other_targets"),
             concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
@@ -461,10 +474,14 @@ def _truth(value) -> bool:
     return bool(value()) if callable(value) else bool(value)
 
 
-def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
-               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False) -> Optional[Claim]:
-    """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
-    kinds of ALL of them, so a receipt for one cannot vouch for another.
+def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True, forget_turn: bool = False,
+               calendar_turn: bool = False, home_turn: bool = False, carried: Optional[dict] = None) -> Optional[Claim]:
+    """The write this sentence CLAIMS to have made, or None. Pure. The unit is split ONCE into statements (``_parts``) and one
+    reader (``_read_part``) judges each of them on its own: the Claim names the kinds of ALL of them, so a receipt for one cannot
+    vouch for another, and no statement is found (or missed) because of the one beside it.
+
+    ``carried``: what the unit before this one, in the SAME sentence, was about (``carry_over``): "I'll add ... at nine, | and
+    also delete ...".
 
     ``implied_kind``: this turn is a write the fast path DEFERRED to the brain (``write_receipts.take_deferred_write``), so the
     request already named its target - an in-progress claim with no target noun of its own ("Adding those now.") claims THAT kind.
@@ -481,171 +498,25 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             return None
     if not tokenize(text):
         return None
-    unit_padded = " " + " ".join(tokenize(text)) + " "
+    if not _may_claim(tokenize(text)):
+        return None                 # the stream has let this unit go already
     for lang in _langs():
-        assured = any(_has_phrase(unit_padded, w) for w in lang.assurance_words)
-        # Blockers (negation, irrealis, future) and target nouns are judged in the CLAUSE of the claim verb only: "I've added
-        # milk to your list, but I'm not sure about eggs" and "… as you wanted" still claim the milk (review, #2004). Within the
-        # clause a blocker counts by where it stands (``_blocked_at``).
-        found: list = []            # (kinds, in_progress) for each claiming clause
-        conditional = any(t in lang.conditionals for t in tokenize(text))
-        # A standing promise needs the WHOLE unit free of what makes it a plan: a deferral ("later", "as soon as you say") or a
-        # leading temporal clause ("After I've added milk, I'll set a reminder").
-        unit_toks = tokenize(text)
-        while unit_toks and unit_toks[0] in lang.discourse:
-            unit_toks = unit_toks[1:]
+        ctx = _unit(text, lang, (carried or {}).get(lang.code), standing=standing, implied_kind=implied_kind,
+                    forget_turn=forget_turn, calendar_turn=calendar_turn, home_turn=home_turn)
         noted = _note_promise(text, lang)
-        if noted:
-            # "I'll make a note", read apart from the loop below, which it does not touch, and on EVERY turn (``standing`` or not:
-            # after "what notes have I got?" it still promises one)
-            found.append((("note",), True))
-        standing_unit = bool(standing and lang.standing_promises
-                             and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
-                             and not (unit_toks and unit_toks[0] in lang.temporal_firsts))
-        prev_claimed = False        # did the clause just before this one claim a write?
-        clauses = _clauses(text, lang)
-        breaks = _breaks(text) if lang.claim_deferrals else frozenset()
-        for n, (offset, toks, temporal_tail, head) in enumerate(clauses):
-            after = clauses[n + 1][1] if n + 1 < len(clauses) else []
-            if head and prev_claimed:
-                # A temporal tail that FOLLOWS a claim ("… after I've scheduled the physio") reports a second, completed write: its
-                # leading temporal word only orders the two, so it is not a blocker here and the tail's claim needs its own receipt.
-                # After a promise or denial the word stays ("I'll tell you after I've added it" is no claim).
-                toks, offset = toks[head:], offset + head
-            prev_claimed = False
-            padded = " " + " ".join(toks) + " "
-            spots = _blocker_spots(toks, lang)
-            phrase_at, phrase_kind = _phrase_claim(toks, offset, lang)
-            if phrase_kind is not None and _blocked_at(toks, phrase_at, spots, lang):
-                phrase_kind = None
-            if phrase_kind == "any" and (any(_has_phrase(unit_padded, o) for o in lang.other_targets)
-                                         or any(w in _ACTION_DEVICE_WORDS for w in tokenize(text))):
-                phrase_kind = None      # "Consider it done - the lights are off.": a callable action with no tracked receipt, not a write claim
-            if phrase_kind is not None:
-                # "…, got that noted." / "Consider it forgotten.": a whole phrase that says the write is done.
-                found.append(((() if phrase_kind == "any" else (phrase_kind,)), _deferred(toks, phrase_at, offset, breaks, after, lang)))
-                prev_claimed = True
-                if phrase_kind != "any":
-                    continue
-                # a GENERIC phrase ("got that noted") adds no kind of its own: the clause's specific claim ("I've added milk to your
-                # list, got that noted") still needs ITS receipt, so the verb scan below runs too instead of being skipped
-            for i, tok in enumerate(toks):
-                if offset + i >= LEAD_TOKENS:
-                    break               # streaming cannot see past here before it must release the unit (module docstring)
-                promise = (lang.promise_verbs or {}).get(tok)
-                spec = lang.verbs.get(tok)
-                if promise is None and spec is None:
-                    continue
-                blocked = _blocked_at(toks, i, spots, lang)
-                # "I will add that to your list right now": the future word that blocks every other claim is the promise's own
-                # auxiliary, so such a clause may still hold a PROMISE claim (and only that).
-                promise_only = bool(blocked) and blocked <= lang.promise_blockers
-                if (blocked and not promise_only) or _negates_object(toks, i, lang):
-                    continue
-                if promise is not None and not conditional:
-                    p_kind, p_needs, p_action, p_particles, p_unless = promise
-                    now_ = _promised_now(toks, i, padded, lang)
-                    sure = bool(assured and _assured_now(toks, i, padded, lang, implied_kind))
-                    # A STANDING promise ("I'll remind you to call the plumber at 2:30"): no immediacy word, but nothing that
-                    # defers it ("later", a trailing "once you confirm") either. Never with an "if" anywhere in the unit.
-                    standing_ = bool(standing_unit and not now_ and not sure and not temporal_tail
-                                     and _promise_led(toks, i, lang))
-                    if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
-                            and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
-                            and not (tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang)) \
-                            and not (p_action in ("change", "update") and _changes_no_stored_thing(toks, i, lang)) \
-                            and not (tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang)) \
-                            and _own_object(p_kind, padded, lang) is not False:
-                        # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
-                        # the unit ("I'll add it now if you like" is an offer).
-                        # A verb that names its OWN kind (remind / remember / forget) keeps it: the nouns of its CONTENT ("I'll remind you to
-                        # add milk to your shopping list at 3pm", "I'll remember your appointment is on Friday") do not turn the
-                        # promise into a list / calendar write that needs a different receipt.
-                        removal = p_action == "remove" or p_kind == "forget"
-                        kinds = _removal_kinds(toks, i, lang, breaks=frozenset(b - offset for b in breaks),
-                                               forget_turn=forget_turn) if removal else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
-                            else _named_kinds(padded, lang, tok)
-                        gone = None if removal or p_kind != "any" else next(       # "I'll add milk to your list and delete ..."
-                            (k for k in range(i + 1, len(toks) - 1) if toks[k] in lang.coordinators
-                             and ((lang.promise_verbs or {}).get(toks[k + 1]) or ("", "", ""))[2] == "remove"), None)
-                        if gone is not None:
-                            found.append((_action_kinds(_named_kinds(" " + " ".join(toks[:gone]) + " ", lang, tok), p_action, lang), True))
-                            kinds, removal = _removal_kinds(toks, gone + 1, lang, breaks=frozenset(b - offset for b in breaks),
-                                                            forget_turn=forget_turn), True
-                            if not kinds:
-                                prev_claimed = True
-                                break
-                        if not kinds:
-                            if any(_has_phrase(padded, o) for o in lang.other_targets):
-                                continue
-                            if p_kind != "any" and not p_needs:
-                                kinds = (p_kind,)       # the verb names its own kind ("I'll remind you", "I'll forget that")
-                            elif implied_kind:
-                                kinds = _action_kinds((implied_kind,), p_action, lang)
-                            elif p_needs:
-                                continue
-                            else:
-                                kinds = ()
-                        found.append((kinds if removal else _action_kinds(kinds, p_action, lang), True))
-                        prev_claimed = True
-                        break
-                if spec is None or promise_only:
-                    continue
-                verb_kind, needs_target, state_claim, progressive, action, parts, unless_next = spec
-                removal = action == "remove" or verb_kind == "forget"
-                pre = toks[max(0, i - 4):i]
-                aux = "" if progressive else _passive_aux(pre, lang)       # "I was adding …" is no passive
-                passive = aux in lang.passive_done or aux in lang.passive_past or (state_claim and aux in lang.passive_state)
-                if temporal_tail and aux in lang.passive_state:
-                    continue            # "Milk is added once you tap Done": a pending form described, not a write reported
-                if not passive and any(p in lang.second_person for p in pre):
-                    continue            # "you added it" - the user did it ("The milk you mentioned has been added": you is not the writer)
-                extra = lang.progressive_subjects if progressive else frozenset()
-                aux_ok = lang.progressive_aux if progressive else frozenset()
-                active = (all(p in lang.hold_words or p in lang.modifiers or p in extra for p in pre)
-                          or _subject_then_modifiers(toks, i, lang, extra, aux_ok))
-                if not (active or passive):
-                    continue
-                if not _particle_after(toks, i, parts) and not (verb_kind == "forget" and _truth(forget_turn)):
-                    continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
-                if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
-                    continue            # "I've moved on to the next bit" is no calendar move
-                if action in ("change", "update") and _changes_no_stored_thing(toks, i, lang):
-                    continue            # "I've changed my mind about that reminder" changes no reminder
-                if tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang):
-                    continue            # "I've moved to the next topic." names nothing of the calendar's
-                if tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang):
-                    continue            # "I've closed that chapter." names nothing of the house's
-                own = _own_object(verb_kind, padded, lang)
-                if own is False:
-                    continue            # "I turned it over in my mind" / "switched on to the idea": no device object, no switch claim
-                cued = any(_has_phrase(padded, c) for c in lang.implied_cues)
-                if progressive and not cued and not _has_subject_before(toks, i, lang, extra, aux_ok):
-                    # A bare "Adding milk to your shopping list by tapping +" / "Setting a timer helps you focus" is an instruction or a
-                    # description; only "now" / "for you" (or a first-person subject: "I'm adding") makes it Zoe's own write.
-                    continue
-                kinds = _removal_kinds(toks, i, lang, breaks=frozenset(b - offset for b in breaks), passive=not active,
-                                       forget_turn=forget_turn) if removal else (verb_kind,) if own else _named_kinds(padded, lang, tok)
-                # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
-                implied = bool(progressive and implied_kind and cued)
-                if not pre and not _completion_ellipsis(toks[i + 1:], bool(set(kinds) - {UNTARGETED}) or implied, lang):
-                    continue
-                if not kinds:
-                    if any(_has_phrase(padded, o) for o in lang.other_targets):
-                        continue
-                    if implied:
-                        kinds = _action_kinds((implied_kind,), action, lang) if removal else (implied_kind,)
-                    elif needs_target:
-                        continue
-                    elif not active and aux not in lang.passive_done and verb_kind != "any":
-                        continue        # "The restaurant was booked solid": a past passive with no target noun claims no write
-                    else:
-                        kinds = () if verb_kind == "any" else (verb_kind,)
-                found.append((kinds if removal else _coordinated_action_kinds(
-                    kinds, tok, action, toks, lang, forget_turn=forget_turn),
-                              progressive or _deferred(toks, i, offset, breaks, after, lang)))
-                prev_claimed = True
-                break                   # one claim per clause: its target nouns are already all in ``kinds``
+        found: list = [(("note",), True)] if noted else []      # (kinds, in_progress) of each claim ("I'll make a note": on EVERY turn)
+        read: list = []
+        for n in range(len(ctx.parts)):
+            read.append(_read_part(ctx, n, bool(read and read[-1])))
+        removed = [frozenset(k for kinds, _ in r for k in kinds if k == "forget" or k.endswith("_removed")) for r in read]
+        if sum(1 for r in removed if r) and sum(1 for p in ctx.parts if p.removal) > 1:
+            # the removals of one sentence are ``beside`` each other: what a bare thing is ("the milk") depends on them, on either side
+            for n, p in enumerate(ctx.parts):
+                if p.removal:
+                    read[n] = _read_part(ctx, n, bool(n and read[n - 1]),
+                                         beside=frozenset().union(*(r for m, r in enumerate(removed) if m != n)))
+        noted = noted or any(kinds is _NOTE_KINDS for r in read for kinds, _ in r)
+        found += [c for r in read for c in r]
         if found:
             specific = {k for kinds, _ in found for k in kinds}
             ordered = tuple(k for k in lang.targets if k in specific) + tuple(sorted(specific - set(lang.targets)))
@@ -657,10 +528,232 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
     return None
 
 
+@dataclass(frozen=True)
+class _Unit:
+    """One unit of a reply and what is true of ALL of it, for ``_read_part``."""
+    lang: "_Lang"
+    parts: list
+    padded: str
+    breaks: frozenset
+    assured: bool
+    standing: bool
+    implied_kind: Optional[str]
+    forget_turn: object
+    calendar_turn: bool
+    home_turn: bool
+
+
+def _unit(text: str, lang: "_Lang", carried, *, standing, **turn) -> _Unit:
+    toks = tokenize(text)
+    padded = " " + " ".join(toks) + " "
+    while toks and toks[0] in lang.discourse:
+        toks = toks[1:]
+    return _Unit(lang=lang, parts=_parts(text, lang, carried, turn["forget_turn"])[0], padded=padded, breaks=_breaks(text),
+                 assured=any(_has_phrase(padded, w) for w in lang.assurance_words),
+                 # a leading temporal clause makes the whole unit a plan ("After I've added milk, I'll set a reminder")
+                 standing=bool(standing and lang.standing_promises and not (toks and toks[0] in lang.temporal_firsts)), **turn)
+
+
+def _put_off(ctx: _Unit, n: int) -> bool:
+    """A deferral word ("later", "as soon as you say") puts off the statement it stands in - or, standing in one that claims nothing
+    ("just say so later"), every promise of the unit."""
+    words = ctx.padded.split()
+    for d in ctx.lang.promise_deferrals:
+        want = d.split()
+        for k in range(len(words) - len(want) + 1):
+            if words[k:k + len(want)] == want:
+                own = max((m for m, p in enumerate(ctx.parts) if p.start <= k), default=0)
+                if own == n or not ctx.parts[own].verb:
+                    return True
+    return False
+
+
+def _conditional(ctx: _Unit, n: int) -> bool:
+    """An "if" in the unit makes its promises an offer ("I'll add it now if you like") - but "... AND if you like I'll ..." opens
+    what follows and says nothing of the promise in front of it."""
+    return ctx.parts[n].offered or any(p.opens_condition <= n if p.opens_condition is not None else bool(set(p.toks) & ctx.lang.conditionals)
+               for p in ctx.parts)
+
+
+def _instructs(p: "_Part", lang: "_Lang") -> bool:
+    """A step for the person: a base-form verb with no subject ("preheat the oven, ADD the milk")."""
+    return not p.verb and not set(p.toks) & (lang.subjects | lang.second_person) and any(
+        t in (lang.promise_verbs or {}) and t not in lang.verbs and not (k and p.toks[k - 1] in lang.determiners) for k, t in enumerate(p.toks))
+
+
+def _neighbour_kinds(ctx: _Unit, n: int, verb: str) -> tuple:
+    """The store of a statement that names none ("added milk") from the one it is joined to: whatever a statement that claims
+    nothing names ("I've opened your shopping list AND added milk"), but only the LIST of one that claims something of its own
+    ("added milk AND removed the eggs from your list"): a bare thing goes on a list, never into the calendar. Only for ``adding_verbs``: "... and MADE sure it's right" stores nothing."""
+    out: list = []
+    for m in (n - 1, n + 1):
+        if 0 <= m < len(ctx.parts) and ctx.parts[max(m, n)].joined:
+            p = ctx.parts[m]
+            named = _named_kinds(" " + " ".join(p.toks) + " ", ctx.lang, verb)
+            out += [k for k in named if (k == "list" or not p.verb) and k not in out]
+    return tuple(out)
+
+
+def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = frozenset()) -> list:
+    """THE reader of one statement: ``[(receipt kinds, in_progress), ...]``, [] when it claims nothing. It sees the statement's own
+    words behind the subject it goes on with (``_parts``), for every kind, completed or promised. ``prev_claimed`` only tells a
+    trailing "after I've scheduled the physio" that it reports a second write. Blockers (negation, irrealis, future) and target nouns are judged in the statement
+    of the claim verb only, a blocker by where it stands (``_blocked_at``)."""
+    lang, part = ctx.lang, ctx.parts[n]
+    implied_kind, forget_turn, breaks = ctx.implied_kind, ctx.forget_turn, ctx.breaks if ctx.lang.claim_deferrals else frozenset()
+    offset, toks, temporal_tail, after = part.offset, part.toks, part.temporal_tail, part.after
+    found: list = []
+    if part.head and prev_claimed:
+        # A temporal tail that FOLLOWS a claim ("… after I've scheduled the physio") reports a second, completed write: its
+        # leading temporal word only orders the two, so it is not a blocker here and the tail's claim needs its own receipt.
+        # After a promise or denial the word stays ("I'll tell you after I've added it" is no claim).
+        toks, offset = toks[part.head:], offset + part.head
+    padded = " " + " ".join(toks) + " "
+    spots = _blocker_spots(toks, lang)
+    local = frozenset(b - offset for b in breaks if b >= part.start)
+    phrase_at, phrase_kind = _phrase_claim(toks, lang)
+    if phrase_kind is not None and _blocked_at(toks, phrase_at, spots, lang):
+        phrase_kind = None
+    if phrase_kind == "any" and (any(_has_phrase(ctx.padded, o) for o in lang.other_targets)
+                                 or any(w in _ACTION_DEVICE_WORDS for w in ctx.padded.split())):
+        phrase_kind = None      # "Consider it done - the lights are off.": a callable action with no tracked receipt, not a write claim
+    if phrase_kind is not None:
+        # "…, got that noted." / "Consider it forgotten.": a whole phrase that says the write is done.
+        found.append(((() if phrase_kind == "any" else (phrase_kind,)), _deferred(toks, phrase_at, offset, breaks, after, lang)))
+        if phrase_kind != "any":
+            return found
+        # a GENERIC phrase ("got that noted") adds no kind of its own: the clause's specific claim ("I've added milk to your
+        # list, got that noted") still needs ITS receipt, so the verb scan below runs too instead of being skipped
+    if part.joined and not temporal_tail and not _conditional(ctx, n) and not _put_off(ctx, n) and _joined_note(toks, part.lead, lang):
+        found.append((_NOTE_KINDS, True))
+        return found
+    for i, tok in enumerate(toks):
+        promise = (lang.promise_verbs or {}).get(tok)
+        spec = lang.verbs.get(tok)
+        if promise is None and spec is None:
+            continue
+        blocked = _blocked_at(toks, i, spots, lang)
+        # "I will add that to your list right now": the future word that blocks every other claim is the promise's own
+        # auxiliary, so such a clause may still hold a PROMISE claim (and only that).
+        promise_only = bool(blocked) and blocked <= lang.promise_blockers
+        if (blocked and not promise_only) or _negates_object(toks, i, lang):
+            continue
+        if promise is not None and not _conditional(ctx, n):
+            p_kind, p_needs, p_action, p_particles, p_unless = promise
+            now_ = _promised_now(toks, i, padded, lang)
+            sure = bool(ctx.assured and _assured_now(toks, i, padded, lang, implied_kind))
+            # A STANDING promise ("I'll remind you to call the plumber at 2:30"): no immediacy word, but nothing that
+            # defers it ("later", a trailing "once you confirm") either. Never with an "if" anywhere in the unit.
+            standing_ = bool(ctx.standing and not now_ and not sure and not temporal_tail and not _put_off(ctx, n)
+                             and _promise_led(toks, i, lang))
+            if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
+                    and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
+                    and not (tok in lang.when_verbs and not ctx.calendar_turn and not _names_when(toks, padded, lang)) \
+                    and not (p_action in ("change", "update") and _changes_no_stored_thing(toks, i, lang)) \
+                    and not (tok in lang.concrete_verbs and not ctx.home_turn and not _names_house_thing(padded, lang)) \
+                    and _own_object(p_kind, padded, lang) is not False:
+                # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
+                # the unit ("I'll add it now if you like" is an offer).
+                # A verb that names its OWN kind (remind / remember / forget) keeps it: the nouns of its CONTENT ("I'll remind you to
+                # add milk to your shopping list at 3pm", "I'll remember your appointment is on Friday") do not turn the
+                # promise into a list / calendar write that needs a different receipt.
+                removal = p_action == "remove" or p_kind == "forget"
+                kinds = _removal_kinds(toks, i, lang, breaks=local, forget_turn=forget_turn, beside=beside) if removal \
+                    else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
+                    else _named_kinds(padded, lang, tok)
+                if not kinds:
+                    if any(_has_phrase(padded, o) for o in lang.other_targets):
+                        continue
+                    near = _neighbour_kinds(ctx, n, tok) if tok in lang.adding_verbs else ()
+                    if near:
+                        kinds = near
+                    elif p_kind != "any" and not p_needs:
+                        kinds = (p_kind,)       # the verb names its own kind ("I'll remind you", "I'll forget that")
+                    elif implied_kind:
+                        kinds = _action_kinds((implied_kind,), p_action, lang)
+                    elif p_needs:
+                        continue
+                    else:
+                        kinds = ()
+                found.append((kinds if removal else _action_kinds(kinds, p_action, lang), True))
+                break
+        if spec is None or promise_only:
+            continue
+        verb_kind, needs_target, state_claim, progressive, action, parts, unless_next = spec
+        removal = action == "remove" or verb_kind == "forget"
+        pre = toks[max(0, i - 4):i]
+        if tok in (lang.promise_verbs or {}) and not part.joined and not set(toks[:i]) & lang.subjects and any(
+                _instructs(p, lang) for p in ctx.parts[:n]):
+            continue            # "Add the milk, then SET a timer for ten minutes": a step of the recipe, in a word that is its own base form
+        aux = "" if progressive else _passive_aux(pre, lang)       # "I was adding …" is no passive
+        passive = aux in lang.passive_done or aux in lang.passive_past or (state_claim and aux in lang.passive_state)
+        if temporal_tail and aux in lang.passive_state:
+            continue            # "Milk is added once you tap Done": a pending form described, not a write reported
+        if not passive and any(p in lang.second_person for p in pre):
+            continue            # "you added it" - the user did it ("The milk you mentioned has been added": you is not the writer)
+        extra = lang.progressive_subjects if progressive else frozenset()
+        aux_ok = lang.progressive_aux if progressive else frozenset()
+        active = (all(p in lang.hold_words or p in lang.modifiers or p in extra for p in pre)
+                  or _subject_then_modifiers(toks, i, lang, extra, aux_ok))
+        if not (active or passive):
+            continue
+        if not _particle_after(toks, i, parts) and not (verb_kind == "forget" and _truth(forget_turn)):
+            continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
+        if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
+            continue            # "I've moved on to the next bit" is no calendar move
+        if action in ("change", "update") and _changes_no_stored_thing(toks, i, lang):
+            continue            # "I've changed my mind about that reminder" changes no reminder
+        if tok in lang.when_verbs and not ctx.calendar_turn and not _names_when(toks, padded, lang):
+            continue            # "I've moved to the next topic." names nothing of the calendar's
+        if tok in lang.concrete_verbs and not ctx.home_turn and not _names_house_thing(padded, lang):
+            continue            # "I've closed that chapter." names nothing of the house's
+        own = _own_object(verb_kind, padded, lang)
+        if own is False:
+            continue            # "I turned it over in my mind" / "switched on to the idea": no device object, no switch claim
+        cued = any(_has_phrase(padded, c) for c in lang.implied_cues)
+        if progressive and not cued and not _has_subject_before(toks, i, lang, extra, aux_ok):
+            # A bare "Adding milk to your shopping list by tapping +" / "Setting a timer helps you focus" is an instruction or a
+            # description; only "now" / "for you" (or a first-person subject: "I'm adding") makes it Zoe's own write.
+            continue
+        kinds = _removal_kinds(toks, i, lang, breaks=local, passive=not active, forget_turn=forget_turn, beside=beside) if removal \
+            else (verb_kind,) if own else _named_kinds(padded, lang, tok)
+        # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
+        implied = bool(progressive and implied_kind and cued)
+        if not pre and not part.joined and not _completion_ellipsis(toks[i + 1:], bool(set(kinds) - {UNTARGETED}) or implied, lang):
+            continue
+        if not kinds:
+            if any(_has_phrase(padded, o) for o in lang.other_targets):
+                continue
+            near = _neighbour_kinds(ctx, n, tok) if tok in lang.adding_verbs else ()
+            if near:
+                kinds = near
+            elif implied:
+                kinds = _action_kinds((implied_kind,), action, lang) if removal else (implied_kind,)
+            elif needs_target:
+                continue
+            elif not active and aux not in lang.passive_done and verb_kind != "any":
+                continue        # "The restaurant was booked solid": a past passive with no target noun claims no write
+            else:
+                kinds = () if verb_kind == "any" else (verb_kind,)
+        found.append((kinds if removal else _action_kinds(kinds, action, lang),
+                      progressive or _deferred(toks, i, offset, breaks, after, lang)))
+        break                   # a statement has ONE verb of its own (``_parts``); any other here is in a relative or content clause
+    return found
+
+
+#: the kinds of a joined note promise (compared by identity: only it makes ``Claim.note_promise``)
+_NOTE_KINDS = tuple(["note"])
+
+
+def _joined_note(toks: list, lead: int, lang: "_Lang") -> bool:
+    """"I'll add it AND MAKE A NOTE": the note promise of a statement that goes on with the subject before it, by the one note rule."""
+    return bool(lead and lang.note_promise and _note_promise(" ".join(toks), lang))
+
+
 def _breaks(text: str) -> frozenset:
     """The word indexes that stand straight after a comma, semicolon, colon or dash."""
     out, i = set(), 0
-    for part in re.split(r"[,;:\u2014\u2013]", text)[:-1]:
+    for part in re.split(r"[,;:\u2014\u2013]|(?<=\s)-{1,2}(?=\s)", text)[:-1]:
         i += len(tokenize(part))
         out.add(i)
     return frozenset(out)
@@ -723,35 +816,29 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
     other's receipt cannot vouch for it. When no conjunct claims anything of Zoe's, a bare one claims nothing either, unless a forget
     was ordered. No verb skips a conjunct. "Forgotten" only names the store of what it takes itself and of what names none
     (``own``: "I've forgotten that reminder"); a thing joined to it is read as after "removed" ("everything about Quillon and
-    the milk" needs a list removal too). A joined verb is read with ALL that follows it (``_joined_kinds``), and the removals on
-    either side of it are ``beside`` each other's bare things."""
+    the milk" needs a list removal too). Another verb is another statement (``_parts``); the
+    kinds the sentence's other statements remove are ``beside`` this one's bare things."""
     own = "forget" if (lang.verbs.get(toks[i]) or (lang.promise_verbs or {}).get(toks[i]) or ("",))[0] == "forget" else ""
     region = [(t, k) for k, t in enumerate(toks) if k > i]
     if passive:
         aux = next((k for k in range(i - 1, -1, -1) if toks[k] in lang.passive_done | lang.passive_past | lang.passive_state), i)
         aux -= bool(aux and toks[aux - 1] in lang.auxiliaries | {"have", "has"})
         region = [(t, k) for k, t in enumerate(toks) if k < aux] + region
-    parts, joins, starts = [[]], [""], [0]
+    parts, joins = [[]], [""]
     for t, k in region:
         if t in lang.coordinators or (k in breaks and parts[-1]):
             if parts[-1]:
                 parts.append([])
                 joins.append("")
-                starts.append(0)
             joins[-1] = "and" if t in lang.coordinators else (joins[-1] or ",")
             if t in lang.coordinators:
                 continue
-        starts[-1] = starts[-1] if parts[-1] else k
         parts[-1].append(t)
     copulas = lang.passive_state | lang.passive_past | lang.passive_done
-    read, joined, more = [], None, ()                      # [(kind, named by its container, determined)], another verb and its kinds
+    read = []                                              # [(kind, named by its container, determined)]
     for n, part in enumerate(parts):
         if not part:
             continue
-        if n:
-            joined = _joined_verb(toks, starts[n], lang)
-            if joined is not None:                         # "... and added eggs to it": that verb's own claim, to the end
-                break
         if n and (part[0] in lang.subjects | lang.progressive_subjects | lang.second_person | {*lang.blockers, *lang.promise_blockers}
                   or set(part) & copulas):
             break                                          # a new statement, or a contrast ("not the other one")
@@ -769,9 +856,6 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
     if own and read and read[0][0] not in (BARE, None, ""):
         read[0] = (own, *read[0][1:])                      # "I've forgotten that reminder": gone from memory, says the verb
     others = {k for k, *_ in read if k not in (BARE, None, "")} | beside
-    if joined is not None:
-        more = _joined_kinds(toks, joined, lang, breaks=breaks, forget_turn=forget_turn, beside=frozenset(others | {own} - {""}))
-        others |= {k for k in more if k == "forget" or k.endswith("_removed")}
     out: list = [own] if own else []
     for n, (kind, _contained, determined) in enumerate(read):
         if kind == BARE:
@@ -787,30 +871,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             kind = own or (UNTARGETED if ordered and not others else "")
         if kind and kind not in out:
             out.append(kind)
-    return tuple(out) + tuple(k for k in more if k not in out)
-
-
-def _joined_verb(toks: list, i: int, lang: "_Lang") -> Optional[int]:
-    """The index of the claim verb that opens the conjunct at ``toks[i]``: completed or promised right there ("... and deleted",
-    "... and delete"), or completed behind Zoe's own subject and modifiers ("and also deleted", "and I've deleted"); None: no such verb."""
-    if toks[i] in lang.verbs or toks[i] in (lang.promise_verbs or {}):
-        return i
-    lead = lang.subjects | lang.auxiliaries
-    k = i
-    while k < len(toks) and toks[k] not in lang.blockers and (toks[k] in lead or lang.is_modifier(toks[k], by_suffix=True)):
-        k += 1
-    return k if k < len(toks) and toks[k] in lang.verbs else None
-
-
-def _joined_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), forget_turn=False, beside=frozenset()) -> tuple:
-    """The kinds of the joined claim verb at ``toks[i]``, read with everything behind it."""
-    done, promise = lang.verbs.get(toks[i]), (lang.promise_verbs or {}).get(toks[i])
-    action = done[4] if done else promise[2]
-    if action == "remove" or (done or promise)[0] == "forget":
-        return _removal_kinds(toks, i, lang, breaks=breaks, forget_turn=forget_turn, beside=beside)
-    rest = toks[i:]
-    return _coordinated_action_kinds(_named_kinds(" " + " ".join(rest) + " ", lang, toks[i]), toks[i], action, rest, lang,
-                                     forget_turn=forget_turn)
+    return tuple(out)
 
 
 def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
@@ -927,35 +988,6 @@ def _deferred(toks: list, i: int, offset: int, breaks: frozenset, after: list, l
     return not any(toks[j - 1] in nouns and toks[j] in lang.detail_openers for j in range(i + 2, k))
 
 
-def _coordinated_action_kinds(kinds: tuple, verb: str, action: str, toks: list, lang: "_Lang", **turn) -> tuple:
-    """The receipt kinds of a clause whose verb is a limited one (``verb_kinds``) joined to ANOTHER claim verb without a new
-    subject: "I've started a timer and removed milk from your shopping list". ``_named_kinds`` keeps the second verb's target
-    (the list) in ``kinds``; here each target takes the action of the verb it belongs to - the timer is STARTED (a timer
-    receipt), the milk is REMOVED (a list-removal receipt) - instead of both taking the first verb's. Any other clause: exactly
-    ``_action_kinds(kinds, action)``. A joined REMOVAL is read by ``_removal_kinds`` whatever the first verb is ("I've added the
-    dentist to your calendar and deleted everything about Quillon")."""
-    gone = next((k for k in range(1, len(toks) - 1) if toks[k] in lang.coordinators and toks[k + 1] in lang.verbs
-                 and _takes_away(lang.verbs[toks[k + 1]])), None)
-    if gone is not None and verb in toks[:gone]:
-        mine = _named_kinds(" " + " ".join(toks[:gone]) + " ", lang, verb) or kinds
-        out = _action_kinds(mine, action, lang)
-        return out + tuple(k for k in _removal_kinds(toks, gone + 1, lang, **turn) if k not in out)
-    if not (lang.verb_kinds and verb in lang.verb_kinds):
-        return _action_kinds(kinds, action, lang)
-    cut = next((i for i in range(len(toks) - 1) if toks[i] in lang.coordinators and toks[i + 1] in lang.verbs), None)
-    if cut is None:
-        return _action_kinds(kinds, action, lang)
-    head, tail = " " + " ".join(toks[:cut]) + " ", " " + " ".join(toks[cut + 1:]) + " "
-    mine = tuple(k for k in kinds if k not in lang.targets or any(_has_phrase(head, p) for p in lang.targets[k]))
-    theirs = tuple(k for k in kinds if k not in mine and any(_has_phrase(tail, p) for p in lang.targets[k]))
-    tail_action = lang.verbs[toks[cut + 1]][4]
-    out = list(_action_kinds(mine, action, lang))
-    for k in _action_kinds(theirs, tail_action, lang):
-        if k not in out:
-            out.append(k)
-    return tuple(out)
-
-
 def _action_kinds(kinds: tuple, action: str, lang: "_Lang") -> tuple:
     """The receipt kinds a claim needs: its target kinds, or - for a REMOVAL verb - their removal kinds ("list" -> "list_removed",
     a note / memory -> "forget"; ``removal_kinds`` data), or for a CHANGE verb their change kinds ("calendar" -> "calendar_changed";
@@ -995,14 +1027,11 @@ def _particle_after(toks: list, i: int, particles: frozenset) -> bool:
     return not particles or any(t in particles for t in toks[i + 1:])
 
 
-def _phrase_claim(toks: list, offset: int, lang: "_Lang") -> tuple:
-    """``(index, kind)`` of a whole-phrase claim ("got that noted") starting within the unit's first ``LEAD_TOKENS`` words, else
-    ``(0, None)``."""
+def _phrase_claim(toks: list, lang: "_Lang") -> tuple:
+    """``(index, kind)`` of a whole-phrase claim ("got that noted"), else ``(0, None)``."""
     if not lang.claim_phrases:
         return 0, None
     for k in range(len(toks)):
-        if offset + k >= LEAD_TOKENS:
-            break
         for ptoks, kind in lang.claim_phrases:
             if tuple(toks[k:k + len(ptoks)]) == ptoks:
                 return k, kind
@@ -1030,7 +1059,7 @@ def _within(toks: list, phrases_: tuple) -> bool:
 def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
     """Where the first-person promise subject ("I'll", "let me") standing directly in front of the note phrase at ``toks[k]`` starts, or
     -1. Only an adverb of the closed list may stand between ("I'll just make a note"). "I'll add it and make a note" has no subject of
-    its own there and is not read: a known miss, the lenient side."""
+    its own there: that statement is read behind the subject it goes on with (``_joined_note``)."""
     n = lang.note_promise
     while k and (toks[k - 1],) in n["adverbs"]:
         k -= 1
@@ -1079,13 +1108,13 @@ def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
 
 
 def _note_promise(text: str, lang: "_Lang") -> bool:
-    """Does this sentence promise a note? The phrase may sit anywhere in it (its first ``LEAD_TOKENS`` words, like every claim), right
+    """Does this sentence promise a note? The phrase may sit anywhere in it, right
     behind a subject of its own (``_note_subject``); the sentence's mood must be ``promise``; and no negation stands before it in its subject's own
     clause ("I don't think I'll make a note"). A negation in another clause changes nothing. A subject inside quotes is not Zoe's."""
     if not lang.note_promise:
         return False
     toks = tokenize(text)
-    for k in range(min(len(toks), LEAD_TOKENS)):
+    for k in range(len(toks)):
         size = next((len(p) for p in lang.note_promise["phrases"] if tuple(toks[k:k + len(p)]) == p), 0)
         s = _note_subject(toks, k, lang) if size else -1
         if s < 0 or _in_quotes(text, s):
@@ -1131,31 +1160,21 @@ def _named_kinds(padded: str, lang: "_Lang", verb: Optional[str] = None) -> tupl
         # ``verb``: the claim verb of the clause (None = a user's request, where any naming counts)
         named = tuple(k for k in named if k not in lang.target_verbs or verb in lang.target_verbs[k])
     if verb is not None and lang.verb_kinds and verb in lang.verb_kinds:
-        # "started reviewing your calendar" names no write. The limit covers the verb's OWN part of the clause: what follows
-        # "and <another claim verb>" belongs to that verb ("sent the message and added milk to your shopping list").
-        toks = padded.split()
-        cut = next((i for i in range(len(toks) - 1) if toks[i] in lang.coordinators and toks[i + 1] in lang.verbs), None)
-        if cut is None:
-            named = tuple(k for k in named if k in lang.verb_kinds[verb])
-        else:
-            head, tail = " " + " ".join(toks[:cut]) + " ", " " + " ".join(toks[cut + 1:]) + " "
-            mine = {k for k in named if k in lang.verb_kinds[verb] and any(_has_phrase(head, p) for p in lang.targets[k])}
-            theirs = {k for k in named if any(_has_phrase(tail, p) for p in lang.targets[k])}
-            named = tuple(k for k in named if k in mine or k in theirs)
+        # "started reviewing your calendar" names no write
+        named = tuple(k for k in named if k in lang.verb_kinds[verb])
     primary = tuple(k for k in named if k not in lang.fallback_kinds)
     if not primary:
         return named
     # A fallback noun beside a primary kind is usually part of what the primary thing is ABOUT ("a reminder to check the
     # heater", "... the fan and the oven"). It is its own claimed action only when it is DIRECTLY joined to a primary target
-    # ("set the reminder AND the heater to 21") or to another claim verb ("sent the message AND added milk ..."): then both
-    # kinds are kept and each needs its own receipt.
+    # ("set the reminder AND the heater to 21"): then both kinds are kept and each needs its own receipt.
     prim = tuple(p for k in primary for p in lang.targets[k])
     return tuple(k for k in named if k not in lang.fallback_kinds or _coordinated(padded, lang.targets[k], prim, lang))
 
 
 def _coordinated(padded: str, phrases_: tuple, primary_phrases: tuple, lang: "_Lang") -> bool:
-    """One of ``phrases_`` is joined by a coordinator ("and") straight to a primary target noun, or to a claim verb. All the
-    words are the lexicon's (``coordinators``, ``determiners``, the claim verbs)."""
+    """One of ``phrases_`` is joined by a coordinator ("and") straight to a primary target noun. All the words are the lexicon's
+    (``coordinators``, ``determiners``)."""
     toks = padded.split()
 
     def spans(phrase: str):
@@ -1165,12 +1184,12 @@ def _coordinated(padded: str, phrases_: tuple, primary_phrases: tuple, lang: "_L
     prim = [sp for p in primary_phrases for sp in spans(p)]
     for p in phrases_:
         for a, b in spans(p):
-            # "<fallback> and [the] <primary>" / "<fallback> and <claim verb>"
+            # "<fallback> and [the] <primary>"
             if b < len(toks) and toks[b] in lang.coordinators:
                 k = b + 1
                 while k < len(toks) and toks[k] in lang.determiners:
                     k += 1
-                if k < len(toks) and (toks[k] in lang.verbs or any(s == k for s, _e in prim)):
+                if k < len(toks) and any(s == k for s, _e in prim):
                     return True
             # "<primary> and [the] <fallback>"
             k = a - 1
@@ -1297,19 +1316,25 @@ def _subject_then_modifiers(toks: list, i: int, lang: "_Lang", extra_subjects: f
     return False
 
 
-_BREAK_RE = re.compile(r"[a-z0-9']+|[,;:—–]")
+_BREAK_RE = re.compile(r"[a-z0-9']+|[,;:—–]|(?<=\s)-{1,2}(?=\s)")     # (a SPACED hyphen is a dash; "to-do" is not)
+_BREAKS = frozenset({",", ";", ":", "—", "–", "-", "--"})
 
 
 def _clauses(text: str, lang: "_Lang") -> list:
-    """``(offset, tokens, temporal_tail, head)`` for each clause of ``text`` - ``offset`` is how many words precede the clause in
+    """``(offset, tokens, temporal_tail, head, carries)`` for each clause of ``text`` - ``offset`` is how many words precede the clause in
     the unit; ``temporal_tail`` is True when a trailing temporal clause ("… after you asked me to") was split off right after it;
-    ``head`` is how many leading words of THIS clause are the temporal phrase that split it off (0 for any other clause). The
+    ``head`` is how many leading words of THIS clause are the temporal phrase that split it off (0 for any other clause);
+    ``carries``: the clause may go on with the subject before it (behind a comma, ";", a dash, "but", "then" - not behind "so", "because", "if"). The
     word tokens split into clauses: at ``; : -`` always, at a comma that is followed by a new subject
     (``clause_starts`` / subjects / second person) or a joiner, and at every joiner word (``clause_joiners`` - "but", "so",
     "as", "because"… per language DATA; the joiner itself belongs to neither clause). A comma inside a list of items does
     not split ("I've added milk, eggs and bread to your list")."""
     items = [t.strip("'") if t[0] == "'" or t[-1] == "'" else t for t in _BREAK_RE.findall(_fold(text))]
     items = [t for t in items if t]
+    for p in lang.affirming_negations:
+        for k in range(len(items) - len(p) + 1):
+            if tuple(items[k:k + len(p)]) == p:
+                items[k:k + len(p)] = [min(lang.modifiers)] * len(p)       # an adverb in its place, so word positions do not shift
     starts = lang.clause_starts | lang.subjects | lang.second_person
     clauses: list = []
     cur: list = []
@@ -1318,12 +1343,14 @@ def _clauses(text: str, lang: "_Lang") -> list:
     cur_head = 0        # words of the clause being built that are the temporal phrase which split it off
     i = 0
 
+    cur_carries = True
     cur_soft = False    # a prepositional time phrase ("after lunch") was passed over inside the clause being built
 
     def close(temporal_tail: bool = False) -> None:
-        nonlocal cur, cur_off, cur_head, cur_soft
+        nonlocal cur, cur_off, cur_head, cur_soft, cur_carries
         if cur:
-            clauses.append((cur_off, cur, temporal_tail or cur_soft, cur_head))
+            clauses.append((cur_off, cur, temporal_tail or cur_soft, cur_head, cur_carries))
+            cur_carries = True
         cur = []
         cur_off = seen
         cur_head = 0
@@ -1331,10 +1358,10 @@ def _clauses(text: str, lang: "_Lang") -> list:
 
     while i < len(items):
         tok = items[i]
-        if tok in ";:—–":
+        if tok in _BREAKS and tok != ",":
             close()
         elif tok == ",":
-            j = next((k for k in range(i + 1, len(items)) if items[k] not in ",;:—–"), len(items))
+            j = next((k for k in range(i + 1, len(items)) if items[k] not in _BREAKS), len(items))
             nxt = items[j] if j < len(items) else ""
             if nxt in starts or _comma_joiner(items, j, lang, starts):
                 close()
@@ -1343,6 +1370,7 @@ def _clauses(text: str, lang: "_Lang") -> list:
                 # "I've added milk to your list, if that's okay": the hedge is a clause of its own and blocks only itself. A LEADING
                 # "if" stays in its clause (and blocks it), so "If it's added, great" is still not a claim (review, #2004).
                 close()
+                cur_carries = False
             temporal = _temporal_at(items, i, lang)
             if temporal and cur and _word_follows(items, i + temporal, lang):
                 if _clause_starts_at(items, i + temporal, lang):
@@ -1350,7 +1378,7 @@ def _clauses(text: str, lang: "_Lang") -> list:
                     # (its own leading "after" blocks only IT), so it never disables the completed claim before it. A LEADING
                     # "When I've added it, I'll tell you" stays one clause and stays blocked.
                     close(temporal_tail=True)
-                    cur_head = temporal
+                    cur_head, cur_carries = temporal, False
                 else:
                     # "I've put the dentist after lunch in your calendar": a time PHRASE, not a clause. It is neither a split nor a
                     # blocker, but each of its words keeps its place as a placeholder so word positions (the 12-word bound
@@ -1363,6 +1391,7 @@ def _clauses(text: str, lang: "_Lang") -> list:
             joiner = next((len(j) for j in lang.joiners if items[i:i + len(j)] == list(j)), 0)
             if joiner:
                 close()
+                cur_carries = tuple(items[i:i + joiner]) in lang.carrying_joiners
                 seen += joiner
                 cur_off = seen
                 i += joiner
@@ -1372,6 +1401,296 @@ def _clauses(text: str, lang: "_Lang") -> list:
         i += 1
     close()
     return clauses
+
+
+@dataclass(frozen=True)
+class _Part:
+    """One statement: at most one claim verb of its own, in front of it the subject it has or goes on with."""
+    offset: int                 # ``toks[k]`` is word ``offset + k`` of the unit (for the words behind the subject it goes on with)
+    start: int                  # the unit word its own words begin at
+    toks: list
+    lead: int                   # how many leading words are the subject taken over from the statement before
+    joined: bool                # opened by its own verb: it goes on with the subject before it
+    verb: str                   # the claim verb it can make a claim with, "" when it has none
+    removal: bool
+    temporal_tail: bool
+    head: int
+    after: list                 # the words of the clause behind it ("when I can")
+    offered: bool               # "Tell me the day AND I'll add it": a promise on a condition
+    opens_condition: Optional[int]      # "... AND if you like": the first statement this condition is about
+
+
+@dataclass(frozen=True)
+class _Mood:
+    """Who the statement is about and how it speaks, for a next one with no subject of its own."""
+    mode: str                   # "done" / "doing" / "promise" / "passive"; "" = not Zoe's act, nothing goes on with it
+    subject: tuple              # "i"
+    lead: tuple                 # "i've already"
+    verb: str = ""              # its claim verb
+
+
+_NO_MOOD = _Mood("", (), ())
+
+
+def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_turn=False) -> tuple:
+    """THE splitter: ``(statements, what a next one goes on with)``. The unit is cut into clauses (``_clauses``) and each clause, at every "and"
+    and every comma, into statements: what stands behind one is a new statement when it has a subject or a predicate of its OWN
+    (``_opens``), and otherwise more of the statement in front ("... and the eggs"). A statement with no subject goes on with the one before it
+    ("I've added ... and also deleted ..." is read as "I've added ..." and "I've also deleted ..."), so ``_read_part`` never
+    sees that it was joined to anything."""
+    clauses = _clauses(text, lang)
+    breaks = _breaks(text)
+    written = re.findall(r"[A-Za-z0-9']+", text.replace("\u2019", "'").replace("&", " and "))
+    capitals = [k for k, t in enumerate(written) if k and t[0].isupper()] if len(written) == len(tokenize(text)) else []
+    out: list = []
+    mood = main = carried or _NO_MOOD       # ``main``: the last statement of Zoe's own, which goes on behind an aside (", as you asked, and ...")
+    for c, (offset, toks, temporal_tail, head, carries) in enumerate(clauses):
+        after = clauses[c + 1][1] if c + 1 < len(clauses) else []
+        mood = _past_denial(mood if mood.mode else main, lang) if carries and c else mood if carries else _NO_MOOD
+        condition = len(out) if (out and toks[0] in lang.conditionals and _ends_joined(clauses[c - 1][1], lang)) else None
+        names = frozenset(k - offset for k in capitals)
+        spans: list = []                    # (first own word, first word to read, subject taken over, joined)
+        ends = [k - (toks[k - 1] in lang.coordinators) for k in range(1, len(toks)) if toks[k - 1] in lang.coordinators or offset + k in breaks]
+        first = _opens(toks, 0, next((e for e in ends if e), len(toks)), [], mood, lang, comma=bool(c), before=out[-1].toks if out else [], names=names, forget_turn=forget_turn) if mood.mode else None
+        if first and first[1] is not None:
+            spans.append((0, *first, True))
+        elif mood.mode and mood.verb and (c or carried) and not first and _goes_on(toks, mood, lang):
+            spans.append((0, 0, mood.lead + (mood.verb,), False))       # "..., and everything about her": more of that verb's object
+        else:
+            spans.append((0, 0, (), False))
+        for k in range(1, len(toks)):
+            joined = toks[k - 1] in lang.coordinators
+            if not joined and not (offset + k in breaks):
+                continue
+            _begin, read, lead, _joined = spans[-1]
+            aside = offset + k - joined in breaks
+            left = list(lead) + toks[read:k - joined]
+            end = next((m for m in range(k + 1, len(toks)) if toks[m] in lang.coordinators or offset + m in breaks), len(toks))
+            now = _mood_of(left, lang)
+            if aside and not now.mode:
+                now, left = main, []
+            opened = _opens(toks, k, end, left, now, lang, comma=aside, names=names, forget_turn=forget_turn)
+            if opened:
+                spans.append((k, opened[0], opened[1] or (), opened[1] is not None))
+                main = now if now.mode else main
+        for n, (begin, read, lead, joined) in enumerate(spans):
+            stop = spans[n + 1][0] if n + 1 < len(spans) else len(toks)
+            words = list(lead) + toks[read:stop]
+            while words and words[-1] in lang.coordinators:
+                words = words[:-1]
+            last = n + 1 == len(spans)
+            mood = _mood_of(words, lang)
+            main = mood if mood.mode else main
+            out.append(_Part(offset=offset + read - len(lead), start=offset + read, toks=words, lead=len(lead), joined=joined,
+                             verb=mood.verb, removal=any(_removes(t, lang) for t in words),
+                             temporal_tail=temporal_tail, offered=bool(n) and not joined and _asked_first(out[-1].toks, words, lang),
+                             head=head if not n else 0, after=after if last else [], opens_condition=condition if not n else None))
+    return out, mood if mood.mode else main
+
+
+def carry_over(unit: str, carried: Optional[dict] = None) -> Optional[dict]:
+    """What the next unit goes on with, per language, when ``unit`` was cut in the middle of its sentence (at a comma, not a full
+    stop): "I'll add the dentist to your calendar for Tuesday at nine, | and also delete ..."."""
+    if not unit.rstrip().endswith((",", ";", ":", "\u2014", "\u2013")):
+        return None
+    return {lang.code: _parts(unit, lang, (carried or {}).get(lang.code))[1] for lang in _langs()}
+
+
+def _asked_first(asked: list, words: list, lang: "_Lang") -> bool:
+    """"Say it again AND I'll ...", "Let me know AND I'll ...", "You should confirm AND I'll ...": the person has to act first, so the
+    promise behind it is an offer. Not so behind a statement ("I couldn't find it and I'll add it now")."""
+    if not any(tuple(words[k:k + len(p.split())]) == tuple(p.split()) for p in lang.promise_subjects for k in range(2)):
+        return False
+    while asked and (asked[0] in lang.discourse or lang.is_modifier(asked[0], by_suffix=True)):
+        asked = asked[1:]
+    return bool(asked) and (asked[0] in lang.request_verbs or asked[:3] == ["let", "me", "know"]
+                            or bool(set(asked) & (frozenset(lang.blockers) - lang.negations - lang.promise_blockers)))
+
+
+def _ends_joined(toks: list, lang: "_Lang") -> bool:
+    return bool(toks) and toks[-1] in lang.coordinators
+
+
+def _removes(tok: str, lang: "_Lang") -> bool:
+    spec, promise = lang.verbs.get(tok), (lang.promise_verbs or {}).get(tok)
+    return bool((spec and _takes_away(spec)) or (promise and (promise[2] == "remove" or promise[0] == "forget")))
+
+
+def _past_denial(mood: _Mood, lang: "_Lang") -> _Mood:
+    """"I haven't added X, BUT deleted Y": the denial stays with its own clause."""
+    kept = tuple(t for t in mood.lead if t not in lang.negations)
+    return mood if kept == mood.lead else _Mood(mood.mode, mood.subject, kept or mood.subject, mood.verb)
+
+
+def _speaks(tok: str, mode: str, lang: "_Lang", *, doing: bool = False) -> bool:
+    """Is ``tok`` a claim verb in the form a statement of this ``mode`` goes on with ("I've ... and DELETED", "I'll ... and DELETE")?"""
+    if mode == "promise":
+        return tok in (lang.promise_verbs or {})
+    spec = lang.verbs.get(tok)
+    return bool(spec) and (not spec[3] if mode in ("done", "passive") and not doing else bool(spec[3]))
+
+
+def _subject_at(toks: list, k: int, lang: "_Lang") -> bool:
+    """A new subject stands at ``toks[k]``: Zoe's, the person's, or a pronoun that must be one ("he", "there"; "it" / "that" only with
+    its verb behind it: "the milk and it")."""
+    t = toks[k]
+    if t in lang.subjects | lang.progressive_subjects | lang.second_person:
+        return t not in lang.adverbs
+    if any(tuple(toks[k:k + len(p.split())]) == tuple(p.split()) for p in lang.promise_subjects):
+        return True
+    if t in lang.pointers:
+        return k + 1 < len(toks) and toks[k + 1] in lang.auxiliaries
+    return t in lang.clause_starts and t not in lang.negated_objects
+
+
+def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang", *, comma: bool,
+           before: list = (), names: frozenset = frozenset(), forget_turn=False) -> Optional[tuple]:
+    """Do the words at ``toks[k:end]`` (up to the next "and" / comma) open a statement of their own? ``before``: the statement it
+    would go on from when ``left`` is empty; ``names``: the capitalised words. None = no; ``(k, None)`` = yes,
+    with a subject of its own; ``(first word to read, the subject it goes on with)`` = yes, with only a predicate."""
+    j, things = k, lang.determiners | lang.universals | lang.pointers
+    while j < end and (lang.is_modifier(toks[j], by_suffix=True) or toks[j] in lang.coordinators) and not _subject_at(toks, j, lang):
+        j += 1
+    if j >= end:
+        return None
+    t = toks[j]
+    if _subject_at(toks, j, lang):
+        return k, None
+    if any(tuple(toks[j:j + len(p)]) == p for p, _ in lang.claim_phrases):
+        return k, None                                          # "... and consider it forgotten"
+    if mood.mode and (t in lang.auxiliaries or (t in lang.negations and t not in lang.contrast_words | lang.negated_objects)):
+        return k, mood.subject                                  # "... and will also delete", "... and haven't deleted"
+    if left and any(x in lang.auxiliaries or x in lang.verbs or x in (lang.promise_verbs or {}) or _subject_at(left, m, lang)
+                    for m, x in enumerate(left)):               # else ``left`` is only a list: "the milk and the eggs were added"
+        for m in range(j + 1, end):
+            if toks[m] in lang.verbs and _passive_aux(toks[j:m], lang) and not set(toks[j:m]) & (
+                    lang.content_openers | lang.subjects | lang.second_person):
+                return k, None                                  # "... and the reminder was deleted"
+            if mood.mode == "passive" and t in lang.determiners and _speaks(toks[m], "done", lang) and (m + 1 == end or toks[m + 1] in lang.object_ends | lang.containers):
+                return m, tuple(toks[j:m]) + mood.lead[len(mood.subject):]      # "... was added and the reminder deleted"
+        if j + 1 < end - 1 and toks[j + 1] in lang.verbs and toks[j + 2] in things and (j in names or (t,) in lang.temporal_clause_starts):
+            return k, None                                      # "... and Robin deleted the reminder": somebody else's act
+    if not mood.mode or _contained(left or before, mood, lang, lambda: _removes(t, lang) and _truth(forget_turn)):
+        return None
+    noted = (lang.note_promise or {}).get("phrases", ()) if mood.mode == "promise" else ()
+    while j + 1 < end and not _at(toks, j, noted) and t in (lang.openers | lang.promise_fillers) - lang.pointers and not _speaks(t, mood.mode, lang):
+        j += 1                                                  # "... and GOT rid of", "... and WENT ahead and"
+        t = toks[j]
+    if _at(toks, j, noted):
+        return k, mood.lead                                     # "... and make a note"
+    doing = mood.mode == "done" and (comma or bool(lang.verbs.get(mood.verb, (0,) * 4)[3]))
+    if _speaks(t, mood.mode, lang) or (doing and _speaks(t, mood.mode, lang, doing=True)):
+        return None if _is_thing(toks, j, left, lang) else (k, mood.lead)
+    m = next((m for m in range(j + 1, min(end - 1, j + 3)) if _speaks(toks[m], mood.mode, lang) and toks[m + 1] in things), None)
+    if m is not None and not set(toks[j:m]) & (lang.determiners | set(lang.verbs) | set(lang.promise_verbs or {})) and j not in names:
+        return m, mood.lead                                     # "... and afterwards deleted the reminder" (not "eggs added yesterday")
+    if t in lang.object_ends | lang.detail_openers:             # "... and for good measure deleted ...", "... and at the same time ..."
+        m = next((m for m in range(j + 1, end - 1) if _speaks(toks[m], mood.mode, lang) or _at(toks, m, noted)), None)
+        if m is not None and toks[m + 1] not in (lang.object_ends - lang.pointers) | lang.when_words and (toks[m + 1] in things or not set(toks[j:m]) & lang.determiners):
+            return m, mood.lead
+    return None
+
+
+def _is_thing(toks: list, j: int, left: list, lang: "_Lang") -> bool:
+    """The verb word at ``toks[j]`` is really the next THING of a list whose store is still to come: "I'll add pens and NOTE paper to
+    your list". Only for a word no store is written with ("add ... to your list" is), and only while the statement in front names none."""
+    spec = lang.verbs.get(toks[j]) or (lang.promise_verbs or {}).get(toks[j])
+    action = spec[4] if len(spec) > 5 else spec[2]
+    if (spec[0] == "any" and not action) or j + 1 >= len(toks) or toks[j + 1] in lang.ellipsis_objects | lang.determiners | lang.universals:
+        return False
+    if _named_kinds(" " + " ".join(left) + " ", lang):
+        return False
+    to = next((m for m in range(j + 1, len(toks) - 2) if toks[m] == "to" and toks[m + 1] in lang.determiners), None)
+    return to is not None and bool(_named_kinds(" " + " ".join(toks[to:]) + " ", lang)) \
+        and not any((toks[m] in lang.verbs or toks[m] in (lang.promise_verbs or {})) and toks[m + 1] in lang.determiners | lang.universals | lang.pointers
+                    for m in range(j + 1, to))
+
+
+def _contained(left: list, mood: _Mood, lang: "_Lang", ordered) -> bool:
+    """The statement in front is telling somebody to do things ("I'll remind you TO BUY milk", "a note TO CALL her", "I'll show you HOW to open
+    it"): a base verb joined to that ("... and delete the old emails") is one more of those things, not Zoe's promise. Grammar cannot tell the two readings of "I'll remind you to X and delete Y" apart;
+    ``ordered()`` - the person ordered that forget - can."""
+    if mood.mode != "promise":
+        return False
+    def told(k: int) -> bool:                                   # an infinitive or a that-clause, not "to your list" / "to Friday" / "that."
+        n = left[k + 1] if k + 1 < len(left) else ""
+        return bool(n) and left[k] in lang.detail_openers | lang.content_openers and left[k] not in ("about", "for") and not (
+            n in lang.determiners | lang.pointers | lang.when_words | lang.second_person or n[0].isdigit()) or (
+            bool(n) and left[k] in lang.content_openers)
+    size = len(mood.lead)
+    own = next((k for k in range(len(left) - size + 1) if tuple(left[k:k + size]) == mood.lead), 0) + size      # "Sure I'll ..."
+    verb = own if left[own:own + 1] == [mood.verb] else -1
+    if verb < 0:                                                # not a claim verb: "I'll ask Corvin TO MOVE it and ..."
+        return any(t in lang.second_person for t in left[own:]) or any(told(k) for k in range(own, len(left)))
+    kind = (lang.promise_verbs or {}).get(mood.verb, ("",))[0]
+    nouns = {p.split()[-1] for c in lang.content_kinds for p in lang.targets.get(c, ())}
+    written = kind == "any" and not (lang.promise_verbs or {})[mood.verb][2]
+    return any(told(k) and (kind in lang.content_kinds or (written and left[k - 1] in nouns)) for k in range(verb + 1, len(left))) \
+        and not ordered()
+
+
+def _goes_on(toks: list, mood: _Mood, lang: "_Lang") -> bool:
+    """A clause with no verb at all behind "and" / "also" gives the verb before it one more object ("..., and everything about Quillon";
+    "..., and the dentist to your calendar")."""
+    if not (toks[0] in lang.coordinators or lang.is_modifier(toks[0])) or len(toks) < 2:
+        return False
+    if set(toks) & (lang.auxiliaries | lang.subjects | lang.second_person | lang.passive_state | lang.negations):
+        return False
+    if _removes(mood.verb, lang):
+        return True
+    return any(toks[k] in lang.object_ends and toks[k + 1] in lang.determiners and _named_kinds(" " + " ".join(toks[k:]) + " ", lang, mood.verb)
+               for k in range(len(toks) - 1))
+
+
+def _mood_of(toks: list, lang: "_Lang") -> _Mood:
+    """The mood of the statement ``toks``: its first subject, the words that belong to it, and its claim verb."""
+    at, size, mode = None, 0, ""
+    for k, t in enumerate(toks):
+        n = next((len(p.split()) for p in sorted(lang.promise_subjects | lang.assurance_subjects, key=len, reverse=True)
+                  if toks[k:k + len(p.split())] == p.split()), 0)
+        if n:
+            at, size, mode = k, n, "promise"
+        elif t in lang.progressive_subjects or (t in lang.subjects and toks[k + 1:k + 2] and toks[k + 1] in lang.progressive_aux):
+            at, size, mode = k, 1 + (t not in lang.progressive_subjects), "doing"
+        elif t in lang.subjects:
+            at, size, mode = k, 1, "done"
+        elif _subject_at(toks, k, lang):
+            at, size, mode = k, 1, ""
+        elif t in lang.verbs and _passive_aux(toks[:k], lang):
+            return _passive_mood(toks, k, lang)
+        else:
+            continue
+        break
+    if at is None:
+        k = next((k for k, t in enumerate(toks) if not (t in lang.discourse or lang.is_modifier(t))), None)
+        if k is not None and toks[k] in lang.verbs:             # "Added milk to your list and deleted ...": Zoe's completion
+            doing = lang.verbs[toks[k]][3]
+            if not doing or any(_has_phrase(" " + " ".join(toks) + " ", c) for c in lang.implied_cues):
+                return _Mood("doing" if doing else "done", (), (), toks[k])
+        return _NO_MOOD
+    if not mode:
+        # "The milk you asked for has been added": the subject inside a noun phrase is not the statement's
+        k = next((k for k in range(at + 1, len(toks)) if at and toks[k] in lang.verbs and _passive_aux(toks[:k], lang)), None)
+        return _passive_mood(toks, k, lang) if k else _NO_MOOD
+    end = at + size
+    while end < len(toks) and (toks[end] in lang.auxiliaries | lang.negations or toks[end] in lang.promise_fillers
+                               or lang.is_modifier(toks[end], by_suffix=True)) and toks[end] not in lang.coordinators:
+        end += 1
+    if mode == "done" and end < len(toks) and toks[end] in lang.reporting_verbs:
+        return _NO_MOOD                                # "I think Robin ..."
+    if mode == "done" and set(toks[at:end]) & ((lang.auxiliaries | lang.negations) - lang.perfect_auxiliaries) and toks[end:end + 1] \
+            and toks[end] not in lang.verbs:
+        end = at + size                                         # "I couldn't find it and deleted ...": what follows is a new past
+    verb = next((t for t in toks[end:] if _speaks(t, mode, lang)), "")
+    return _Mood(mode, (toks[at].split("'")[0],), tuple(toks[at:end]), verb)
+
+
+def _passive_mood(toks: list, i: int, lang: "_Lang") -> _Mood:
+    """"The milk has been added": what was written is the subject, the words up to the verb at ``toks[i]`` lead the next one."""
+    k = i
+    while k and (toks[k - 1] in lang.auxiliaries | lang.negations or lang.is_modifier(toks[k - 1], by_suffix=True)):
+        k -= 1
+    return _Mood("passive", tuple(toks[:k]), tuple(toks[:i]), toks[i])
 
 
 def _comma_joiner(items: list, j: int, lang: "_Lang", starts: frozenset) -> bool:
@@ -1395,7 +1714,7 @@ def _temporal_at(items: list, i: int, lang: "_Lang") -> int:
 def _word_follows(items: list, i: int, lang: "_Lang") -> bool:
     """True when a real word follows at ``items[i]`` that is not itself temporal: "after YOU asked" / "after LUNCH" lead on, but
     "once before" / "once." / "before," are adverbs and leave the sentence as it was."""
-    return i < len(items) and items[i] not in ",;:\u2014\u2013" and not _temporal_at(items, i, lang)
+    return i < len(items) and items[i] not in _BREAKS and not _temporal_at(items, i, lang)
 
 
 def _clause_starts_at(items: list, i: int, lang: "_Lang") -> bool:
@@ -1730,11 +2049,17 @@ def _could_become_claim(unit_so_far: str) -> bool:
     if unit_so_far and (unit_so_far[-1].isalnum() or unit_so_far[-1] in "'’"):      # any script: "añ" is half of "añadido"
         if toks:
             toks.pop()
-    if len(toks) < LEAD_TOKENS or _TAIL_PUNCT_RE.search(unit_so_far):
+    return bool(_TAIL_PUNCT_RE.search(unit_so_far)) or _may_claim(toks, partial_tail=True)
+
+
+def _may_claim(toks: list, *, partial_tail: bool = False) -> bool:
+    """The ONE streaming bound, shared by the hold and the reader: a unit whose first ``LEAD_TOKENS`` words hold no word that could
+    claim is released as it arrives, so nothing later in it is judged; any other unit is held to its end and read whole."""
+    if len(toks) < LEAD_TOKENS:
         return True
     head = toks[:LEAD_TOKENS]
     return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
-               for lang in _langs() for t in head) or _note_hold(toks, partial_tail=True)
+               for lang in _langs() for t in head) or _note_hold(toks, partial_tail=partial_tail)
 
 
 def has_claim_token(text: str) -> bool:
@@ -1855,8 +2180,11 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         forget_turn = _lazy(lambda: _WARMED and (_is_forget_request(user_text) or _forget_ordered(user_text)))
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
+        carried = None
         for i, sentence in enumerate(split_sentences(reply)):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
+            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn,
+                               home_turn=hm_turn, carried=carried)
+            carried = carry_over(sentence, carried)
             if claim is None:
                 out.append(sentence)
                 continue
@@ -1937,6 +2265,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     dropped = None      # a re-claim of an earlier replaced claim, dropped (guard_text does the same)
     spoke = False       # any word of the reply has gone out
     first_unit = True   # no unit of the reply has been judged yet (ZOE_FIRST_CLAUSE_RELEASE applies to this one only)
+    carried = None      # what the unit before was about, when the sentence goes on (``carry_over``)
     pending_head = ""   # the first clause kept in front of a pending in-progress claim's honest line (guard_text does the same)
 
     def block(sentence: str, claim: Claim) -> Optional[str]:
@@ -1973,14 +2302,16 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     def judge(sentence: str):
         """None = release the sentence untouched; a string = release that instead (may be empty); a Claim = an in-progress
         claim to hold until a receipt or the end of the turn."""
-        nonlocal head, unit_clear, first_unit, pending_head
+        nonlocal head, unit_clear, first_unit, pending_head, carried
         whole = head + sentence
         # The reply's first clause stays in front of an honest line (ZOE_FIRST_CLAUSE_RELEASE), whether or not it already left.
         h = _first_clause_head(sentence) if (first_unit and not head) else ""
         head = ""
         unit_clear = False
         first_unit = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
+        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn,
+                           home_turn=hm_turn, carried=carried)
+        carried = carry_over(whole, carried)
         if claim is None:
             return None
         if supported(claim, user_id, started, user_text=user_text):
