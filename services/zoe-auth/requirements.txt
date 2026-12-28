@@ -14,7 +14,7 @@ python-multipart==0.0.37
 # (It also breaks passlib 1.7.4, whose backend self-test probes with a 255-byte
 # secret; passlib is currently imported nowhere, but it is still installed here.)
 # 4.3.0 is the newest release without that behaviour change.
-bcrypt==4.3.0
+bcrypt==5.1.0
 argon2-cffi==25.1.0
 # PyJWT carries every JWT in this service (oidc/tokens.py, oidc/keys.py: RS256
 # issue + verify, JWKS). It REPLACED python-jose 2026-10-09: python-jose <= 3.5.0
