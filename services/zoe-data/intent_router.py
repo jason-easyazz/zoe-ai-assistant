@@ -857,8 +857,7 @@ def detect_intent(
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
         # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
-        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True, **({"many": True} if _ft.names_notes_plural(text or "") else {})}
-                                              if _ft.names_note(text or "") else {})})
+        return Intent("memory_forget_entity", _ft.slots(text or "", _topic))
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})

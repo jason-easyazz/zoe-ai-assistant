@@ -1427,6 +1427,17 @@ def names_note(text: str) -> bool:
         return False
 
 
+def slots(text: str, topic: str) -> dict:
+    """The ``memory_forget_entity`` slots of a topic forget said as ``text``: ``topic``, ``note`` when it names a note, ``many`` when it names
+    several. The ONE builder: a hand-built copy lost ``note``, and the notes the member asked to delete stayed. Pure; never raises."""
+    out: dict = {"topic": topic}
+    if names_note(text):
+        out["note"] = True
+        if names_notes_plural(text):
+            out["many"] = True
+    return out
+
+
 _NOTE_WORD_COLUMNS = ("title", "content", "category", "tags")     # every column of a note a member types words into
 
 

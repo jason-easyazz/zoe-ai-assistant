@@ -134,7 +134,7 @@ def decide(text: str) -> Optional[Claim]:
         found = detect_intent(bare, log_miss=False)
         if found is None or found.name not in _FORGET_INTENTS:
             topic = forget_topic.parse(bare)                   # another keyword inside the topic claimed the words
-            return Claim(Intent("memory_forget_entity", {"topic": topic}), bare, "topic") if topic else None
+            return Claim(Intent("memory_forget_entity", forget_topic.slots(bare, topic)), bare, "topic") if topic else None
         if found.name == "memory_forget_last":
             if not fast_tiers._explicit_forget(bare):
                 return None                                    # "delete that": the router head's call, as before
