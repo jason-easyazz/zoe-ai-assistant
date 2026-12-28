@@ -263,7 +263,11 @@ removed.
   talk ("I've wiped the table") and is `removed` on a forget order. EVERY conjunct needs its own receipt, and "about ..." belongs to
   its own conjunct only: "the reminder about the ferns and the milk" is two things. Beside a store claim a bare thing is a list item,
   so the other's receipt cannot vouch for it (a name beside a forget is part of the forget). The forget order is the only thing the
-  classifier takes from the person's words; the container is read from the reply. "Forgotten" goes through it too. "I've forgotten the details
+  classifier takes from the person's words; the container is read from the reply. No verb skips a conjunct. "Forgotten" names the
+  store (`forget`) only of its own first object and of a part that names none; a thing joined to it is read as after "removed", so
+  "I've forgotten everything about <name> and the milk" needs a list removal too. Where no part is marked as memory ("I've forgotten
+  that and the milk") the bare part is memory on a forget order and a list item without one. A joined verb ("and deleted",
+  "and also deleted", "and I've deleted") is read to the end of the clause. "I've forgotten the details
   about <name>" with no order is Zoe failing to recall. A
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier

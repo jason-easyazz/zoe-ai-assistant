@@ -565,6 +565,16 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         kinds = _removal_kinds(toks, i, lang, breaks=frozenset(b - offset for b in breaks),
                                                forget_turn=forget_turn) if removal else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
                             else _named_kinds(padded, lang, tok)
+                        gone = None if removal or p_kind != "any" else next(       # "I'll add milk to your list and delete ..."
+                            (k for k in range(i + 1, len(toks) - 1) if toks[k] in lang.coordinators
+                             and ((lang.promise_verbs or {}).get(toks[k + 1]) or ("", "", ""))[2] == "remove"), None)
+                        if gone is not None:
+                            found.append((_action_kinds(_named_kinds(" " + " ".join(toks[:gone]) + " ", lang, tok), p_action, lang), True))
+                            kinds, removal = _removal_kinds(toks, gone + 1, lang, breaks=frozenset(b - offset for b in breaks),
+                                                            forget_turn=forget_turn), True
+                            if not kinds:
+                                prev_claimed = True
+                                break
                         if not kinds:
                             if any(_has_phrase(padded, o) for o in lang.other_targets):
                                 continue
@@ -702,7 +712,8 @@ def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:
     return k < len(toks) and toks[k] in lang.negated_objects
 
 
-def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), passive: bool = False, forget_turn=False) -> tuple:
+def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), passive: bool = False, forget_turn=False,
+                   beside: frozenset = frozenset()) -> tuple:
     """THE classifier of a removal: the RECEIPT kinds the removal verb at ``toks[i]`` claims, () when it claims none of Zoe's. Every
     removal judgement calls this one and none reads the object itself. The object (or passive subject) is split on "and" / commas;
     each conjunct is read by its OWN head noun (``_conjunct_kind``) and every kind needs its own receipt. ``breaks``: the indexes in
@@ -710,36 +721,39 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
     ..." belongs to its own conjunct only: "the reminder about the ferns and the milk" is two things. A conjunct that names no store ("the milk") takes the store of the container behind it ("... and
     the eggs from your list"); beside a conjunct of another kind it is a list item, the only bare thing the brain can remove, so the
     other's receipt cannot vouch for it. When no conjunct claims anything of Zoe's, a bare one claims nothing either, unless a forget
-    was ordered. "Forgotten" names its own kind whatever its first object is ("I've forgotten that reminder"); what is joined to it is
-    read like any other conjunct."""
-    forgets = (lang.verbs.get(toks[i]) or (lang.promise_verbs or {}).get(toks[i]) or ("",))[0] == "forget"
-    region = [(t, k in breaks) for k, t in enumerate(toks) if k > i]
+    was ordered. No verb skips a conjunct. "Forgotten" only names the store of what it takes itself and of what names none
+    (``own``: "I've forgotten that reminder"); a thing joined to it is read as after "removed" ("everything about Quillon and
+    the milk" needs a list removal too). A joined verb is read with ALL that follows it (``_joined_kinds``), and the removals on
+    either side of it are ``beside`` each other's bare things."""
+    own = "forget" if (lang.verbs.get(toks[i]) or (lang.promise_verbs or {}).get(toks[i]) or ("",))[0] == "forget" else ""
+    region = [(t, k) for k, t in enumerate(toks) if k > i]
     if passive:
         aux = next((k for k in range(i - 1, -1, -1) if toks[k] in lang.passive_done | lang.passive_past | lang.passive_state), i)
         aux -= bool(aux and toks[aux - 1] in lang.auxiliaries | {"have", "has"})
-        region = [(t, k in breaks) for k, t in enumerate(toks) if k < aux] + region
-    parts, joins = [[]], [""]
-    for t, broke in region:
-        if t in lang.coordinators or (broke and parts[-1]):
+        region = [(t, k) for k, t in enumerate(toks) if k < aux] + region
+    parts, joins, starts = [[]], [""], [0]
+    for t, k in region:
+        if t in lang.coordinators or (k in breaks and parts[-1]):
             if parts[-1]:
                 parts.append([])
                 joins.append("")
+                starts.append(0)
             joins[-1] = "and" if t in lang.coordinators else (joins[-1] or ",")
             if t in lang.coordinators:
                 continue
+        starts[-1] = starts[-1] if parts[-1] else k
         parts[-1].append(t)
     copulas = lang.passive_state | lang.passive_past | lang.passive_done
-    read, more = [], ()                                    # [(kind, named by its container, determined)], another verb's kinds
+    read, joined, more = [], None, ()                      # [(kind, named by its container, determined)], another verb and its kinds
     for n, part in enumerate(parts):
         if not part:
             continue
-        if n and part[0] in lang.verbs:                    # "... and added eggs to it": that verb's own claim
-            action = lang.verbs[part[0]][4]
-            more = _removal_kinds(part, 0, lang, forget_turn=forget_turn) if _takes_away(lang.verbs[part[0]]) \
-                else _action_kinds(_named_kinds(" " + " ".join(part) + " ", lang, part[0]), action, lang)
-            break
+        if n:
+            joined = _joined_verb(toks, starts[n], lang)
+            if joined is not None:                         # "... and added eggs to it": that verb's own claim, to the end
+                break
         if n and (part[0] in lang.subjects | lang.progressive_subjects | lang.second_person | {*lang.blockers, *lang.promise_blockers}
-                  or part[0] in (lang.promise_verbs or {}) or set(part) & copulas):
+                  or set(part) & copulas):
             break                                          # a new statement, or a contrast ("not the other one")
         kind, contained = _conjunct_kind(part, toks[i], lang, forget_turn)
         determined = part[0] in lang.determiners
@@ -752,23 +766,51 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
         if read[n][0] == BARE and read[n + 1][1]:
             read[n] = (read[n + 1][0], True, read[n][2])
     ordered = _truth(forget_turn)
-    others = {k for k, *_ in read if k not in (BARE, None, "")} | ({"forget"} if forgets else set())
-    out: list = ["forget"] if forgets else []
+    if own and read and read[0][0] not in (BARE, None, ""):
+        read[0] = (own, *read[0][1:])                      # "I've forgotten that reminder": gone from memory, says the verb
+    others = {k for k, *_ in read if k not in (BARE, None, "")} | beside
+    if joined is not None:
+        more = _joined_kinds(toks, joined, lang, breaks=breaks, forget_turn=forget_turn, beside=frozenset(others | {own} - {""}))
+        others |= {k for k in more if k == "forget" or k.endswith("_removed")}
+    out: list = [own] if own else []
     for n, (kind, _contained, determined) in enumerate(read):
-        if forgets and (not n or kind == BARE):
-            continue                                       # the verb's own kind, already there
         if kind == BARE:
             if others == {"forget"} and not determined:
                 kind = "forget"                            # "Quillon and everything about her"
-            elif others:
+            elif others and not (own and not n):
                 kind = "forget" if ordered and not determined else "list_removed"
+            elif own:                                      # nothing beside it says memory: only the order, or the verb's own object
+                kind = own if ordered or not n or not determined else "list_removed"
             else:                                          # "I've wiped the table.": ordinary talk, unless the person ordered a forget
                 kind = UNTARGETED if ordered else ""
         elif kind is None:                                 # "it", "that": names nothing, so only a forget order says what it is
-            kind = UNTARGETED if ordered and not others else ""
+            kind = own or (UNTARGETED if ordered and not others else "")
         if kind and kind not in out:
             out.append(kind)
     return tuple(out) + tuple(k for k in more if k not in out)
+
+
+def _joined_verb(toks: list, i: int, lang: "_Lang") -> Optional[int]:
+    """The index of the claim verb that opens the conjunct at ``toks[i]``: completed or promised right there ("... and deleted",
+    "... and delete"), or completed behind Zoe's own subject and modifiers ("and also deleted", "and I've deleted"); None: no such verb."""
+    if toks[i] in lang.verbs or toks[i] in (lang.promise_verbs or {}):
+        return i
+    lead = lang.subjects | lang.auxiliaries
+    k = i
+    while k < len(toks) and toks[k] not in lang.blockers and (toks[k] in lead or lang.is_modifier(toks[k], by_suffix=True)):
+        k += 1
+    return k if k < len(toks) and toks[k] in lang.verbs else None
+
+
+def _joined_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), forget_turn=False, beside=frozenset()) -> tuple:
+    """The kinds of the joined claim verb at ``toks[i]``, read with everything behind it."""
+    done, promise = lang.verbs.get(toks[i]), (lang.promise_verbs or {}).get(toks[i])
+    action = done[4] if done else promise[2]
+    if action == "remove" or (done or promise)[0] == "forget":
+        return _removal_kinds(toks, i, lang, breaks=breaks, forget_turn=forget_turn, beside=beside)
+    rest = toks[i:]
+    return _coordinated_action_kinds(_named_kinds(" " + " ".join(rest) + " ", lang, toks[i]), toks[i], action, rest, lang,
+                                     forget_turn=forget_turn)
 
 
 def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
@@ -803,9 +845,9 @@ def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
     alone = next((k for k, ps in (lang.removal_alone_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)), "")
     if alone and (not tail or (tail[0] in ("in", "on", "at") and not set(tail) & lang.own_things)):    # "... in the kitchen"
         return _action_kinds((alone,), "remove", lang)[0], False
-    if alone or verb in lang.not_memory_verbs or any(_has_phrase(padded, o) for o in lang.other_targets):
+    if alone or any(_has_phrase(padded, o) for o in lang.other_targets):
         return "", False
-    known = _tied_to_memory(part, lang)
+    known = "" if verb in lang.not_memory_verbs else _tied_to_memory(part, lang)     # "cancelled everything about the party"
     if known:
         return known, False
     if any(_has_phrase(padded, b) for k in lang.forget_turn_only_targets for b in (lang.removal_only_targets or {}).get(k, ())):

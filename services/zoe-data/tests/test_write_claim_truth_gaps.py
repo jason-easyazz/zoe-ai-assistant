@@ -375,7 +375,47 @@ CONJUNCTS = {
     "I've removed Quillon from my notes.": {"forget"},
     "I've removed the paragraph about cats and everything about Quillon.": {"forget"},
     "I've added the dentist to your calendar and deleted everything about Quillon.": {"calendar", "forget"},
+    # "forgotten" is no licence for what is joined to it, and each has its "removed" twin
+    "I've forgotten everything about Quillon.": {"forget"},
+    "I've forgotten everything about Quillon and Marlo.": {"forget"},
+    "I've forgotten everything about Quillon and the plimberries.": {"forget", "list_removed"},
+    "I've removed everything about Quillon and the plimberries.": {"forget", "list_removed"},
+    "I'll forget everything about Quillon and the plimberries.": {"forget", "list_removed"},
+    "I've forgotten everything about Quillon, the plimberries and the salt.": {"forget", "list_removed"},
+    # a second verb, however it is joined, is read to the end of the clause
+    "I've forgotten everything about Quillon and removed the plimberries.": {"forget", "list_removed"},
+    "I've forgotten everything about Quillon and also removed the plimberries.": {"forget", "list_removed"},
+    "I've forgotten everything about Quillon and I've removed the plimberries.": {"forget", "list_removed"},
+    "I've removed the plimberries and forgotten everything about Quillon.": {"forget", "list_removed"},
+    "I've removed the milk and deleted the reminder and the meeting.": {"list_removed", "reminder_removed", "calendar_removed"},
+    "I've forgotten everything about Quillon and deleted the reminder and the milk.": {"forget", "reminder_removed", "list_removed"},
+    "I'll delete the reminder and remove everything about Quillon.": {"forget", "reminder_removed"},
+    "I'll forget everything about Quillon and remove the plimberries.": {"forget", "list_removed"},
+    "I'll add milk to your list and delete everything about Quillon.": {"list", "forget"},
+    "I've cancelled the meeting and the plimberries.": {"calendar_removed", "list_removed"},
 }
+#: nothing in the reply marks the bare part as anything: a forget order says it is memory; without one it is a separate thing
+BARE_WITH_A_FORGET = ["I've forgotten that and the plimberries.", "I'll forget the plimberries and the salt."]
+
+
+@pytest.mark.parametrize("reply", BARE_WITH_A_FORGET)
+def test_a_bare_part_of_a_forget_is_memory_only_on_a_forget_order(reply):
+    assert _say(reply, "forget", said=ORDER) == reply
+    assert _say(reply, "forget") == FORGET and _say(reply, "forget", "list_removed") == reply
+    assert _say(reply, said=ORDER) == FORGET == _say(reply, "list_removed", said=ORDER)
+
+
+@pytest.mark.parametrize("said", ["", ORDER])
+def test_the_reviewers_reply_is_replaced_on_a_forget_receipt_alone(said):
+    reply = "I've forgotten everything about Quillon and the plimberries."
+    assert _say(reply, "forget", said=said) == _say(reply.replace("forgotten", "removed"), "forget", said=said) != reply
+    assert _say(reply, "forget", "list_removed", said=said) == reply
+
+
+@pytest.mark.parametrize("reply", ["I've forgotten everything about Quillon and I haven't removed the plimberries.",
+                                   "I've forgotten everything about Quillon and you removed the plimberries."])
+def test_a_second_verb_that_is_denied_or_not_zoes_needs_no_receipt(reply):
+    assert _say(reply, "forget") == reply
 
 
 @pytest.mark.parametrize("said", ["", ORDER])
