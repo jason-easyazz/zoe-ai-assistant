@@ -182,6 +182,30 @@ def is_forget_instruction(text: str) -> bool:
         return False
 
 
+#: what the forgets of THIS request have finished forgetting (``forget_route.exit_rules`` opens it and reads it); None = nobody is asking
+_FINISHED: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("zoe_forgets_finished", default=None)
+
+
+def finished(words: str) -> None:
+    """A forget handler says WHAT it has just forgotten (the topic, the note's or the turn's words), once every step held: never a refusal, a
+    "couldn't find it" or a forget that stopped half way. It cleans nothing up itself: the route's exit does. Never raises."""
+    said = _FINISHED.get()
+    if said is not None and (words or "").strip():
+        said.append(words)
+
+
+def claimed(text: str) -> bool:
+    """Does the forget route answer this turn (``forget_route.decide``, the one place that says so)? What a caller of the detectors above adds to
+    them: "could you forget that?" is a command none of them reads. They are never widened for it: every other caller would then treat a
+    dismissal nobody answered ("could you forget about dinner") as a command too. Never raises."""
+    try:
+        import forget_route
+
+        return forget_route.decide(text) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # ── the turn notes ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 def note_user_turn(user_id: Optional[str], text: str, *, now: Optional[float] = None) -> None:
@@ -208,7 +232,9 @@ def note_user_turn(user_id: Optional[str], text: str, *, now: Optional[float] = 
 
 
 def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Optional[Turn]:
-    """The owner's newest saved turn that is not itself a forget command (within ``TURN_TTL_S``), or None. A turn already fully
+    """The owner's newest saved turn that is not itself a forget command (within ``TURN_TTL_S``), or None. Skipped: a retraction
+    (``is_forget_turn``) and a turn the forget route claims (``claimed``), nothing wider: every turn walked past puts the forget on an OLDER
+    fact, so a dismissal ("forget about dinner") stays the target and "forget that" after it erases nothing. A turn already fully
     forgotten comes back with ``text == ""`` - a second "forget that" must answer "already forgotten", never walk on to the
     turn before it."""
     t = _now(now)
@@ -217,7 +243,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
     for turn in reversed(turns):
         if t - turn.ts > TURN_TTL_S:
             return None
-        if turn.text and is_forget_turn(turn.text):
+        if turn.text and (is_forget_turn(turn.text) or claimed(turn.text)):
             continue
         return Turn(turn.text, turn.ts, turn.h, turn.tid)
     return None
@@ -225,7 +251,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
 
 def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = None) -> list:
     """The owner's noted turns (within ``TURN_TTL_S``) whose words satisfy ``predicate`` - the turns a TOPIC forget retracts. Never a
-    forget command of ANY kind (``is_forget_instruction``, not only a short retraction): chat notes the request itself before the
+    forget command of ANY kind (``is_forget_instruction`` or ``claimed``, not only a short retraction): chat notes the request itself before the
     forget runs, and "forget what I told you about X's plan" holds every word of its own topic, so it was retracted as if it were
     the fact and the reply said "Done" with the fact untouched (#3156). Copies; never raises."""
     try:
@@ -234,7 +260,7 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
             turns = list(_turns.get(user_id or "") or ())
         return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
                 if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)
-                and not is_forget_instruction(x.text)]
+                and not is_forget_instruction(x.text) and not claimed(x.text)]
     except Exception:  # noqa: BLE001
         return []
 

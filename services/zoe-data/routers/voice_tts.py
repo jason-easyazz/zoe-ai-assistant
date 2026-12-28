@@ -3726,7 +3726,7 @@ async def _session_last_reply(session_id) -> Optional[str]:
 
 async def _schedule_voice_chat_save(
     session_id: str, user_text: str, reply: str, user_id: str,
-    speaker_verified: Optional[bool] = None,
+    speaker_verified: Optional[bool] = None, forget_claimed: bool = False,
 ) -> None:
     """Fire-and-forget: persist the reply of a voice exchange (and its user turn, unless ``voice_command`` already did) to chat_messages.
 
@@ -3751,7 +3751,7 @@ async def _schedule_voice_chat_save(
     try:
         import voice_session_bridge
 
-        voice_session_bridge.note_exchange(session_id, user_id, user_text, reply, speaker_verified)
+        voice_session_bridge.note_exchange(session_id, user_id, user_text, reply, speaker_verified, forget_claimed=forget_claimed)
     except Exception:  # noqa: BLE001 - the save below must run whatever the bridge does
         pass
     try:
@@ -3795,7 +3795,7 @@ async def _schedule_voice_chat_save(
 @_erase_gate.scheduled_at_call("user_id")
 async def _run_voice_memory_passes(
     user_text: str, reply: str, user_id: str, session_id: str,
-    speaker_verified: Optional[bool] = None, interrupted: bool = False,
+    speaker_verified: Optional[bool] = None, interrupted: bool = False, forget_claimed: bool = False,
 ) -> None:
     """Run both memory extraction passes for a completed voice exchange.
 
@@ -3808,12 +3808,16 @@ async def _run_voice_memory_passes(
     person-facts (the two person extractors) are not self-assertions and are unaffected.
 
     ``interrupted`` = the streamed reply ended early (barge-in / disconnect): only the struggle detector reads it.
+    ``forget_claimed`` = the forget route owned the turn (``DispatchResult.forget_claimed``): its forget is finished, so nothing below
+    reads the words and nothing is captured, not even for a named guest (mirrors chat's hook).
     """
     try:  # a person's turn just completed on this lane (fast paths never enter the brain slot): the post-turn passes below are fresh
         import brain_slot_guard
         brain_slot_guard.note_turn_completed()
     except Exception:  # noqa: BLE001
         pass
+    if forget_claimed:
+        return
     try:  # the struggle detector (post-turn, already off the reply path; a bounded put_nowait that never raises)
         import struggle_detector
 
@@ -3860,6 +3864,14 @@ async def _run_voice_memory_passes(
 
             if _mp.is_off_record(user_id, user_text):
                 logger.info("OFF_RECORD user=%s skipped=memory_passes lane=voice", user_id)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        # Mirror of the chat-lane guard: a forget instruction is never mined back into the thing it forgot.
+        try:
+            import forget_route
+
+            if forget_route.decide(user_text) is not None:
                 return
         except Exception:  # noqa: BLE001
             pass
@@ -4056,7 +4068,8 @@ def _whole_utterance_is_private(text: str) -> bool:
         import memory_provenance as _mp
         import turn_forget as _tf
 
-        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text))
+        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text)
+                    or _tf.claimed(text))
     except Exception:  # noqa: BLE001
         return True
 
@@ -4762,6 +4775,203 @@ async def voice_command(
     except Exception as _cf_exc:
         logger.debug("voice/command feedback record failed (non-fatal): %s", _cf_exc)
 
+    async def _show_words() -> None:
+        """The user's words and the thinking state on the panel's voice overlay."""
+        # Show the user's words in the voice overlay before processing.
+        try:
+            from push import broadcaster as _bc
+            _warn_if_panel_deaf(panel_id)
+            _tx = _bc.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": text})
+            if not _spec_turn:
+                await _tx
+            else:
+                _spawn_bg(_tx)   # B1.1: a speculative prefix's words reach the screen only on commit (deferred like history)
+        except Exception:
+            pass
+
+        # Broadcast thinking state so orb shows processing animation.
+        try:
+            from push import broadcaster as _bc
+            await _bc.broadcast(_panel_channel(panel_id), "voice:thinking", {"panel_id": panel_id})
+        except Exception:
+            pass
+
+    async def _answer_from_tier(_xresult, intent: Optional[str] = None) -> dict:
+        """Speak, save and return a deterministic tier's reply (the shared core's `DispatchResult`)."""
+        reply_text = _xresult.reply
+        if getattr(_xresult, "tier", "") != "transcript_check":     # the ask's own answer never carries a second ask
+            reply_text = await _transcript_check.append_to_reply(reply_text, text, effective_user, session_id)
+        if getattr(_xresult, "tier", "") not in ("transcript_check", "pull", _notification_tail.TIER):   # one line per reply; the pull says it
+            # never on a replay instrument's turn (the ``replay-`` panel ids the harness uses): the streaming path's replay_isolation rule
+            reply_text = await _notification_tail.append_to_reply(reply_text, text, effective_user, session_id,
+                                                                  replay=_suppress_ui_broadcast(panel_id))
+        _ui = (_xresult.ui or {}).get("kind")
+        # a WRITE (an event / reminder just made, cancelled or changed) keeps its card in the panel's queue, as the quick
+        # create / cancel sites do; a read-out stays panel-direct only
+        _ui_write = str(getattr(_xresult, "intent", "") or "").rsplit("_", 1)[-1] in ("create", "cancel", "update", "delete")
+        try:
+            if _ui == "weather":
+                await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key, deliver_to=_deliver_to)
+            elif _ui == "calendar":
+                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write, deliver_to=_deliver_to)
+            elif _ui == "reminder":
+                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write, deliver_to=_deliver_to)
+        except Exception:
+            pass
+        _xaudio_b64: Optional[str] = None
+        _xct = "audio/wav"
+        if not stream:
+            _xaudio = await synthesize({"text": reply_text}, caller=caller)
+            _xaudio_b64 = base64.b64encode(_xaudio.body).decode("ascii")
+            _xct = _xaudio.media_type
+        try:
+            from push import broadcaster as _bc_xd
+            await _bc_xd.broadcast(_panel_channel(panel_id), "voice:responding", {"panel_id": panel_id, "text": reply_text})
+            await _bc_xd.broadcast(_panel_channel(panel_id), "voice:done", {"panel_id": panel_id})
+        except Exception:
+            pass
+        _forgot = {"forget_claimed": True} if getattr(_xresult, "forget_claimed", False) else {}      # one fact for every step after the reply
+        await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified, **_forgot)
+        _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified, **_forgot))
+        return {
+            "ok": True, "panel_id": panel_id, "reply": reply_text,
+            "audio_base64": _xaudio_b64, "content_type": _xct,
+            "intent": intent or f"expert:{_xresult.domain}:{_xresult.intent}",
+        }
+
+    # ── Pass 3 B3/B4: scope gate + PIN challenge ─────────────────────────────
+    _UNREAD_INTENT = object()
+
+    async def _scope_gate(scope_intent: Any = _UNREAD_INTENT, *, forget: str = "") -> Optional[dict]:
+        """The reply that ends the turn when its speaker may not have what it asks for (blocked role, PIN challenge), else None.
+        ``forget``: the intent the forget route has claimed the turn as. WHO is asking is settled as for anything personal (nobody known = the PIN
+        challenge), but no role setting is asked: a person can always forget their own things, and that is all the route reaches.
+        DECIDE, then record, then act: a record or a step of the answer that fails never changes what was decided."""
+        # Check if this utterance needs a known user. If so, and we have none,
+        # challenge via panel_auth rather than leaking personal data to guest.
+        if os.environ.get("ZOE_VOICE_IDENT", "").strip() not in ("1", "true"):
+            return None
+        # outside the `try` below: a gate that cannot load ends the turn, it is never skipped
+        from guest_policy import can_use_voice_intent as _can_use_voice_intent, record_policy_decision as _record_guest_policy
+
+        _voice_policy_user = {"user_id": _scope_identity_user or "guest", "role": "user" if _has_scope_identity else "guest"}
+        _known = "auth_ok" if _scope_identity_user else "guest_allowed"
+        if forget:                       # nothing is looked up, so nothing can fail: who is asking is the whole question
+            _scope_name, _scope_action, _scope_allowed = "user_scoped", forget, True
+            _verdict = _known if _scope_identity_user else "auth_required"
+        else:
+            try:
+                from voice_scope import classify as _vscope
+                from intent_router import detect_intent as _detect_scope
+
+                # log_miss=False: this turn's miss, if it is one, is written once, by the keyword matcher above
+                _scope_intent = _detect_scope(text, log_miss=False) if scope_intent is _UNREAD_INTENT else scope_intent
+                _scope = _vscope(text, _scope_intent)
+                _scope_name, _scope_action, _scope_allowed = _scope.scope, _scope.intent_name or "text", True
+                if _scope.intent_name:
+                    # Detached-task safety: dedicated connection, not the released request db.
+                    try:
+                        from db_pool import get_db_ctx as _get_db_ctx
+                        async with _get_db_ctx() as _scopeconn:
+                            _scope_allowed = await _can_use_voice_intent(_scopeconn, _voice_policy_user, _scope.intent_name)
+                    except Exception:
+                        # Dedicated conn unavailable: request db (valid on the awaited path);
+                        # else fail closed.
+                        try:
+                            _scope_allowed = await _can_use_voice_intent(db, _voice_policy_user, _scope.intent_name)
+                        except Exception:
+                            logger.warning("voice auth (scope) failed on both conns intent=%s", _scope.intent_name)
+                            _scope_allowed = False
+            except Exception as _scope_exc:
+                logger.debug("voice/command scope gate failed (non-fatal): %s", _scope_exc)
+                return None
+            if _scope_name == "user_scoped" and not _scope_identity_user:
+                _verdict = "auth_required"
+            else:
+                _verdict = _known if _scope_allowed else "blocked"
+
+        try:
+            logger.info(
+                "voice/scope panel=%s scope=%s intent=%s allowed=%s ident=%s policy_role=%s",
+                panel_id, _scope_name, _scope_action, _scope_allowed, _scope_identity_user, _voice_policy_user.get("role"),
+            )
+            _record_guest_policy(_verdict, surface="voice", resource="scope_gate", action=_scope_action)
+        except Exception as _record_exc:  # noqa: BLE001 - the decision stands
+            logger.warning("voice/command scope decision not recorded (%s)", type(_record_exc).__name__)
+
+        if _verdict not in ("auth_required", "blocked"):
+            return None
+        _refusal, _status = "That request is blocked for this role. Please sign in with an allowed profile.", "role_blocked"
+        if _verdict == "auth_required":
+            try:
+                return await _request_voice_identity_challenge(
+                    panel_id=panel_id,
+                    deliver_to=_deliver_to,
+                    text=text,
+                    session_id=session_id,
+                    caller=caller,
+                    reason="Voice command needs identity. Enter your PIN to continue.",
+                )
+            except Exception as _auth_exc:  # noqa: BLE001 - refused all the same, never answered as a guest
+                logger.warning("voice/command scope challenge failed (%s)", type(_auth_exc).__name__)
+                _refusal, _status = ("I need to know who's asking before I can do that. I could not open the authentication screen just now.",
+                                     "auth_unavailable")
+        _refusal_b64, _refusal_type = None, "audio/wav"
+        try:
+            _refusal_audio = await synthesize({"text": _refusal}, caller=caller)
+            _refusal_b64, _refusal_type = base64.b64encode(_refusal_audio.body).decode("ascii"), _refusal_audio.media_type
+        except Exception as _tts_exc:  # noqa: BLE001 - a refusal nobody could speak is still a refusal
+            logger.warning("voice/command scope refusal TTS failed (%s)", type(_tts_exc).__name__)
+        return {
+            "ok": True,
+            "panel_id": panel_id,
+            "reply": _refusal,
+            "status": _status,
+            "audio_base64": _refusal_b64,
+            "content_type": _refusal_type,
+        }
+
+    # Who these words are attributed to, for the confirmation window: on a panel the server-verified speaker (a claim the
+    # gate accepted, or the PIN replay) - never the panel's recent-user fallback, which is what let anyone's "yes" run
+    # another member's pending write (2026-11-02); for a member's own session (desktop, Telegram) the session itself.
+    _confirm_speaker = identified_user_id if _panel_caller else effective_user
+
+    import fast_tiers as _fp_conv
+    import forget_route as _forget_route
+
+    async def _claimed_forget() -> Optional[dict]:
+        """The answer when these words are a forget instruction (``forget_route.decide``), else None."""
+        claim = _forget_route.decide(text)
+        if claim is None:
+            return None
+        waiting = _PENDING_CONFIRMATIONS.get(panel_id)
+        if waiting and waiting.get("speaker") == _confirm_speaker:
+            # the member moved on: a "yes" to what Zoe says next must not run the write that was waiting (another voice's is left alone)
+            del _PENDING_CONFIRMATIONS[panel_id]
+        await _show_words()
+        safe = await _fp_conv.distress(text, effective_user)
+        if safe is not None:
+            return await _answer_from_tier(safe)
+        answered = await _scope_gate(forget=claim.name)
+        if answered is not None:
+            return answered
+        member = _scope_identity_user or "guest"
+        done = await _fp_conv.resolve(
+            text, member, session_id, channel="voice", phase="forget",
+            extra_ctx={"db": db, "panel_id": panel_id, "speaker_verified": _speaker_verified, "scope_user": _scope_identity_user},
+        ) or await _forget_route.answer(text, member, speaker_verified=_speaker_verified, lane="voice")
+        return await _answer_from_tier(done)
+
+    # A forget instruction is the forget route's (forget_route): never the brain's, and never the ANSWER to something open on this
+    # panel (the item card would read it as a spelling, a form as a field, a waiting write as a "no") or a card's or keyword's. So it
+    # comes before everything below that can end the turn, and after what comes first for any words: lock / sign out, the PIN step-up,
+    # then (inside) the distress hand-off and the identity half of the scope gate, because it erases: it acts only for the member they
+    # settled on (nobody = a guest, who has nothing). No role setting can block it. A new early return above this line must be listed in
+    # tests/test_forget_first.py, with the reason it may come before a forget.
+    _forget_out = await _claimed_forget()
+    if _forget_out is not None:
+        return _forget_out
+
     # ── The just-added item card (ZOE_PANEL_EVENT_CARD; off = this one flag read, nothing else): while the requester's card is
     # open, a follow-up turn's edit, "no" / "cancel" / "undo" or "yes" acts on the SAVED item by id; a new wake word closes it.
     if _pec.enabled():
@@ -4776,7 +4986,7 @@ async def voice_command(
         if _card_said is not None:
             _card_reply = _card_said.line
             _card_audio = await synthesize({"text": _card_reply}, caller=caller)
-            if _card_said.mark and _pic.forgot_since(_card_said.mark) and _card_reply != _pic.OK_LINE:
+            if _card_said.mark and _pic.forgot_since(_card_said.mark, _card_reply) and _card_reply != _pic.OK_LINE:
                 _card_reply = _pic.OK_LINE      # a forget landed while the line was made: none of the item's words
                 _card_audio = await synthesize({"text": _card_reply}, caller=caller)
             return {
@@ -4954,10 +5164,6 @@ async def voice_command(
         logger.debug("voice form routing failed (non-fatal): %s", _af_outer_exc)
 
     # ── Voice confirmation: check if we're waiting for yes/no ─────────────
-    # Who these words are attributed to, for the confirmation window: on a panel the server-verified speaker (a claim the
-    # gate accepted, or the PIN replay) - never the panel's recent-user fallback, which is what let anyone's "yes" run
-    # another member's pending write (2026-11-02); for a member's own session (desktop, Telegram) the session itself.
-    _confirm_speaker = identified_user_id if _panel_caller else effective_user
     from user_filters import is_unidentified as _user_filters_is_unidentified
     pending = _PENDING_CONFIRMATIONS.get(panel_id)
     if pending:
@@ -5055,66 +5261,7 @@ async def voice_command(
                         "audio_base64": audio_b64_can, "content_type": ct_can}
             # Not a clear yes/no — fall through to normal processing (treat as new command)
 
-    # Show the user's words in the voice overlay before processing.
-    try:
-        from push import broadcaster as _bc
-        _warn_if_panel_deaf(panel_id)
-        _tx = _bc.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": text})
-        if not _spec_turn:
-            await _tx
-        else:
-            _spawn_bg(_tx)   # B1.1: a speculative prefix's words reach the screen only on commit (deferred like history)
-    except Exception:
-        pass
-
-    # Broadcast thinking state so orb shows processing animation.
-    try:
-        from push import broadcaster as _bc
-        await _bc.broadcast(_panel_channel(panel_id), "voice:thinking", {"panel_id": panel_id})
-    except Exception:
-        pass
-
-    async def _answer_from_tier(_xresult, intent: Optional[str] = None) -> dict:
-        """Speak, save and return a deterministic tier's reply (the shared core's `DispatchResult`)."""
-        reply_text = _xresult.reply
-        if getattr(_xresult, "tier", "") != "transcript_check":     # the ask's own answer never carries a second ask
-            reply_text = await _transcript_check.append_to_reply(reply_text, text, effective_user, session_id)
-        if getattr(_xresult, "tier", "") not in ("transcript_check", "pull", _notification_tail.TIER):   # one line per reply; the pull says it
-            # never on a replay instrument's turn (the ``replay-`` panel ids the harness uses): the streaming path's replay_isolation rule
-            reply_text = await _notification_tail.append_to_reply(reply_text, text, effective_user, session_id,
-                                                                  replay=_suppress_ui_broadcast(panel_id))
-        _ui = (_xresult.ui or {}).get("kind")
-        # a WRITE (an event / reminder just made, cancelled or changed) keeps its card in the panel's queue, as the quick
-        # create / cancel sites do; a read-out stays panel-direct only
-        _ui_write = str(getattr(_xresult, "intent", "") or "").rsplit("_", 1)[-1] in ("create", "cancel", "update", "delete")
-        try:
-            if _ui == "weather":
-                await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key, deliver_to=_deliver_to)
-            elif _ui == "calendar":
-                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write, deliver_to=_deliver_to)
-            elif _ui == "reminder":
-                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write, deliver_to=_deliver_to)
-        except Exception:
-            pass
-        _xaudio_b64: Optional[str] = None
-        _xct = "audio/wav"
-        if not stream:
-            _xaudio = await synthesize({"text": reply_text}, caller=caller)
-            _xaudio_b64 = base64.b64encode(_xaudio.body).decode("ascii")
-            _xct = _xaudio.media_type
-        try:
-            from push import broadcaster as _bc_xd
-            await _bc_xd.broadcast(_panel_channel(panel_id), "voice:responding", {"panel_id": panel_id, "text": reply_text})
-            await _bc_xd.broadcast(_panel_channel(panel_id), "voice:done", {"panel_id": panel_id})
-        except Exception:
-            pass
-        await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
-        _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
-        return {
-            "ok": True, "panel_id": panel_id, "reply": reply_text,
-            "audio_base64": _xaudio_b64, "content_type": _xct,
-            "intent": intent or f"expert:{_xresult.domain}:{_xresult.intent}",
-        }
+    await _show_words()
 
     # ── The conversation tiers, FIRST - in chat's order ───────────────────────
     # Chat runs `fast_tiers.resolve` before any intent of its own. This lane used to run its confirmation gate, Skybridge cards,
@@ -5123,8 +5270,6 @@ async def voice_command(
     # hand. Now the same tiers answer on both lanes: `phase="conversation"` is the half about WHAT THE PERSON JUST SAID; the domain
     # half (Tier-0, router, experts) still runs where it always did, below this lane's cards and intents.
     try:
-        import fast_tiers as _fp_conv
-
         _conv_result = await _fp_conv.resolve(
             text, effective_user, session_id,
             channel="voice",
@@ -5148,7 +5293,7 @@ async def voice_command(
         import stt_snap as _stt_snap
 
         _snap_mode = _stt_snap.mode()
-        if _snap_mode != "off" and not _stt_snap.expert_may_claim(_router_decision):
+        if _snap_mode != "off" and not _stt_snap.expert_may_claim(_router_decision) and _forget_route.decide(text) is None:
             _snap_decision = _stt_snap.decide(
                 text, context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None)
             _snap = _snap_decision.snap
@@ -5203,6 +5348,10 @@ async def voice_command(
                     _stt_snap.note_struggle(_snap, "acted", turn_text=text)
     except Exception as _snap_exc:
         logger.warning("voice/command stt snap failed (non-fatal): %s", _snap_exc)
+
+    _forget_out = await _claimed_forget()     # again: a confirmed or snapped command ("Did you mean ...?" - "yes") rewrote the words above
+    if _forget_out is not None:
+        return _forget_out
 
     # ── Device confirm guard (ZOE_DEVICE_CONFIRM_GUARD, default ON; device_confirm.py) ──
     # A quiet "turn on the light" heard as a sound-alike ("shone the lots", "two of the one"): nothing claims it, and the brain
@@ -5813,22 +5962,24 @@ async def voice_command(
                             utt=_card_utt if isinstance(_card_utt, str) else "")
                         reply_text = _added.line
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        if _added.forgotten or _pic.forgot_since(_card_mark):
+                        _card_title = _cal_form_data.get("title")
+                        if _added.forgotten or _pic.forgot_since(_card_mark, _added.line, _card_title):
                             # a forget overtook the save or the line: none of the item's words are said or shown
                             if not _added.forgotten:
                                 reply_text = _pic.OK_LINE
                                 _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                            # ... and the turn is not stored when the forget is about it: a member erase, or an entity forget
-                            # naming the event's title or the turn's words (an entity forget moves no erase generation, so the
-                            # memory passes' gate would not catch it, and the chat save has none). An unrelated forget keeps it.
-                            if await _pic.forget_touches(_card_mark, (text, _cal_form_data.get("title"))):
-                                return {
-                                    "ok": True, "panel_id": panel_id, "reply": reply_text,
-                                    "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
-                                    "content_type": _cal_audio.media_type,
-                                }
                         elif _added.card_id:
                             _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
+                        # ... and the turn is not stored when the forget is about it: a member erase, or a forget of something the
+                        # event's title or the turn's words name (no such forget moves an erase generation, so the memory passes'
+                        # gate would not catch it, and the chat save has none). An unrelated forget keeps it.
+                        if (_added.forgotten or _pic.forgot_since(_card_mark, text, _card_title)) \
+                                and await _pic.forget_touches(_card_mark, (text, _card_title)):
+                            return {
+                                "ok": True, "panel_id": panel_id, "reply": reply_text,
+                                "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
+                                "content_type": _cal_audio.media_type,
+                            }
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
                             await _broadcast_action_form_panel(
@@ -6152,77 +6303,10 @@ async def voice_command(
     except Exception as _xd_exc:
         logger.warning("voice/command expert dispatch failed (non-fatal): %s", _xd_exc)
 
-    # ── Pass 3 B3/B4: scope gate + PIN challenge ─────────────────────────────
-    # Check if this utterance needs a known user. If so, and we have none,
-    # challenge via panel_auth rather than leaking personal data to guest.
-    _ident_for_scope = _scope_identity_user
-    if os.environ.get("ZOE_VOICE_IDENT", "").strip() in ("1", "true"):
-        try:
-            from voice_scope import classify as _vscope, ScopeDecision as _SD
-            from intent_router import detect_intent as _detect_scope
-            _scope_intent = _detect_scope(text) if "_pub_intent" not in dir() else locals().get("_pub_intent")
-            _scope: _SD = _vscope(text, _scope_intent)
-            _scope_action = _scope.intent_name or "text"
-            _scope_allowed = True
-            if _scope.intent_name:
-                # Detached-task safety: dedicated connection, not the released request db.
-                try:
-                    from db_pool import get_db_ctx as _get_db_ctx
-                    async with _get_db_ctx() as _scopeconn:
-                        _scope_allowed = await _can_use_voice_intent(_scopeconn, _voice_policy_user, _scope.intent_name)
-                except Exception:
-                    # Dedicated conn unavailable: request db (valid on the awaited path);
-                    # else fail closed.
-                    try:
-                        _scope_allowed = await _can_use_voice_intent(db, _voice_policy_user, _scope.intent_name)
-                    except Exception:
-                        logger.warning("voice auth (scope) failed on both conns intent=%s", _scope.intent_name)
-                        _scope_allowed = False
-            logger.info(
-                "voice/scope panel=%s scope=%s intent=%s allowed=%s ident=%s policy_role=%s",
-                panel_id, _scope.scope, _scope.intent_name, _scope_allowed,
-                _ident_for_scope, _voice_policy_user.get("role"),
-            )
-            if _scope.intent_name and not _scope_allowed and not (_scope.scope == "user_scoped" and not _ident_for_scope):
-                _record_guest_policy(
-                    "blocked",
-                    surface="voice",
-                    resource="scope_gate",
-                    action=_scope_action,
-                )
-                _blocked_phrase = "That request is blocked for this role. Please sign in with an allowed profile."
-                _blocked_audio = await synthesize({"text": _blocked_phrase}, caller=caller)
-                return {
-                    "ok": True,
-                    "panel_id": panel_id,
-                    "reply": _blocked_phrase,
-                    "status": "role_blocked",
-                    "audio_base64": base64.b64encode(_blocked_audio.body).decode("ascii"),
-                    "content_type": _blocked_audio.media_type,
-                }
-            if _scope.scope == "user_scoped" and not _ident_for_scope:
-                _record_guest_policy(
-                    "auth_required",
-                    surface="voice",
-                    resource="scope_gate",
-                    action=_scope_action,
-                )
-                return await _request_voice_identity_challenge(
-                    panel_id=panel_id,
-                    deliver_to=_deliver_to,
-                    text=text,
-                    session_id=session_id,
-                    caller=caller,
-                    reason="Voice command needs identity. Enter your PIN to continue.",
-                )
-            _record_guest_policy(
-                "guest_allowed" if not _ident_for_scope else "auth_ok",
-                surface="voice",
-                resource="scope_gate",
-                action=_scope_action,
-            )
-        except Exception as _scope_exc:
-            logger.debug("voice/command scope gate failed (non-fatal): %s", _scope_exc)
+    # ── Pass 3 B3/B4: scope gate + PIN challenge (`_scope_gate`, above) ─────
+    _scope_answer = await _scope_gate(_pub_intent if "_pub_intent" in dir() else _UNREAD_INTENT)
+    if _scope_answer is not None:
+        return _scope_answer
 
     # Forward to chat pipeline.
     reply_text = ""
@@ -6726,7 +6810,7 @@ async def voice_command(
                         _panel_compose.offer(
                             panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
                             routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
-                            viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope),
+                            viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _scope_identity_user),
                             degraded=(final_reply == _FALLBACK_PHRASE),
                         )
                     try:
@@ -7708,11 +7792,15 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # Zoe asks "Sorry, what was that?" INSTEAD of the brain: no transcript broadcast, no memory write; the question opens the panel's normal
     # follow-up window and the repeat is answered whatever it is (one clarification in a row). Never on a speculative turn. Fail-open.
     # Flag off: ``mode()`` is one env read and nothing else runs. Doc: docs/knowledge/voice-pipeline.md, mishear_clarify.py.
+    import forget_route as _forget_route_ts
+
+    # neither canned line below may answer a forget instruction (voice_command gives it to the forget route)
+    _is_a_forget = _forget_route_ts.decide(_normalize_voice_command_text(transcript)) is not None
     _mc = None
     _mc_text = transcript
     try:
         import mishear_clarify as _mishear
-        if _mishear.mode() != "off" and _spec_gate is None:
+        if _mishear.mode() != "off" and _spec_gate is None and not _is_a_forget:
             _mc_text = _normalize_voice_command_text(transcript)
 
             def _mc_route(_t: str):
@@ -7795,7 +7883,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         )
         _fast_ack = None
         _fast_flags: dict = {}
-        if conversation_opener_enabled():
+        if conversation_opener_enabled() and not _is_a_forget:
             _in_conv = bool((payload or {}).get("conversation"))
             _opener = maybe_conversation_opener(transcript)
             if _opener:

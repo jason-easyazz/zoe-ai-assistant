@@ -86,8 +86,13 @@ whose time ran out answers `gone` to anyone).
   its SQL (`panel_event_card._CheckedDb`: the brain's calendar tool runs on a connection that checks before each writing
   statement). A forget during a revision is never announced: before the SQL the write does not happen; after it the row is
   the member's like any other row.
-- A forget or member delete of the requester (`forget_redact.clear_calendar_memo` -> `panel_item_card.forget_member`,
-  synchronous) closes their open cards and drops their words from memory. A forget landing while Zoe's line is made: the
+- A member delete of the requester (`forget_redact.clear_calendar_memo` -> `panel_item_card.forget_member`, synchronous) closes
+  all their open cards and drops their words from memory. A forget of one name or topic closes only the cards that name it
+  (`panel_item_card.close_naming`: the forget's own matcher, over the request, the line and every revision); a fact, a tapped or named note and "forget that" do the same, at the forget route's
+  one exit (`forget_route.exit_rules`, `forget_topic.names_it`), only once the forget has finished. A save, a change or a line still being made when it finishes shows and says nothing of it
+  (`panel_item_card.stamp`: hashes of the words for 60 s, matched by the same rule); the same words said after it are a new
+  statement; any other card stays
+  open and still takes revisions. A forget landing while Zoe's line is made: the
   line names nothing. The turn is neither saved to the chat nor mined for memory when that forget is ABOUT it
   (`panel_item_card.forget_touches`): a member erase of the requester, or an entity forget whose name the event's title or the
   turn's words mention, by the forget's own matcher (the tombstone, then the salted ledger, `memory_forgotten.matches`; an

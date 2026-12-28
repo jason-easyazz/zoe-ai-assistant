@@ -109,6 +109,9 @@ class DispatchResult:
     # dispatch). Set by fast_tiers; lets a channel recognise a fast-tier reply
     # (e.g. LiveKit's add_to_chat_ctx=False rule). Metadata only — never rendered.
     tier: str = ""
+    #: the forget route owned this turn (``forget_route`` / ``fast_tiers._forget_turn``, the only two that set it): its forget is over. The
+    #: lane hands this to its post-turn hook, which then runs no second forget and captures nothing. Never worked out again from the words.
+    forget_claimed: bool = False
 
 
 def is_enabled() -> bool:

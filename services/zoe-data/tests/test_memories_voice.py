@@ -1139,14 +1139,15 @@ def test_a_bare_command_after_the_wrong_tap_runs_and_is_not_the_correction(env):
         assert approved(env) == ["I live in Lisbon"], word
 
 
-# ── spoken writes need memories.review too (Codex + Greptile on #2144) ────────────────────────
-def test_a_child_cannot_forget_by_voice(env):
+# ── a spoken CORRECTION needs memories.review (Codex + Greptile on #2144); forgetting one's OWN note never does (#3156) ──────
+def test_a_child_forgets_their_own_note_by_voice(env):
     put(env, "I like jazz.", user=OTHER)
-    assert say("forget that I like jazz", OTHER) == mv.GROWN_UP_REPLY
-    assert approved(env, OTHER) == ["I like jazz."]
+    put(env, "I like jazz.")
+    assert say("forget that I like jazz", OTHER).startswith("Done")
+    assert approved(env, OTHER) == [] and approved(env) == ["I like jazz."]
 
 
-def test_a_member_without_review_cannot_forget_by_voice(env, monkeypatch):
+def test_a_member_without_review_forgets_their_own_note_and_corrects_nothing(env, monkeypatch):
     import guest_policy
     from fastapi import HTTPException
 
@@ -1154,10 +1155,14 @@ def test_a_member_without_review_cannot_forget_by_voice(env, monkeypatch):
         raise HTTPException(status_code=403, detail="no")
 
     monkeypatch.setattr(guest_policy, "require_feature_access", deny)
-    put(env, "I like jazz.")
-    assert say("forget that I like jazz", ME) == mv.NO_REVIEW_REPLY
-    assert approved(env) == ["I like jazz."]
+    put(env, "Swimming is on Friday")
+    rid = row_id(env, "Swimming")
+    mv.tap(PANEL, ME, rid, "Swimming is on Friday")
+    assert say("it's on Saturday", ME) == mv.NO_REVIEW_REPLY and approved(env) == ["Swimming is on Friday"]
     assert run(mv.forget_person(ME, "Marisol")) == mv.NO_REVIEW_REPLY
+    assert say("forget that swimming is on Friday", ME) is None                            # not this module's wording
+    assert say("forget that my swimming is on Friday", ME).startswith("Done")
+    assert approved(env) == []
 
 
 def test_an_adult_can_still_forget_by_voice(env):
@@ -1166,7 +1171,7 @@ def test_an_adult_can_still_forget_by_voice(env):
     assert "I like jazz." not in approved(env)
 
 
-def test_a_role_lookup_error_refuses_the_spoken_forget(env, monkeypatch):
+def test_a_role_lookup_error_does_not_stop_the_spoken_forget(env, monkeypatch):
     @contextlib.asynccontextmanager
     async def boom():
         raise RuntimeError("db down")
@@ -1174,22 +1179,25 @@ def test_a_role_lookup_error_refuses_the_spoken_forget(env, monkeypatch):
 
     monkeypatch.setattr(db_compat, "get_compat_db", boom)
     put(env, "I like jazz.")
-    assert say("forget that I like jazz", ME) == mv.NO_REVIEW_REPLY
-    assert approved(env) == ["I like jazz."]
+    assert say("forget that I like jazz", ME).startswith("Done")
+    assert approved(env) == []
 
 
-def test_a_child_tapped_forget_is_refused(env):
+def test_a_child_tapped_forget_takes_their_own_note(env):
     put(env, "Swimming is on Friday", user=OTHER)
     rid = row_id(env, "Swimming", OTHER)
     mv.tap(PANEL, OTHER, rid, "Swimming is on Friday")
-    assert say("forget it", OTHER) == mv.GROWN_UP_REPLY
+    assert say("it's on Saturday", OTHER) == mv.GROWN_UP_REPLY                             # a correction is still a grown-up's
     assert approved(env, OTHER) == ["Swimming is on Friday"]
+    mv.tap(PANEL, OTHER, rid, "Swimming is on Friday")
+    assert say("forget it", OTHER).startswith("Done")
+    assert approved(env, OTHER) == []
 
 
 # ── review round 2 on #2144 ───────────────────────────────────────────────────────────────────
 def test_a_command_after_the_wrong_tap_runs_even_when_the_permission_lookup_fails(env, monkeypatch):
     # the command guard runs BEFORE the memories.review lookup: "pause" is a command, not a memory write, so a lookup failure
-    # must not answer it with a memory-permission refusal. A real correction is still refused.
+    # must not answer it with a memory-permission refusal. A real correction is still refused, a forget of one's own note never is.
     put(env, "I live in Lisbon")
     rid = row_id(env, "Lisbon")
 
@@ -1202,8 +1210,11 @@ def test_a_command_after_the_wrong_tap_runs_even_when_the_permission_lookup_fail
     mv.tap(PANEL, ME, rid, "I live in Lisbon")
     assert say("pause", ME) is None
     mv.tap(PANEL, ME, rid, "I live in Lisbon")
-    assert say("forget it", ME) == mv.NO_REVIEW_REPLY
+    assert say("it's Porto", ME) == mv.NO_REVIEW_REPLY
     assert approved(env) == ["I live in Lisbon"]
+    mv.tap(PANEL, ME, rid, "I live in Lisbon")
+    assert say("forget it", ME).startswith("Done")
+    assert approved(env) == []
 
 
 def test_the_tapped_retry_waits_for_the_speculation_barrier(env, monkeypatch):
