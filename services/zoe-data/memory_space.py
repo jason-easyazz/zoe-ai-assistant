@@ -500,6 +500,55 @@ async def curated_locked(user_id: str, meta: Optional[dict]) -> bool:
     return not adult
 
 
+#: a forget that would take something a grown-up added: refused whole, and nothing is written
+LOCKED_REPLY = "A grown-up added that one for you, so I'll leave it as it is. Ask them to change it."
+LOCKED_ABOUT_REPLY = "A grown-up added something about that for you, so I haven't forgotten any of it. Ask them to change it."
+
+#: ... and one whose rows could not be read, so nobody knows whether it would
+UNREAD_REPLY = "I couldn't reach the memory store right now, so nothing was changed."
+
+
+async def any_locked(user_id: str, rows: Any) -> bool:
+    """Is any of ``rows`` one ``user_id`` may not remove (:func:`curated_locked`)? THE check of every forget that asks no role, made
+    BEFORE its first write: decide, then record, then act. A row a curator already removed (``rejected``) holds nothing back."""
+    for r in rows:
+        md = getattr(r, "metadata", None) or {}
+        if str(md.get("status") or "").lower() != "rejected" and await curated_locked(user_id, md):
+            return True
+    return False
+
+
+async def name_locked(user_id: str, name: str, *, svc: Any = None) -> str:
+    """The reply that refuses a forget of ``name``, or "": :func:`any_locked` over every row a forget of ``name`` would hide or take, whatever its status (an earlier version too). The
+    forget ledger hides a row by its words alone, so the store's own refusal to archive it comes too late. Rows that cannot be read:
+    refused as unreadable, unless ``user_id`` is known to be an adult (their forget is still recorded while the store is down, as before)."""
+    import forget_topic
+    from memory_forgotten import name_pattern
+
+    named = name_pattern(name)
+    groups = forget_topic.topic_groups(name) if forget_topic.is_possessive_thing(name) else []      # its reworded siblings go too
+
+    def takes(r: Any) -> bool:
+        md = getattr(r, "metadata", None) or {}
+        if str(md.get("origin") or "") != CURATED_ORIGIN or not pa._owns(md, user_id):
+            return False
+        text = getattr(r, "text", "") or ""
+        return bool(named.search(text) or named.search(str(md.get("retire_quote") or ""))
+                    or (groups and forget_topic.row_is_topic(groups, text, md)))
+
+    try:
+        svc = svc or pa._svc_default()
+        if hasattr(svc, "list_all_rows_strict"):
+            rows = await svc.list_all_rows_strict(user_id=user_id, include_expired=True)
+        else:
+            rows = [r for st in ("approved", "pending", "disputed", *RETIRED_STATUSES)
+                    for r in await svc.list_by_status(user_id=user_id, status=st, limit=1000, strict=True)]
+        return LOCKED_ABOUT_REPLY if await any_locked(user_id, [r for r in rows if takes(r)]) else ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("memory_space: rows not readable for the lock check (%s)", type(exc).__name__)
+        return UNREAD_REPLY if await curated_locked(user_id, {"origin": CURATED_ORIGIN}) else ""
+
+
 #: the statuses of a row a correction or a consolidation retired: still the member's words, so a forget asked by one of their
 #: ids (a page loaded before the correction) takes it, and with it the whole history
 RETIRED_STATUSES = ("superseded", "archived")
@@ -738,6 +787,8 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         return "protected"
     # the WHOLE history and every twin's history, read before anything changes (raises: retryable, nothing changed)
     twins, chain = await history_of(user_id, ref, svc=svc)
+    if await any_locked(user_id, [*twins, *chain]):
+        return "protected"
     import os_shadow
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)

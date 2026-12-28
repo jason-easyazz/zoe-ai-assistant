@@ -70,6 +70,10 @@ A static test pins that `memories_voice.py` and `routers/memories_card.py` never
   exist yet (P7 builds the curator grant); the guard is in place for when they do.
 - **Owner D6:** forgetting a person keeps the member's own calendar events and list items (the cascade only unlinks an attendee);
   pinned statically.
+- **A grown-up's note stops the whole forget, first:** every forget that asks no role (one note, a person, a topic or a named note; card,
+  page, voice or chat) checks `memory_space.any_locked` / `name_locked` BEFORE it records or erases anything. One locked row (an earlier
+  version or a twin included) refuses it whole: no tombstone, no forget ledger entry, no erase. Pinned in
+  `tests/test_forget_curated_lock.py`.
 - **Forget asks no role; a correction does:** on the card and on the phone / touch Memories page, "Forget" on one's own note, and on a
   person from the card (still behind the fresh PIN), asks no role: a person can always forget their own things, children included.
   "That's wrong" / "Not right" is a correction and asks `memories.review`.

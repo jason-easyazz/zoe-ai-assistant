@@ -1744,6 +1744,10 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
         if ref is None:              # not found among the asker's rows: nothing was erased, so never "it's gone"
             mp.clear_explained(user_id)
             return FORGET_NOT_FOUND_REPLY
+        import memory_space
+
+        if await memory_space.curated_locked(user_id, ref.metadata):
+            return memory_space.LOCKED_REPLY
         if str((ref.metadata or {}).get("status") or "approved").lower() != "approved":
             # the row was rejected already - possibly by an earlier "forget it" whose word erase failed: finish that job (idempotent)
             try:
@@ -1779,6 +1783,8 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
             return f"Done - I forgot: \"{trim((ref.text or '').strip(), 80)}\"." if left else FORGET_GONE_REPLY
         twins = await twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops the forget BEFORE it starts
         twins += await earlier_versions(user_id, ref, svc=svc)          # ... and the versions it replaced go with it
+        if await memory_space.any_locked(user_id, twins):          # before anything is written
+            return memory_space.LOCKED_REPLY
         await _speculation_barrier()
         plan = await _plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST, before the reject
         done = await svc.review(ref.id, decision="reject", actor=user_id, note="forget_explained", acting=acting)

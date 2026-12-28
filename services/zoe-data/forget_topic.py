@@ -576,6 +576,14 @@ async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory
                     logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
 
 
+def _locked(res: Result, walls: Any = None) -> Result:
+    """``res`` refused for a note a grown-up added: nothing was changed, so the member's pending corrections stay too (``forget``)."""
+    res.locked = True          # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
+    if walls is not None:
+        walls.checking = True
+    return res
+
+
 async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None,
                   walls: Any = None) -> Result:
     res = Result()
@@ -628,6 +636,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # ``ARCHIVE_NOTE``, and with physical erase on a finished forget erases every one, so one still in the store is a leftover of a
     # forget that did not finish (``_leftovers``). The walk starts from them too, as from a remembered row: after a restart, saying
     # the forget again finishes it. Nothing new is stored. An unreadable listing: nothing changed, not confirmed.
+    import memory_space
     from memory_service import physical_erase_enabled
 
     erase_on = physical_erase_enabled()
@@ -652,8 +661,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     walk_ran = bool(rows or resumed or leftovers) and hasattr(svc, "list_all_rows_strict")
     if walk_ran:
         try:
-            import memory_space
-
             order, have, by_id = await _spend(inline, len(rows), _walk_start, rows)
             # the earlier attempt's rows (archived by now): the walk continues from them (every per-row step in ``_spend``)
             todo, walked_ids = await _spend(inline, len(state.get("known") or ()), _resume_todo, state, have)
@@ -702,6 +709,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             order = await _spend(inline, len(order) + len(state.get("known") or ()),
                                  lambda: list(dict.fromkeys([*order, *(state.get("known") or ())])))
         res.found = len(rows)
+    if await memory_space.any_locked(user_id, [*rows, *hidden_history]):     # a grown-up's note, or an earlier version or a twin
+        return _locked(res, walls)                                           # of one: refused whole, before anything is written
     # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``.
     # An already-hidden row's only step left is the physical erase: with erase off it has none, so it is not handed downstream
     hidden_history = hidden_history if erase_on else []
@@ -1006,6 +1015,10 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
+    import memory_space
+
+    if await memory_space.any_locked(user_id, rows):
+        return _locked(Result(found=len(rows)))
     if (user_id, _topic_key(topic_groups(topic))) in _RESUME:      # a forget already begun is never refused midway (``_forget``)
         return None
     return Result(found=len(rows), too_many=True) if await _too_many(rows, topic_groups(topic, spellings=False), also, inline) else None
@@ -1221,6 +1234,10 @@ async def nothing_saved_reply(svc: Any, user_id: str, words: str, *, entity: boo
 
 def reply(res: Result, topic: str) -> str:
     """The honest sentence for a ``Result``."""
+    if getattr(res, "locked", False):
+        import memory_space
+
+        return memory_space.LOCKED_ABOUT_REPLY
     if res.store_down and getattr(res, "walk_incomplete", False):
         return UNFINISHED_REPLY
     if res.store_down:
@@ -1250,7 +1267,7 @@ def reply(res: Result, topic: str) -> str:
 
 def _finished(res: Result, topic: str) -> None:
     """Tell the forget route's exit that the topic is forgotten (``turn_forget.finished``): something was found and every step held."""
-    if not (_nothing_found(res) or res.store_down or res.too_many or res.failed or getattr(res, "walk_incomplete", False)):
+    if not (_nothing_found(res) or getattr(res, "locked", False) or res.store_down or res.too_many or res.failed or getattr(res, "walk_incomplete", False)):
         import turn_forget
 
         turn_forget.finished(topic)
@@ -1373,7 +1390,7 @@ async def forget_siblings(user_id: str, name: str, *, acting: "Optional[memory_a
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget_topic: sibling forget failed (%s)", type(exc).__name__)
         res = Result(store_down=True)
-    if res.store_down or res.too_many or res.failed:
+    if getattr(res, "locked", False) or res.store_down or res.too_many or res.failed:
         return 0, " " + reply(res, name)
     return res.forgotten, ""
 
@@ -1573,7 +1590,7 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
     if res.store_down and head:
         return (head + ", but I couldn't reach my memory just now, so I can't say the rest is forgotten. "
                 + UNTIL_FINISHED + kept)
-    if res.store_down or res.too_many or res.failed:
+    if getattr(res, "locked", False) or res.store_down or res.too_many or res.failed:
         return (head + ". " if head else "") + reply(res, topic) + kept
     remembered = res.forgotten or res.turns_retracted or res.words_erased or res.finished_earlier
     logger.info("forget_topic: user=%s notes_deleted=%d shared_left=%d", user_id, deleted, others)
@@ -1595,8 +1612,8 @@ async def _notes_still_saying(user_id: str, res: Result, topic: str, live: Optio
     "forgotten" while the member's own notes still say it: the tail names how many, and how to delete them. ``live`` / ``residue``:
     the ONE read ``execute`` made before the forget (None: it failed, and the tail says the notes could not be checked). Notes the
     member ALREADY deleted (their rows keep the words) are erased here, at most ``RESIDUE_CAP`` (``_clear_residue``), never counted
-    as theirs to ask about. Nothing is written when the forget did not run (store down, too many). Never raises."""
-    if res.store_down or res.too_many:
+    as theirs to ask about. Nothing is written when the forget did not run (store down, too many, a grown-up's note). Never raises."""
+    if res.store_down or res.too_many or getattr(res, "locked", False):
         return ""
     if live is None:
         return " I couldn't check your notes just now, so one may still mention it."

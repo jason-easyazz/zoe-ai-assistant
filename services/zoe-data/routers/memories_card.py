@@ -153,6 +153,8 @@ async def act(body: _Act, request: Request, card: prc.Card = Depends(_require_ca
         if not await fresh_pin(card, caller):
             raise HTTPException(status_code=403, detail=PIN_DETAIL)
         reply = await mv.forget_person(card.member_id, it["ref"], ask_role=False)
+        if reply == memory_space.LOCKED_ABOUT_REPLY:
+            raise HTTPException(status_code=409, detail="curated")      # a grown-up's note names them: nothing was changed
         card.items.pop(body.item, None)
         out = {"ok": True, "note": reply or NOTE_FORGOTTEN}
     else:

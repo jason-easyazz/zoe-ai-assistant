@@ -70,7 +70,7 @@ RETRY_TTL_S = 300.0
 WHICH_REPLY = "I've got more than one note like that. Say a bit more about which one."
 #: a forget whose words hold nothing to match ("forget that I am") and recall has nothing near: never "nothing to forget"
 REPHRASE_REPLY = "I didn't catch what to forget there. Tell me again in different words."
-CURATED_REPLY = "A grown-up added that one for you, so I'll leave it as it is. Ask them to change it."
+CURATED_REPLY = memory_space.LOCKED_REPLY
 NOTHING_REPLY = pa.NOTHING_KNOWN_REPLY
 SCREEN_TAIL = "It's on the screen. Tap one to fix it or forget it."
 TITLES = {"me": "What I know about you", "recent": "What I learned {when}", "person": "{name}"}

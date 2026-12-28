@@ -5093,6 +5093,29 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
+async def _record_entity_forget(user_id: str, name: str, *, alias_confirmed: bool = False) -> None:
+    """The record of a forget of ``name``: the tombstone and the durable ledger. Never raises; the caller has checked the locks."""
+    # Tombstone FIRST — before the lookup — so every exit path is covered:
+    # a forget typed before the async extractor has even written the row
+    # ("no matches") is exactly the in-flight race the tombstone exists
+    # for (Greptile P1). Best-effort; an explicit re-teach clears it.
+    try:
+        from memory_tombstones import add as _tombstone_add
+        _tombstone_add(user_id, name)
+    except Exception as exc:
+        logger.warning("memory_forget_entity: tombstone failed (%s)", type(exc).__name__)
+    # ... and the DURABLE half: the hashed ledger (memory_forgotten) that the nightly digest, the idle
+    # pass and every other writer honour after the tombstone's 300 s have gone (ZMB F3). Written for
+    # every exit path too; best-effort (the tombstone above still shields the in-flight race).
+    try:
+        import memory_forgotten
+        await memory_forgotten.add(user_id, name, actor=user_id,
+                                   scope=memory_forgotten.SCOPE_ALIAS if alias_confirmed
+                                   else memory_forgotten.SCOPE_ENTITY)
+    except Exception as exc:
+        logger.warning("memory_forget_entity: forgotten ledger failed (%s)", type(exc).__name__)
+
+
 async def _note_forget_session(user_id: str) -> None:
     """A forget is about to run: the brain's own session history of this conversation still holds what is being forgotten, so the
     member's next brain turn starts a fresh sidecar session (forget_session; QA round 7). The epoch file is written on
@@ -5315,7 +5338,6 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         name = str(intent.slots.get("name", "")).strip()
         if not name:
             return "Who should I forget about? Give me the name and I'll do it."
-        await _note_forget_session(user_id)
         # an alias the owner CONFIRMED ("Did you also mean ...?" -> yes) takes this same path once; it never sweeps for aliases of an alias
         alias_confirmed = bool(intent.slots.get("alias_confirmed"))
         try:
@@ -5327,25 +5349,22 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             # Fail closed: guests have no memory store and must not be able to
             # trigger archive sweeps.
             return "I don't keep memories in guest sessions, so there's nothing for me to forget."
-        # Tombstone FIRST — before the lookup — so every exit path is covered:
-        # a forget typed before the async extractor has even written the row
-        # ("no matches") is exactly the in-flight race the tombstone exists
-        # for (Greptile P1). Best-effort; an explicit re-teach clears it.
+        # DECIDE before anything is recorded: a note a grown-up added for this member that names it is not theirs to forget, and the
+        # tombstone and the ledger below would hide it (and stop the grown-up adding it again) whatever the archive then refused.
+        # The member's curation lock is held from the check until the ledger is written, so no such note lands in between.
+        import memory_curation
+        import memory_space
+        _curation_lock = memory_curation._member_lock(user_id)
+        await _curation_lock.acquire()
         try:
-            from memory_tombstones import add as _tombstone_add
-            _tombstone_add(user_id, name)
-        except Exception as exc:
-            logger.warning("memory_forget_entity: tombstone failed (%s)", type(exc).__name__)
-        # ... and the DURABLE half: the hashed ledger (memory_forgotten) that the nightly digest, the idle
-        # pass and every other writer honour after the tombstone's 300 s have gone (ZMB F3). Written for
-        # every exit path too; best-effort (the tombstone above still shields the in-flight race).
-        try:
-            import memory_forgotten
-            await memory_forgotten.add(user_id, name, actor=user_id,
-                                       scope=memory_forgotten.SCOPE_ALIAS if alias_confirmed
-                                       else memory_forgotten.SCOPE_ENTITY)
-        except Exception as exc:
-            logger.warning("memory_forget_entity: forgotten ledger failed (%s)", type(exc).__name__)
+            refused = await memory_space.name_locked(user_id, name)
+            if refused:
+                logger.info("memory_forget_entity: user=%s refused before anything was written", user_id)
+                return refused
+            await _note_forget_session(user_id)
+            await _record_entity_forget(user_id, name, alias_confirmed=alias_confirmed)
+        finally:
+            _curation_lock.release()
         # The Zoe OS shadow's record naming the entity (os_shadow.py) goes BEFORE the first erase below: when the kernel cannot confirm,
         # nothing here is erased and the forget is not confirmed (the tombstone and the ledger above shield the name meanwhile; the
         # kernel forget is parked and saying it again redoes the whole forget). A no-op with no shadow state at all.
