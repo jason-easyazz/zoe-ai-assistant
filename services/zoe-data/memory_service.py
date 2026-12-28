@@ -729,7 +729,8 @@ def compact_drawers_index_sync(
     after a verified restore (count == exported); otherwise it stays closed
     (``maintenance_state()``, ``status="blocked"``) for operator recovery. Every failure is
     structured: ``report["status"]`` is ``busy`` (lock / drain), ``aborted`` (no change),
-    ``restored`` or ``blocked``. Nothing is re-embedded. Logs ``MEMORY_INDEX_COMPACT``.
+    ``restored``, ``blocked`` or ``unverified`` (rebuilt, rows intact, but new writes would be
+    dropped or that could not be checked). Nothing is re-embedded. Logs ``MEMORY_INDEX_COMPACT``.
     """
     import tarfile
 
@@ -819,6 +820,14 @@ def compact_drawers_index_sync(
             # Verified rebuild: the old collection's pages are on the SQLite freelist (every drawer's text, readable)
             # and its HNSW directory is still on disk (chroma never removes it). Erase both while the gate is shut.
             report["residue"] = _scrub_residue_in_window(data_dir)
+            # The rows are verified, but the scrub came after: prove Chroma will still ACCEPT a write (2026-12-27: it dropped them all).
+            import memory_residue
+            report["status"] = "unverified"
+            report["sequence_behind"] = memory_residue.sequence_behind(data_dir)
+            if report["sequence_behind"]:
+                raise IndexCompactionError(
+                    f"rows are intact, but new writes will be DROPPED: the write queue is {report['sequence_behind']} behind what is "
+                    "applied - POST /api/memories/maintenance/scrub-residue repairs it", report)
         except IndexCompactionError:
             raise
         except Exception as exc:  # noqa: BLE001 — outside the destructive region: structured
@@ -835,7 +844,7 @@ def compact_drawers_index_sync(
         return report
     except IndexCompactionError as exc:
         exc.report["seconds"] = round(time.monotonic() - t0, 2)
-        logger.error("MEMORY_INDEX_COMPACT failed status=%s changed=%s restored=%s error=%s",
+        logger.error("MEMORY_INDEX_COMPACT ok=false failed status=%s changed=%s restored=%s error=%s",
                      exc.report.get("status"), exc.report.get("changed"), exc.report.get("restored"), exc)
         raise
     finally:
@@ -3338,6 +3347,8 @@ class MemoryService:
                 try:   # ... and the in-process correction memory (value_correction._REMEMBERED: names + values for 6 h). Never raises.
                     import value_correction
                     value_correction.forget_user(user_id)
+                    import correction_apply
+                    correction_apply.clear_pending(user_id)     # ... and the corrections kept for a digest still in flight
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process correction memory not cleared for a deleted user")
                 try:   # ... and the topic forget's in-process resume state (forget_topic._RESUME: row ids only). Never raises.
@@ -3647,8 +3658,12 @@ class MemoryService:
         claim: Any = None,
         claim_siblings: Any = (),
         source_ref: Optional[Mapping[str, str]] = None,
+        still_wanted: Optional[Callable[[MemoryRef], bool]] = None,
     ) -> Optional[MemoryRef]:
         """Approve / reject / edit a pending memory.
+
+        ``still_wanted``: for a writer that chose this row earlier and awaited since. It is asked first and again under the member's write lock, with
+        the row as it is NOW: anything but True, or a row that is gone, returns ``None`` and writes nothing. Sync, must not raise.
 
         ``source_ref`` (``edit`` only): an ``external_source`` writer's edit must RE-SUPPLY the pointer of the feed item the new
         text came from (``MemoryServiceError`` without it); the edited row's pointer is never carried forward, because only the
@@ -3698,7 +3713,11 @@ class MemoryService:
         stamps_at = _memory_door.contacts_stamper(acting, decision).stamps_now()
         current = await self.get(mem_id)
         if current is None:
+            if still_wanted is not None:
+                return None
             raise MemoryServiceError(f"memory {mem_id} not found")
+        if still_wanted is not None and still_wanted(current) is not True:      # before the authority wall, which can file a disputed copy
+            return None
         user_id = current.metadata.get("user_id") or current.metadata.get("wing")
         self._require(user_id, "reviewed row is missing user_id metadata")
         _household = current.metadata.get("visibility") == "family"
@@ -3827,8 +3846,13 @@ class MemoryService:
                 if turn_forget.blocks_write(user_id, source_excerpt or anchor_text or ""):    # its turn was retracted since the check above
                     self._bump("turn_forgotten_drop", actor)
                     return None
-            if await self._run_sync(self._get_sync, mem_id) is None:
+            live = await self._run_sync(self._get_sync, mem_id)
+            if live is None:
                 return None      # read before the lock, erased since (this process's erase holds this lock): never written back
+            if still_wanted is not None:
+                if still_wanted(live) is not True:
+                    return None
+                current = live
             phase = origin or actor or "review"
 
             async def _undo(created):      # a night pass's write raced an erase in the API process: exactly what it CREATED goes
@@ -5135,6 +5159,8 @@ class MemoryService:
                 try:   # the in-process correction memory naming what these rows said (value_correction; never raises)
                     import value_correction
                     value_correction.forget_in_texts(user_id, texts)
+                    import correction_apply
+                    correction_apply.clear_pending(user_id)
                 except Exception:  # noqa: BLE001
                     pass
                 needles = _needles_for_texts(texts) if physical_erase_enabled() else []

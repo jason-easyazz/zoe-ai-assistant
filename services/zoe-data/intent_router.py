@@ -39,6 +39,7 @@ from typed_env import env_str, flag
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
 import people_service
+from forget_topic import HELD as _FORGET_HELD, TOLD as _FORGET_TOLD
 from conversation_context import device_climate_unit as _device_climate_unit, device_followup_slots as _device_followup_slots
 from conversation_context import may_ask_which as _may_ask_which, take_which as _take_which, ask_which as _ask_which
 
@@ -392,7 +393,7 @@ def _is_forget_command(text: str) -> bool:
 _FORGET_ENTITY_RE = re.compile(
     r"^(?:please\s+)?"
     r"(?:forget|delete|remove|erase|scrap)\s+"
-    r"(?:everything|all(?:\s+of\s+it)?|anything"
+    r"(?:(?:everything|all(?:\s+of\s+it)?|anything)(?:" + _FORGET_TOLD + r"|" + _FORGET_HELD + r")?"
     r"|what(?:ever)?\s+i(?:'?ve)?\s+(?:just\s+)?(?:told\s+you|said|mentioned)"
     r"|what\s+you\s+know|your\s+memories|the\s+memories)?\s*"
     r"(?:you\s+know\s+)?about\s+"
@@ -856,8 +857,7 @@ def detect_intent(
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
         # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
-        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True, **({"many": True} if _ft.names_notes_plural(text or "") else {})}
-                                              if _ft.names_note(text or "") else {})})
+        return Intent("memory_forget_entity", _ft.slots(text or "", _topic))
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})
@@ -5037,6 +5037,8 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         import value_correction
         value_correction.forget_turns(user_id, [value_correction.turn_id_of(user_id, text)])
         value_correction.forget_in_texts(user_id, [text])
+        import correction_apply
+        correction_apply.clear_pending(user_id)
     except Exception:  # noqa: BLE001 - in-process memory only: nothing durable is left, so it never fails the plan
         pass
     try:    # a short note about an earlier conversation that rests on the same words goes too (conversation_notes; over-forgets)
@@ -5079,6 +5081,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         # every row is gone: the turn's words leave the notes (a further "forget that" is "already forgotten"). With no row
         # found the target stays - a store that answered nothing may simply have been down, so a retry must still work.
         turn_forget.mark_forgotten(user_id, turn)
+        turn_forget.finished(text)
         more = len(gone) - 1
         tail = f" (and {more} more from what you said there)" if more > 0 else ""
         return f"Done — I forgot: \"{_forget_preview(gone[0].text)}\"{tail}."
@@ -5086,6 +5089,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         turn_forget.mark_forgotten(user_id, turn)     # an earlier, unconfirmed "forget that" already rejected this turn's rows: finished now
     elif text.rstrip().endswith("?"):
         return FORGET_WHICH_REPLY       # a question keeps nothing to forget: they mean something else
+    turn_forget.finished(text)
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
@@ -5552,6 +5556,9 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             # A row this request already erased above (a pending / older version holding the words) makes it "removed", never
             # "nothing removed": the producer then gives the removed reply
             _none, _ = await forget_topic.nothing_saved_reply(svc, user_id, name, entity=True, removed=_no_plan.removed)
+            if _no_plan.removed:
+                import turn_forget
+                turn_forget.finished(name)
             return (_none + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden
@@ -5613,6 +5620,9 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
         if not _cascade_ok:
             return _FORGET_CASCADE_INCOMPLETE
+        if not (suffix or _sib_tail):
+            import turn_forget
+            turn_forget.finished(name)
         return (f"Okay — I've forgotten {forgotten + _sib} {things} about {name}.{suffix}{_sib_tail}" + _cascade + _forget_permanence_note()
                 + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
 

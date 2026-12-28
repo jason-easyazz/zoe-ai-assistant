@@ -829,7 +829,7 @@ def test_a_member_erase_just_after_the_edit_clears_what_was_remembered(store, mo
         return None
     assert _edit_held_while(svc, monkeypatch, nothing) == 1 and _left() == (True, True)
     asyncio.run(svc.delete_user(UID, actor="test", reason="synthetic erase"))
-    assert _left() == (False, True)                                      # the note: no forget clears it (30 minutes, in process), as main's
+    assert _left() == (False, False)                                     # the note goes too (``correction_apply.clear_pending``)
 
 
 # ── every side effect an edit has, main's shapes beside the new ones (the table in the PR) ────────────────────────

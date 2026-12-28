@@ -1061,7 +1061,7 @@ def _extract_memory_candidates(user_message: str, assistant_response: str):
 # every memory write the passes below make is dropped if the member is erased after that (``user_erase_gate.scheduled``).
 @_erase_gate.scheduled_at_call("user_id")
 async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str,
-                                     *, calendar_reask: bool = False):
+                                     *, calendar_reask: bool = False, forget_claimed: bool = False):
     """Single post-turn memory hook.
 
     Runs two passes in parallel:
@@ -1075,20 +1075,24 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
     early return, completed in ``finally`` — read via
     ``GET /api/memories/capture-status`` (internal token). Harness contract:
     ``scripts/perf/samantha_bar.py`` waits on it before scoring S7.
-    """
-    try:  # the struggle detector (this task already runs after the reply; a bounded put_nowait that never raises)
-        import struggle_detector
 
-        # the voice-mode lane appends the spoken-reply instructions to the message it processes: observe the user's words only
-        _words = user_message or ""
-        try:
-            from routers.voice_tts import _VOICE_SYSTEM_PROMPT_SUFFIX as _vsfx
-            _words = _words.split("\n" + _vsfx)[0]
+    ``forget_claimed``: the forget route owned the turn (``DispatchResult.forget_claimed``). Its forget is finished: nothing below reads
+    the words, so no second forget runs and nothing is captured.
+    """
+    if not forget_claimed:
+        try:  # the struggle detector (this task already runs after the reply; a bounded put_nowait that never raises)
+            import struggle_detector
+
+            # the voice-mode lane appends the spoken-reply instructions to the message it processes: observe the user's words only
+            _words = user_message or ""
+            try:
+                from routers.voice_tts import _VOICE_SYSTEM_PROMPT_SUFFIX as _vsfx
+                _words = _words.split("\n" + _vsfx)[0]
+            except Exception:  # noqa: BLE001
+                pass
+            struggle_detector.observe("chat", _words, assistant_response, user_id, session_id)
         except Exception:  # noqa: BLE001
             pass
-        struggle_detector.observe("chat", _words, assistant_response, user_id, session_id)
-    except Exception:  # noqa: BLE001
-        pass
     try:  # a person's turn just completed on this lane (fast paths never enter the brain slot): the passes below are post-turn
         import brain_slot_guard
 
@@ -1097,7 +1101,10 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         pass
     import memory_capture_stats
 
-    memory_capture_stats.started(user_id)
+    try:
+        memory_capture_stats.started(user_id)
+    except Exception as exc:  # noqa: BLE001 - a counter: it never stops the hook (the owner's own retraction runs below)
+        logger.warning("memory capture start not counted (%s)", type(exc).__name__)
     ok = False
     try:
         # The impl swallows extractor/digest exceptions (it must never crash the
@@ -1110,9 +1117,41 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         with _tf.capture_scope(user_id, _capture_words(user_message)):
             # the keyword is passed only when set: every other turn calls the implementation exactly as before
             ok = bool(await _persist_memory_candidates_impl(
-                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {})))
+                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {}),
+                **({"forget_claimed": True} if forget_claimed else {})))
     finally:
         memory_capture_stats.completed(user_id, ok=ok)
+
+
+def _turn_task_class(message: str) -> str:
+    """``classify_query``, except that a forget instruction is never research: "forget everything I told you about the best flights
+    to compare" gets the forget route, not a research brief (whose path skips the fast tiers and ends at the brain)."""
+    try:
+        import forget_route
+
+        if forget_route.decide(message) is not None:
+            return "general"
+    except Exception:  # noqa: BLE001
+        pass
+    return classify_query(message)
+
+
+async def _forget_first(message: str, user_id: str, session_id: str, channel: str):
+    """The forget route's result when the member's own words are a forget instruction, else None. Both typed lanes ask it FIRST: before the
+    capabilities text, the WhatsApp flow (which replaces the words), the research brief, the fast-path switch and the brain. Fenced
+    third-party text is never a command. Never raises."""
+    try:
+        import forget_route
+
+        if untrusted_content.untrusted_source_in(message) or forget_route.decide(message) is None:
+            return None
+        import fast_tiers
+
+        return (await fast_tiers.resolve(message, user_id, session_id, channel=channel)
+                or await forget_route.answer(message, user_id, lane=channel))
+    except Exception as exc:  # noqa: BLE001 - never breaks a turn
+        logger.warning("chat forget route failed (non-fatal): %s", type(exc).__name__)
+        return None
 
 
 def _capture_words(user_message: str) -> str:
@@ -1140,9 +1179,14 @@ def _mark_turn_at() -> None:
 
 
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
-                                          assistant_response: str, *, calendar_reask: bool = False) -> bool:
+                                          assistant_response: str, *, calendar_reask: bool = False,
+                                          forget_claimed: bool = False) -> bool:
     """True when every memory pass ran cleanly (or there was nothing to capture);
     False when any pass raised — logged here, counted by the wrapper."""
+    # FIRST, before anything reads the words: a turn the forget route owned is a finished forget. "no, don't remember that! forget that"
+    # took the note Zoe had just named, and the raw words then read as a retraction further down: the turn before it went as well.
+    if forget_claimed:
+        return True
     # Nobody identified (the guest session or any other sentinel - "guest" only used to be checked): no durable memory pass
     # runs, for anyone (user_filters.is_unidentified; the same wall as the voice lane and MemoryService.ingest).
     from user_filters import is_unidentified as _is_unidentified
@@ -1197,9 +1241,16 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
 
         _own = _capture_words(t).strip()
         if _tf.is_forget_turn(_own) and len(_own.split()) <= _mq.FORGET_MAX_WORDS:
-            from intent_router import _execute_forget_last
-            await _execute_forget_last(user_id)
+            try:
+                from intent_router import _execute_forget_last
+                await _execute_forget_last(user_id)
+            except Exception as exc:  # noqa: BLE001 - a retraction that failed is a failed capture, never words to mine
+                logger.warning("post-turn retraction failed (%s)", type(exc).__name__)
+                return False
             return True
+        import forget_route as _fr
+        if _fr.decide(_own) is not None:
+            return True          # the polite and target-less forms the anchored patterns above do not read ("could you forget ...")
     except Exception:
         pass  # never let the guard break extraction itself
     # The mirror case: an EXPLICIT "remember/note that …" utterance clears any
@@ -1495,7 +1546,8 @@ async def _save_chat_message(
                 # so "forget that I told you about my brother" itself was re-mined into a row about the brother (QA round 10a).
                 import turn_forget as _tf_cmd
 
-                if _tf_cmd.is_forget_instruction(_capture_words(clean_content)):
+                _own_words = _capture_words(clean_content)
+                if _tf_cmd.is_forget_instruction(_own_words) or _tf_cmd.claimed(_own_words):
                     meta["off_record"] = True
         elif user_id and role == "assistant" and _mp.reply_is_off_record(user_id):
             meta["off_record"] = True
@@ -1831,8 +1883,10 @@ async def chat_stream_generator(
                 )
             )
 
-        lc = message_for_processing.lower().strip()
-        task_class = classify_query(message_for_processing)
+        # A new early return above this line must be listed in tests/test_forget_first.py, with the reason it may come before a forget.
+        _forgot = await _forget_first(message_for_processing, user_id, session_id, channel)
+        lc = "" if _forgot is not None else message_for_processing.lower().strip()
+        task_class = _turn_task_class(message_for_processing)
         response_text = ""
         if task_class == "research":
             missing = missing_brief_fields(message_for_processing)
@@ -1878,7 +1932,7 @@ async def chat_stream_generator(
             await _save_chat_message(session_id, "assistant", capabilities_text, user_id=user_id, message_id=_claim_mid())
             return
 
-        if _WHATSAPP_FLOW_ENABLED and is_whatsapp_connect_request(message_for_processing) \
+        if _forgot is None and _WHATSAPP_FLOW_ENABLED and is_whatsapp_connect_request(message_for_processing) \
                 and not untrusted_content.untrusted_source_in(message_for_processing):
             yield emit(
                 CustomEvent(
@@ -1904,7 +1958,7 @@ async def chat_stream_generator(
                 "and remediation steps. Use guarded execution and ask for confirmation before any write/auth step."
             )
 
-        use_intent_fast_path = _INTENT_FAST_PATH_ENABLED
+        use_intent_fast_path = _INTENT_FAST_PATH_ENABLED or _forgot is not None
         if task_class == "research":
             # Research requests must flow through the evidence path, not terse intent handlers.
             use_intent_fast_path = False
@@ -1921,7 +1975,7 @@ async def chat_stream_generator(
             # only confident matches short-circuit; otherwise None → hybrid unchanged.
             try:
                 import fast_tiers as _fast_path
-                _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
+                _fp_res = _forgot or (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                     message_for_processing, user_id, session_id,
                     channel=channel,
                 )
@@ -1946,7 +2000,8 @@ async def chat_stream_generator(
                 if _fp_comp:
                     yield emit(CustomEvent(name="zoe.component", value=_fp_comp))
                 asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, _fp_reply,
-                                                                 calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask"))
+                                                                 calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask",
+                                                                 forget_claimed=getattr(_fp_res, "forget_claimed", False)))
                 asyncio.ensure_future(_save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id, message_id=_claim_mid()))
                 yield emit(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id))
                 return
@@ -2741,8 +2796,10 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                     return {"error": "Invalid approval token", "session_id": session_id}
                 message_for_processing = approved.get("request_text") or message_for_processing
 
-            lc = message_for_processing.lower().strip()
-            task_class = classify_query(message_for_processing)
+            # A new early return above this line must be listed in tests/test_forget_first.py (see the stream path).
+            _forgot = await _forget_first(message_for_processing, user_id, session_id, req_channel)
+            lc = "" if _forgot is not None else message_for_processing.lower().strip()
+            task_class = _turn_task_class(message_for_processing)
             if task_class == "research":
                 missing = missing_brief_fields(message_for_processing)
                 if missing:
@@ -2770,7 +2827,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                 await _save_chat_message(session_id, "assistant", capabilities_text, user_id=user_id)
                 return {"response": capabilities_text, "session_id": session_id}
 
-            use_intent_fast_path = _INTENT_FAST_PATH_ENABLED
+            use_intent_fast_path = _INTENT_FAST_PATH_ENABLED or _forgot is not None
             if task_class == "research":
                 # Keep research prompts on the evidence-producing flow.
                 use_intent_fast_path = False
@@ -2790,7 +2847,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                 _fp_res = None
                 try:
                     import fast_tiers as _fast_path
-                    _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
+                    _fp_res = _forgot or (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                         message_for_processing, user_id, session_id,
                         channel=req_channel,
                     )
@@ -2803,6 +2860,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
                         _persist_memory_candidates(
                             user_id, session_id, message_for_processing, _fp_reply,
                             calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask",
+                            forget_claimed=getattr(_fp_res, "forget_claimed", False),
                         )
                     )
                     await _save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id)

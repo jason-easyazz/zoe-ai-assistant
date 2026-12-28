@@ -1448,7 +1448,8 @@ async def memory_compact_index_endpoint(_: None = Depends(require_internal_token
     flips it). Serialised: a second call while one runs — or in-flight collection work
     that does not drain within the budget — is 409 (`status="busy"`). Every other failure
     is a structured 500 whose body is the report: `status="aborted"` (nothing changed),
-    `"restored"` (rows put back from the export, verified) or `"blocked"` (restore not
+    `"restored"` (rows put back from the export, verified), `"unverified"` (rebuilt, rows intact, but new
+    writes would be dropped or that could not be checked: run `/maintenance/scrub-residue`) or `"blocked"` (restore not
     verified: the gate stays closed, `maintenance_blocked=true`, operator recovery).
     """
     if not index_compaction_enabled():

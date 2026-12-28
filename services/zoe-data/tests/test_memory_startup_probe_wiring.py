@@ -22,6 +22,8 @@ pytestmark = pytest.mark.ci_safe
 class _Svc:
     """Minimal MemoryService stand-in: the probe only needs these three."""
 
+    _data_dir = "/nonexistent-palace"
+
     def __init__(self, collection=object()):
         self._col = collection
 
@@ -107,3 +109,13 @@ def test_plumbing_failure_still_honours_strict_mode(probe_rig, monkeypatch):
     monkeypatch.setattr("memory_extractor.extract_candidates", lambda *a, **k: [])
     with pytest.raises(RuntimeError):
         asyncio.run(main._run_memory_capture_startup_probe())
+
+
+@pytest.mark.parametrize("behind, status", [(700, "degraded"), (0, "ok")])
+def test_a_store_that_drops_new_writes_is_an_error_although_old_rows_recall(probe_rig, monkeypatch, caplog, behind, status):
+    """2026-12-27: self-recall said ok through three restarts while every new write was dropped."""
+    probe_rig({"status": "ok", "detail": "row r1 recalled itself"})
+    monkeypatch.setattr("memory_residue.sequence_behind", lambda _dir: behind)
+    assert _run()["status"] == status
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert bool(errors) is bool(behind) and all("DROPPED" in e for e in errors)

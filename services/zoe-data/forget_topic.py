@@ -82,7 +82,13 @@ _OPENER = (r"(?:(?:ok(?:ay)?|no+|nope|oh+|wait|please|actually|yes|yeah|so|and|u
            r"(?:(?:forget|scrap|delete)\s+that\b[\s,.!?;:-]*(?:and\s+)?)?(?:please\s+)?")
 _VERB = (r"(?:forget|delete|remove|erase|scrap|"
          r"(?:do\s*n'?t|do\s+not|stop)\s+(?:keep|keeping|remember|remembering|save|saving|store|storing))")
-_QUANT = (r"(?:everything|anything|all(?:\s+of\s+it)?"
+#: "... (that) I told you" after a quantifier: "forget everything I told you about X" is "forget what I told you about X" (#3156).
+#: Shared with ``intent_router._FORGET_ENTITY_RE``, so the name shape and the topic shape can never again know different wordings.
+TOLD = (r"(?:\s+(?:that\s+)?(?:i|we)(?:['\u2019]?ve|\s+have)?\s+(?:just\s+|ever\s+)?(?:told\s+you|said|mentioned)"
+        r"(?:\s+to\s+you)?)")
+HELD = r"(?:\s+you(?:['\u2019]ve\s+got|\s+(?:have|remember)))"           # "everything you have", only straight after the quantifier
+KNOWN = r"(?:you(?:['\u2019]ve\s+got|\s+(?:know|have|remember))\s+)?"      # "everything you have about X"
+_QUANT = (r"(?:(?:everything|anything|all(?:\s+of\s+it)?)" + TOLD + r"?"
           r"|what(?:ever)?\s+(?:i(?:'?ve)?|we)\s+(?:just\s+)?(?:told\s+you|said|mentioned)"
           # "forget that I told you about my sister" (QA round 8): with no topic intent it reached the brain, which has no forget
           # tool, and said "I don't have that noted" while the fact was still on its way to the store
@@ -96,7 +102,7 @@ _QUANT = (r"(?:everything|anything|all(?:\s+of\s+it)?"
           r"|(?:all\s+)?my\s+notes?)")     # "delete my note about X" (a NAMED note: ``names_note``)
 # the quantifier is REQUIRED: "forget about my day" is a dismissal, not an instruction to erase anything
 _TOPIC_RE = re.compile(
-    r"^[\s,.!?;:-]*" + _OPENER + _VERB + r"\s+" + _QUANT + r"\s+(?:you\s+know\s+)?about\s+"
+    r"^[\s,.!?;:-]*" + _OPENER + _VERB + r"\s+" + _QUANT + r"\s+" + KNOWN + r"about\s+"
     r"(?P<topic>[a-z0-9][a-z0-9'\- ]{1,60}?)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
@@ -110,6 +116,34 @@ _CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 MIN_CLAUSE_GROUPS = 2
+
+# A forget with nothing to look up. "forget everything about her": a pronoun. "forget everything I told you": the lot. Both are
+# instructions (the route answers them, ``forget_route``), neither may sweep. "forget it" / "forget (all) about it" stay dismissals.
+_WHO_RE = re.compile(
+    r"^[\s,.!?;:-]*" + _OPENER + r"(?!forget\s+all\s+about\s+(?:it|that|this)\b)(?:forget|delete|remove|erase|scrap)\s+" + _QUANT + r"\s+" + KNOWN + r"about\s+"
+    r"(?:it|him|her|them|that|this|those|these|you|yourself)\s*[.!?]*\s*$", re.IGNORECASE)
+_EVERYTHING_RE = re.compile(
+    r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|delete|remove|erase|scrap)\s+(?:"
+    r"(?:everything|all)(?:" + TOLD + r"|\s+(?:that\s+)?you\s+(?:know|have|remember))"
+    r"|(?:(?:everything|anything|all(?:\s+of\s+it)?)(?:" + TOLD + r"|" + HELD + r"|\s+you\s+know)?|" + _QUANT + r")\s+about\s+(?:me|us|myself|ourselves)"
+    r")\s*[.!?]*\s*$", re.IGNORECASE)
+
+
+def quantified(text: str) -> bool:
+    """Does the forget say WHAT to forget about its subject ("everything / what I said / the notes about X")? Pure; never raises."""
+    try:
+        return _TOPIC_RE.match((text or "").replace("’", "'").replace("‘", "'").strip()) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def no_target(text: str) -> Optional[str]:
+    """``"who"`` / ``"everything"`` for a forget instruction that names nothing to look up, else None. Pure; never raises."""
+    try:
+        t = (text or "").replace("’", "'").replace("‘", "'").strip()
+        return "everything" if _EVERYTHING_RE.match(t) else "who" if _WHO_RE.match(t) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 _STOP = frozenset(
     "my our your his her their the a an of and or to in on at with for about that this these those thing things stuff "
@@ -786,6 +820,12 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # the archive). A destructive step that fails afterwards then leaves nothing correction-shaped behind for its retry to miss.
     # Each clear is guarded on its own: one failing never skips another.
     turn_texts = list(said) + list(indexed)
+    try:    # the corrections kept for a digest still in flight. A forget that changes nothing has returned above: it clears none
+        import correction_apply
+
+        correction_apply.clear_pending(user_id)
+    except Exception:  # noqa: BLE001 - it never raises itself; a module that cannot load is a clear that did not run
+        plan.failed()
     try:
         import value_correction
     except Exception:  # noqa: BLE001
@@ -1208,6 +1248,37 @@ def reply(res: Result, topic: str) -> str:
     return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
+def _finished(res: Result, topic: str) -> None:
+    """Tell the forget route's exit that the topic is forgotten (``turn_forget.finished``): something was found and every step held."""
+    if not (_nothing_found(res) or res.store_down or res.too_many or res.failed or getattr(res, "walk_incomplete", False)):
+        import turn_forget
+
+        turn_forget.finished(topic)
+
+
+def names_it(words: str, text: str) -> bool:
+    """Does ``text`` (one field of a card) name the forgotten ``words``? It holds all of their content words, or it is itself made of nothing
+    but two or more of them ("Dinner with Yorrin" after "dinner with Yorrin on Friday" is forgotten). One shared word is not enough. Pure."""
+    return print_names(name_print(words), text)
+
+
+def name_print(words: str, key=str) -> tuple:
+    """All ``names_it`` needs of the forgotten ``words``: its content-word groups and its words, each through ``key`` (a keyed hash when it is
+    kept, ``panel_item_card.stamp``, so no word of it is). ``print_names`` with the same ``key`` gives ``names_it``'s answer exactly. Pure."""
+    groups = topic_groups(re.sub(r"(?i)\buser(?:['\u2019]s)?\b", " ", words or ""))
+    return tuple(frozenset(map(key, g)) for g in groups), frozenset(map(key, _tokens(words)))
+
+
+def print_names(kept: tuple, text: str, key=str) -> bool:
+    """``names_it`` against a ``name_print`` made with the same ``key``. Pure."""
+    groups, words = kept
+    have = set(map(key, _tokens(text)))
+    if groups and all(g & have for g in groups):
+        return True
+    own = topic_groups(text)
+    return len(own) >= 2 and all(set(map(key, g)) & words for g in own)
+
+
 async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False, many: bool = False) -> str:
     """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed. ``acting``: the
     snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits.
@@ -1239,6 +1310,7 @@ async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.
         logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
         live = residue = None
     res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
+    _finished(res, topic)
     tail = await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
     if _nothing_found(res):
         if getattr(res, "rows_left", 0) and not removed:       # said, and stored in words this topic lacks: nothing was changed
@@ -1353,6 +1425,17 @@ def names_note(text: str) -> bool:
         return parse(t) is not None and bool(_NAMED_NOTE_RE.match(t))
     except Exception:  # noqa: BLE001
         return False
+
+
+def slots(text: str, topic: str) -> dict:
+    """The ``memory_forget_entity`` slots of a topic forget said as ``text``: ``topic``, ``note`` when it names a note, ``many`` when it names
+    several. The ONE builder: a hand-built copy lost ``note``, and the notes the member asked to delete stayed. Pure; never raises."""
+    out: dict = {"topic": topic}
+    if names_note(text):
+        out["note"] = True
+        if names_notes_plural(text):
+            out["many"] = True
+    return out
 
 
 _NOTE_WORD_COLUMNS = ("title", "content", "category", "tags")     # every column of a note a member types words into
@@ -1494,6 +1577,12 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
         return (head + ". " if head else "") + reply(res, topic) + kept
     remembered = res.forgotten or res.turns_retracted or res.words_erased or res.finished_earlier
     logger.info("forget_topic: user=%s notes_deleted=%d shared_left=%d", user_id, deleted, others)
+    if deleted:
+        import turn_forget
+
+        turn_forget.finished(topic)
+    else:
+        _finished(res, topic)
     if not deleted:
         tail = " I've forgotten what I'd remembered about it." if remembered else " Nothing was changed."
         return f"I couldn't find a note of yours {about}." + tail + kept
