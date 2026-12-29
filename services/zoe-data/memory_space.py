@@ -508,42 +508,73 @@ LOCKED_ABOUT_REPLY = "A grown-up added something about that for you, so I haven'
 UNREAD_REPLY = "I couldn't reach the memory store right now, so nothing was changed."
 
 
+def _curated_live(rows: Any) -> list:
+    """The metadata of the curated rows of ``rows``. A row a curator already removed (``rejected``) holds nothing back. Pure."""
+    mds = [getattr(r, "metadata", None) or {} for r in rows]
+    return [m for m in mds if str(m.get("origin") or "") == CURATED_ORIGIN and str(m.get("status") or "").lower() != "rejected"]
+
+
 async def any_locked(user_id: str, rows: Any) -> bool:
     """Is any of ``rows`` one ``user_id`` may not remove (:func:`curated_locked`)? THE check of every forget that asks no role, made
-    BEFORE its first write: decide, then record, then act. A row a curator already removed (``rejected``) holds nothing back."""
-    for r in rows:
-        md = getattr(r, "metadata", None) or {}
-        if str(md.get("status") or "").lower() != "rejected" and await curated_locked(user_id, md):
-            return True
-    return False
+    BEFORE its first write: decide, then record, then act. A long list is looked through in a worker thread."""
+    rows = list(rows)
+    mds = _curated_live(rows) if len(rows) <= pa.TWIN_INLINE_WORK else await asyncio.to_thread(_curated_live, rows)
+    if not mds:
+        return False
+    import memory_authority as auth
+
+    # a protected one locks by itself; for the rest the answer is the member's account, the same for every row: asked once
+    return await curated_locked(user_id, next((m for m in mds if str(m.get("authority_class") or "") == auth.CURATED), mds[0]))
+
+
+async def _curated_of(user_id: str, svc: Any, keep: Any) -> list:
+    """The member's curated rows ``keep`` (pure) takes, whatever their status. The store filters by origin, and ``keep`` runs in the
+    worker thread that read them: a forget never text-matches a member's rows on the event loop. RAISES when they cannot be read."""
+    if hasattr(svc, "list_curated_strict"):
+        return await svc.list_curated_strict(user_id=user_id, keep=keep)
+    rows = [r for st in ("approved", "pending", "disputed", *RETIRED_STATUSES)
+            for r in await svc.list_by_status(user_id=user_id, status=st, limit=1000, strict=True)]
+    return await asyncio.to_thread(lambda: [r for r in rows if _curated_live([r]) and keep(r)])
+
+
+async def may_reach_locked(user_id: str, known: list, *, svc: Any) -> bool:
+    """A forget could not walk everything it reaches: may the rest hold a note ``user_id`` may not remove? Only when they have one that is
+    not among the ``known`` rows. Unreadable: yes, unless they are known to be an adult."""
+    ids = {r.id for r in known}
+    try:
+        return await any_locked(user_id, await _curated_of(user_id, svc, lambda r: r.id not in ids))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("memory_space: curated rows not readable (%s)", type(exc).__name__)
+        return await curated_locked(user_id, {"origin": CURATED_ORIGIN})
 
 
 async def name_locked(user_id: str, name: str, *, svc: Any = None) -> str:
-    """The reply that refuses a forget of ``name``, or "": :func:`any_locked` over every row a forget of ``name`` would hide or take, whatever its status (an earlier version too). The
-    forget ledger hides a row by its words alone, so the store's own refusal to archive it comes too late. Rows that cannot be read:
-    refused as unreadable, unless ``user_id`` is known to be an adult (their forget is still recorded while the store is down, as before)."""
+    """The reply that refuses a forget of ``name``, or "": :func:`any_locked` over every row it would hide or take, whatever its status (an
+    earlier version too). The forget ledger hides a row by its words alone, so the store's own refusal to archive it comes too late. A
+    person's THING ("Marlo's savings") is also forgotten as a topic, so that forget's own reading (``forget_topic._refusal``: twins and
+    history) is asked too. Rows that cannot be read: refused as unreadable, unless ``user_id`` is known to be an adult (their forget is
+    still recorded while the store is down, as before)."""
     import forget_topic
     from memory_forgotten import name_pattern
 
     named = name_pattern(name)
-    groups = forget_topic.topic_groups(name) if forget_topic.is_possessive_thing(name) else []      # its reworded siblings go too
 
     def takes(r: Any) -> bool:
         md = getattr(r, "metadata", None) or {}
-        if str(md.get("origin") or "") != CURATED_ORIGIN or not pa._owns(md, user_id):
-            return False
-        text = getattr(r, "text", "") or ""
-        return bool(named.search(text) or named.search(str(md.get("retire_quote") or ""))
-                    or (groups and forget_topic.row_is_topic(groups, text, md)))
+        return pa._owns(md, user_id) and bool(named.search(getattr(r, "text", "") or "")
+                                              or named.search(str(md.get("retire_quote") or "")))
 
     try:
         svc = svc or pa._svc_default()
-        if hasattr(svc, "list_all_rows_strict"):
-            rows = await svc.list_all_rows_strict(user_id=user_id, include_expired=True)
-        else:
-            rows = [r for st in ("approved", "pending", "disputed", *RETIRED_STATUSES)
-                    for r in await svc.list_by_status(user_id=user_id, status=st, limit=1000, strict=True)]
-        return LOCKED_ABOUT_REPLY if await any_locked(user_id, [r for r in rows if takes(r)]) else ""
+        if await any_locked(user_id, await _curated_of(user_id, svc, takes)):
+            return LOCKED_ABOUT_REPLY
+        if forget_topic.is_possessive_thing(name) and await may_reach_locked(user_id, [], svc=svc):
+            refused = await forget_topic._refusal(svc, user_id, name)
+            if refused is not None and refused.store_down:
+                raise RuntimeError("the rows behind the name could not all be read")
+            if getattr(refused, "locked", False):
+                return LOCKED_ABOUT_REPLY
+        return ""
     except Exception as exc:  # noqa: BLE001
         logger.warning("memory_space: rows not readable for the lock check (%s)", type(exc).__name__)
         return UNREAD_REPLY if await curated_locked(user_id, {"origin": CURATED_ORIGIN}) else ""

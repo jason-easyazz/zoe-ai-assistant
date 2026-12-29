@@ -576,46 +576,47 @@ async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory
                     logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
 
 
-def _locked(res: Result, walls: Any = None) -> Result:
-    """``res`` refused for a note a grown-up added: nothing was changed, so the member's pending corrections stay too (``forget``)."""
-    res.locked = True          # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
-    if walls is not None:
-        walls.checking = True
-    return res
+class _Reach:
+    """What a topic forget touches (``_reach``): ``res`` says why it must not start (``refused``); else the rows, the already hidden
+    history, and the walk's state."""
+
+    def __init__(self, res: Result, groups: list):
+        import provenance_answers
+
+        self.res, self.groups, self.inline = res, groups, provenance_answers.new_inline_budget()
+        self.rows, self.hidden, self.order, self.walked = [], [], [], set()
+        self.walk_ran = self.incomplete = self.resumed = False
+
+    @property
+    def refused(self) -> bool:
+        return bool(self.res.store_down or self.res.too_many or getattr(self.res, "locked", False))
 
 
-async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None,
-                  walls: Any = None) -> Result:
-    res = Result()
+async def _reach(svc: Any, user_id: str, topic: str, also: Any = None) -> _Reach:
+    """EVERY row a forget of ``topic`` touches (the topic's rows, their twins and their whole history), and every reason not to start it.
+    Changes nothing. The ONE reading: the act (``_forget``) and the dry check made before a note is deleted (``_refusal``) both take it,
+    so the check can never cover fewer rows than the act."""
+    import provenance_answers
+
     groups = topic_groups(topic)
-    if not groups:
-        return res
-    try:     # an EARLIER forget's registry erase that failed (its durable marker): finish it before this one
-        import memory_forget_cascade
-
-        await memory_forget_cascade.retry_pending(user_id)
-    except Exception:  # noqa: BLE001 - never raises; a failure leaves the marker for the next healthy pass
-        pass
-    import turn_forget
-
+    res = Result()
+    reach = _Reach(res, groups)
     try:
         # ONE on-loop allowance for this whole forget (``provenance_answers.new_inline_budget``): the lookup, the cap count and the
         # history walk below all spend it; past it each runs in a worker thread (``_spend``),
         # so no store size holds the loop
-        import provenance_answers
-
-        inline = provenance_answers.new_inline_budget()
+        inline = reach.inline
         rows = await _owned_rows(svc, user_id, groups, also, inline)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable (%s)", type(exc).__name__)
         res.store_down = True
-        return res
+        return reach
     res.found = len(rows)
     # the 12-row refusal is for a FRESH forget only (main's rule): one already begun (``_RESUME``) has archived rows, so it is never
     # refused midway - it continues through the batches
     if (user_id, _topic_key(groups)) not in _RESUME and await _too_many(rows, topic_groups(topic, spellings=False), also, inline):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
-        return res
+        return reach
     # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
     # same-utterance TWINS (``provenance_answers.twins_of``): the earlier value a correction superseded, and the paraphrase one
     # utterance left, are the same fact even when their wording holds no topic word. A twin is kept only when it comes from the SAME
@@ -642,8 +643,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     erase_on = physical_erase_enabled()
     reach_incomplete = False
     hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
-    resume_key = (user_id, _topic_key(groups))
-    state = _RESUME.get(resume_key) or {}
+    state = _RESUME.get((user_id, _topic_key(groups))) or {}
     walked_ids: set = set()
     leftovers: list = []
     if hasattr(svc, "list_all_rows_strict") and hasattr(svc, "list_all_by_status_strict"):
@@ -653,7 +653,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         except Exception as exc:  # noqa: BLE001
             logger.info("forget_topic: archived rows unreadable (%s) - nothing changed", type(exc).__name__)
             res.store_down = True
-            return res
+            return reach
     # with erase on a leftover is erased by this forget (something changes: never "nothing was changed"); with it off it is only a
     # starting point (it stays archived either way)
     resumed = bool(state.get("known")) or bool(leftovers and erase_on)
@@ -709,8 +709,43 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             order = await _spend(inline, len(order) + len(state.get("known") or ()),
                                  lambda: list(dict.fromkeys([*order, *(state.get("known") or ())])))
         res.found = len(rows)
-    if await memory_space.any_locked(user_id, [*rows, *hidden_history]):     # a grown-up's note, or an earlier version or a twin
-        return _locked(res, walls)                                           # of one: refused whole, before anything is written
+    reach.rows, reach.hidden, reach.order, reach.walked = rows, hidden_history, order, walked_ids
+    reach.walk_ran, reach.incomplete, reach.resumed = walk_ran, reach_incomplete, resumed
+    known = [*rows, *hidden_history]
+    if await memory_space.any_locked(user_id, known):              # a grown-up's note, or an earlier version or a twin of one
+        res.locked = True          # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
+    elif reach_incomplete and await memory_space.may_reach_locked(user_id, known, svc=svc):
+        res.store_down = True      # what was not walked may hold one: nobody can say, so nothing is started
+    return reach
+
+
+async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None,
+                  walls: Any = None) -> Result:
+    res = Result()
+    groups = topic_groups(topic)
+    if not groups:
+        return res
+    try:     # an EARLIER forget's registry erase that failed (its durable marker): finish it before this one
+        import memory_forget_cascade
+
+        await memory_forget_cascade.retry_pending(user_id)
+    except Exception:  # noqa: BLE001 - never raises; a failure leaves the marker for the next healthy pass
+        pass
+    import turn_forget
+
+    reach = await _reach(svc, user_id, topic, also)
+    res, inline = reach.res, reach.inline
+    if reach.refused:              # store down, too many, or a grown-up's note: refused whole, before anything is written
+        if getattr(res, "locked", False) and walls is not None:
+            walls.checking = True      # nothing was changed, so the member's pending corrections stay too (``forget``)
+        return res
+    import provenance_answers
+    from memory_service import physical_erase_enabled
+
+    erase_on = physical_erase_enabled()
+    rows, hidden_history, order, walked_ids = reach.rows, reach.hidden, reach.order, reach.walked
+    walk_ran, reach_incomplete, resumed = reach.walk_ran, reach.incomplete, reach.resumed
+    resume_key = (user_id, _topic_key(groups))
     # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``.
     # An already-hidden row's only step left is the physical erase: with erase off it has none, so it is not handed downstream
     hidden_history = hidden_history if erase_on else []
@@ -1004,24 +1039,11 @@ def _base_match(base_groups: list, row: Any, also: Any = None) -> bool:
 
 
 async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Optional[Result]:
-    """Would ``forget`` refuse before changing anything (the store unreadable, too many rows)? Its own lookup (``_owned_rows``) and
-    rule (``_too_many``), changing nothing: run BEFORE a note is deleted, so a refused forget has touched no note. The Result the
-    refusal would give, else None. Costs one more read of the member's memory rows (the forget reads them again)."""
-    try:
-        import provenance_answers
-
-        inline = provenance_answers.new_inline_budget()    # this dry check's own allowance (it runs before the forget, which has its own)
-        rows = await _owned_rows(svc, user_id, topic_groups(topic), also, inline)
-    except Exception as exc:  # noqa: BLE001
-        logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
-        return Result(store_down=True)
-    import memory_space
-
-    if await memory_space.any_locked(user_id, rows):
-        return _locked(Result(found=len(rows)))
-    if (user_id, _topic_key(topic_groups(topic))) in _RESUME:      # a forget already begun is never refused midway (``_forget``)
-        return None
-    return Result(found=len(rows), too_many=True) if await _too_many(rows, topic_groups(topic, spellings=False), also, inline) else None
+    """Would ``forget`` refuse before changing anything (the store unreadable, too many rows, a grown-up's note among them, their twins or
+    their history)? The forget's own reading (``_reach``), changing nothing: run BEFORE a note is deleted, so a refused forget has touched
+    no note. The Result the refusal would give, else None. Costs one more read of the member's memory rows (the forget reads them again)."""
+    reach = await _reach(svc, user_id, topic, also)
+    return reach.res if reach.refused else None
 
 
 def _nothing_found(res: Result) -> bool:
@@ -1543,6 +1565,14 @@ def _short(title: Any) -> str:
 
 
 async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]", many: bool = False) -> str:
+    """``_forget_notes_held`` under the member's curation lock: no grown-up's note lands between its dry check and the forget."""
+    import memory_curation
+
+    async with memory_curation._member_lock(user_id):
+        return await _forget_notes_held(svc, user_id, topic, acting=acting, many=many)
+
+
+async def _forget_notes_held(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]", many: bool = False) -> str:
     """"Forget the note about X": FIRST the dry check (``_refusal``: would the memory forget refuse? then no note is touched), then
     the member's own matching notes are erased, THEN the memory of the topic is forgotten together with the memory rows mirrored
     from those notes (``_mirrors``, by identity). A note that could not be erased (refused, failed, changed since the match) stops

@@ -146,7 +146,7 @@ def test_rows_that_cannot_be_read_lock_for_a_child_and_not_for_an_adult(home, mo
     async def down(**_k):
         raise RuntimeError("store down")
 
-    monkeypatch.setattr(home.svc, "list_all_rows_strict", down)
+    monkeypatch.setattr(home.svc, "list_curated_strict", down)
     assert run(memory_space.name_locked(KID, "Marlo", svc=home.svc)) == memory_space.UNREAD_REPLY, "never says a grown-up added it"
     assert run(memory_space.name_locked(ADULT, "Marlo", svc=home.svc)) == ""
     before = _snapshot(home)
@@ -266,3 +266,116 @@ def test_a_topic_forget_whose_history_reaches_a_grown_ups_note_is_refused(home, 
     assert _snapshot(home) == before
     on["linked"] = False
     assert run(forget_topic.execute(KID, "the robotics club")).startswith("Done")      # control
+
+
+# -- the check reads exactly what the act takes -------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def notes(monkeypatch):
+    """One Notes entry of the child's about the robotics club; the ids the forget really deleted."""
+    deleted: list = []
+
+    async def topic_notes(_u, _g, *, shared):
+        return [{"id": "n1", "user_id": KID, "title": "robotics club", "content": "", "deleted": 0}]
+
+    async def delete(_u, note, **_k):
+        deleted.append(note["id"])
+        return "deleted"
+
+    monkeypatch.setattr(forget_topic, "_topic_notes", topic_notes)
+    monkeypatch.setattr(forget_topic, "_delete_note", delete)
+    return deleted
+
+
+def _link(home, own, locked, how):
+    """Tie the grown-up's note, which holds no word of the topic, to the child's own row in the store."""
+    doc, meta = home.col.rows[own]
+    ldoc, lmeta = home.col.rows[locked]
+    if how == "twin":              # the same saved turn
+        home.col.rows[own] = (doc, {**meta, "user_turn_id": "turn-1", "source_excerpt": doc})
+        home.col.rows[locked] = (ldoc, {**lmeta, "user_turn_id": "turn-1", "source_excerpt": doc})
+    else:                          # an earlier version the child's row replaced
+        home.col.rows[own] = (doc, {**meta, "supersedes_id": locked})
+        home.col.rows[locked] = (ldoc, {**lmeta, "status": "archived" if how == "archived" else "superseded", "superseded_by_id": own})
+
+
+@pytest.mark.parametrize("how", ["twin", "history", "archived"])
+def test_a_named_note_stays_when_only_a_twin_or_the_history_is_locked(home, notes, how):
+    locked, own = _curated(home), _put(home, "The robotics club meets on Friday.")
+    _link(home, own, locked, how)
+    before = _snapshot(home)
+    ask = intent_router.Intent("memory_forget_entity", {"topic": "the robotics club", "note": True})
+    assert run(intent_router.execute_intent(ask, KID)) == memory_space.LOCKED_ABOUT_REPLY
+    assert notes == [], "the note was deleted before the forget was refused"
+    assert _snapshot(home)[:4] == before[:4]
+    home.col.rows.pop(locked)      # control: nothing locked behind it, the same ask goes through
+    assert run(intent_router.execute_intent(ask, KID)).startswith("Done") and notes == ["n1"]
+    assert not rows_of(home, KID)
+
+
+@pytest.mark.parametrize("how", ["twin", "history", "archived"])
+def test_a_persons_thing_is_not_recorded_when_only_a_twin_or_the_history_is_locked(home, how):
+    """"Marlo's savings" is forgotten as a topic too: its twins and history are looked at before the name is recorded."""
+    locked, own = _curated(home, "Juno's teacher is Ms Lee", "school"), _put(home, "Marlo is saving up for a kayak")
+    _link(home, own, locked, how)
+    before = _snapshot(home)
+    ask = intent_router.Intent("memory_forget_entity", {"name": "Marlo's savings"})
+    assert run(intent_router.execute_intent(ask, KID)) == memory_space.LOCKED_ABOUT_REPLY
+    assert _snapshot(home) == before
+    home.col.rows.pop(locked)      # control
+    run(intent_router.execute_intent(ask, KID))
+    assert not rows_of(home, KID) and run(home.ledger.matches(KID, "Marlo's savings", strict=True))
+
+
+def test_a_walk_that_could_not_finish_is_refused_when_a_locked_note_may_be_behind_it(home, notes, monkeypatch):
+    async def broken(*_a, **_k):
+        raise RuntimeError("history unreadable")
+
+    monkeypatch.setattr(memory_space, "chain_of", broken)
+    locked, own = _curated(home), _put(home, "The robotics club meets on Friday.")
+    before = _snapshot(home)
+    out = run(forget_topic.execute(KID, "the robotics club", note=True))
+    assert "couldn't reach" in out and "grown-up" not in out and notes == [] and _snapshot(home) == before
+    home.col.rows.pop(locked)      # control: no curated note at all: what was found still goes, as before
+    run(forget_topic.execute(KID, "the robotics club", note=True))
+    assert notes == ["n1"] and not rows_of(home, KID)
+
+
+# -- the check never holds the event loop --------------------------------------------------------------------------------------------------
+
+def test_the_names_are_matched_in_a_worker_thread_and_only_against_curated_rows(home, monkeypatch):
+    import threading
+
+    import memory_forgotten
+
+    real, seen = memory_forgotten.name_pattern, []
+
+    class Spy:
+        def __init__(self, name):
+            self.re = real(name)
+
+        def search(self, text):
+            seen.append((threading.get_ident(), text))
+            return self.re.search(text)
+
+    _curated(home)
+    for i in range(5):
+        _put(home, f"I have {i + 2} red kites.")
+    monkeypatch.setattr(memory_forgotten, "name_pattern", Spy)
+    loop_thread = threading.get_ident()                       # ``run`` drives the loop on this thread
+    assert run(memory_space.name_locked(KID, "Marlo", svc=home.svc)) == memory_space.LOCKED_ABOUT_REPLY
+    assert [t for _i, t in seen if t] == [CURATED], "the store narrows to what a curator added: nothing else is loaded or matched"
+    assert loop_thread not in {i for i, _t in seen}, "the lock check matched on the event loop"
+    seen.clear()
+    _put(home, "Marlo is my friend.", ADULT)
+    old = _put(home, "Marlo was my neighbour.", ADULT)
+    home.col.rows[old] = (home.col.rows[old][0], {**home.col.rows[old][1], "status": "archived"})
+    run(intent_router.execute_intent(intent_router.Intent("memory_forget_entity", {"name": "Marlo"}), ADULT))
+    assert {"Marlo is my friend.", "Marlo was my neighbour."} <= {t for _i, t in seen}
+    assert loop_thread not in {i for i, _t in seen}, "the sweep itself too, retired rows included"
+
+
+def test_another_members_curated_rows_are_not_read(home):
+    _curated(home)
+    assert [r.text for r in run(home.svc.list_curated_strict(user_id=KID))] == [CURATED]
+    assert run(home.svc.list_curated_strict(user_id=ADULT)) == []

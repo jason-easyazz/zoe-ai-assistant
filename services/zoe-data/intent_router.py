@@ -5093,6 +5093,22 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
+def _own_rows_naming(rows: list, user_id: str, name_re: "re.Pattern[str]", seen: set) -> list:
+    """The rows of ``rows`` that are ``user_id``'s own (a search can surface a family-visible row of another member: a sweep only ever takes
+    the caller's) and name the entity, in their text or in the owner's sentence they CITE ("I gave up the cello", ``memory_retire``: a
+    forgotten name must leave no byte of it either). Each id once: ``seen`` is read and added to. Pure otherwise; run in a worker thread."""
+    out = []
+    for r in rows:
+        rid = getattr(r, "id", "") or ""
+        md = getattr(r, "metadata", {}) or {}
+        if not rid or rid in seen or (md.get("user_id") != user_id and md.get("wing") != user_id):
+            continue
+        if name_re.search(getattr(r, "text", "") or "") or name_re.search(str(md.get("retire_quote") or "")):
+            seen.add(rid)
+            out.append(r)
+    return out
+
+
 async def _record_entity_forget(user_id: str, name: str, *, alias_confirmed: bool = False) -> None:
     """The record of a forget of ``name``: the tombstone and the durable ledger. Never raises; the caller has checked the locks."""
     # Tombstone FIRST — before the lookup — so every exit path is covered:
@@ -5471,22 +5487,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         from memory_forgotten import name_pattern as _forget_name_pattern
         name_re = _forget_name_pattern(name)   # separator-blind between the words, like the ledger's tokens
         seen_ids: set[str] = set()
-        matches = []
-        for r in rows:
-            rid = getattr(r, "id", "") or ""
-            if not rid or rid in seen_ids:
-                continue
-            seen_ids.add(rid)
-            # Ownership guard: search can surface family-visible rows owned by
-            # another user; a forget sweep must only ever archive the CALLER's
-            # own rows.
-            _md = getattr(r, "metadata", {}) or {}
-            if _md.get("user_id") != user_id and _md.get("wing") != user_id:
-                continue
-            # ... or CITES the entity: a row retired by the owner's own sentence ("I gave up the cello") carries that
-            # sentence (memory_retire), and a forgotten name must leave no byte of it either
-            if name_re.search(getattr(r, "text", "") or "") or name_re.search(str(_md.get("retire_quote") or "")):
-                matches.append(r)
+        matches = await asyncio.to_thread(_own_rows_naming, rows, user_id, name_re, seen_ids)      # a regex per row: never on the loop
         # "Forgotten means forever" (owner, 2026-10-06): an archived row still holds the text and the name
         # (the document, ``review_note`` = "forget_entity:<name>", the audit trail's before/after). Erase
         # those rows for real - drawers, audit trail, and the bytes Chroma leaves in SQLite free pages, the
@@ -5517,14 +5518,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                         page = await svc.list_by_status(user_id=user_id, status=st, limit=1000, offset=off, strict=True)
                         if not page:
                             break
-                        for r in page:
-                            _md = getattr(r, "metadata", {}) or {}
-                            if (getattr(r, "id", "") and r.id not in seen_ids
-                                    and (_md.get("user_id") == user_id or _md.get("wing") == user_id)
-                                    and (name_re.search(getattr(r, "text", "") or "")
-                                         or name_re.search(str(_md.get("retire_quote") or "")))):
-                                erase_ids.append(r.id)
-                                seen_ids.add(r.id)
+                        erase_ids.extend(r.id for r in await asyncio.to_thread(_own_rows_naming, page, user_id, name_re, seen_ids))
                         if len(page) < 1000:
                             break
                         off += len(page)

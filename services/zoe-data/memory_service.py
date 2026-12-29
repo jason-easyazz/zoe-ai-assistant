@@ -3534,6 +3534,16 @@ class MemoryService:
         except Exception as exc:
             raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
 
+    async def list_curated_strict(self, *, user_id: str, keep: Optional[Callable[[MemoryRef], bool]] = None) -> list[MemoryRef]:
+        """The rows a curator added for ``user_id`` (``origin`` = curator), whatever their status or expiry; a storage failure RAISES
+        ``MemoryServiceError``. The STORE filters by origin, so a member's other rows are never loaded. ``keep`` (pure) is run on each
+        row in the same worker thread as the read, never on the event loop."""
+        self._require(user_id, "user_id is required")
+        try:
+            return list(await self._run_sync(self._list_curated_sync, user_id, keep))
+        except Exception as exc:
+            raise MemoryServiceError(f"list_curated_strict failed: {type(exc).__name__}") from exc
+
     async def get_own_row_strict(self, row_id: str, *, user_id: str) -> Optional[MemoryRef]:
         """The row ``row_id`` only when it is ``user_id``'s by ``own_row_where``: its ``user_id`` IS ``user_id`` (exact), or its
         ``user_id`` is exactly ``""`` and its ``wing`` IS ``user_id`` (a blank owner falls back to wing, as ``_owns``); another
@@ -5947,6 +5957,21 @@ class MemoryService:
                     continue
                 rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
+        return rows
+
+    def _list_curated_sync(self, user_id: str, keep: Optional[Callable[[MemoryRef], bool]] = None) -> list[MemoryRef]:
+        # metadata first, as ``_list_all_rows_sync``: another member's words are never fetched into this request
+        col = self._collection()
+        head = col.get(where={"$and": [{"$or": [{"user_id": user_id}, {"wing": user_id}]}, {"origin": "curator"}]}, include=["metadatas"])
+        own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
+               if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
+        rows = []
+        for i in range(0, len(own), 200):
+            got = col.get(ids=own[i:i + 200], include=["documents", "metadatas"])
+            for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+                ref = MemoryRef(id=rid, text=doc or "", metadata=dict(meta) if isinstance(meta, dict) else {})
+                if keep is None or keep(ref):
+                    rows.append(ref)
         return rows
 
     def _update_meta_sync(self, mem_id: str, md: dict[str, Any]) -> None:
