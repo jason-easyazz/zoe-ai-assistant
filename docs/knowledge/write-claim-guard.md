@@ -273,6 +273,13 @@ removed.
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
+* **What stands behind a removed thing is judged by an ALLOW-list, so a joining word nobody listed fails safe.** `_unaccounted` walks
+  the words behind the head noun and accepts only what belongs to it: its own phrases ("about the ferns", "for five", "from your list",
+  "to water the ferns", "you set"; `attaching`), a time, an ending that adds nothing (`harmless_endings`), its title in quotes or
+  behind a colon. Whatever is left over is one more thing with its own receipt ("the reminder ALONG WITH / ALONGSIDE / ON TOP OF
+  everything about <name>"), and a second claim verb is one more act ("along with DELETING ...", `_another_act`). To let a true reply
+  through, add a harmless ending; never add a joiner. "Without ..." / "except ..." (`exceptions`) name what was NOT removed. The price
+  is a few true replies replaced: "the reminder with the wrong time", "the meeting in the front room with the builder".
 * **Whether a forget was ordered is not decided here.** `_is_forget_request` asks the forget route (`turn_forget.claimed` ->
   `forget_route.decide`) or `turn_forget.is_forget_turn`, and holds no words of its own. What the route does not claim ("forget the
   milk", "forget about <name>", "wipe everything about <name>") is no order here either: a bare "I've removed it" is then ordinary talk,

@@ -259,3 +259,238 @@ def test_one_splitter_and_one_reader(monkeypatch):
     for a in ACTS:
         for promise in (0, 1):
             assert _kinds(_reply(a, " and also ", "list", promise)) <= {"note"}
+
+
+# -- something more, joined by a word nobody listed (review round 8: "along with", "together with") --------------------------
+
+#: The two reported, the listed ones, and - from "alongside" on - words that stand in NO list the guard reads.
+TAIL_JOINERS = ["along with", "together with", "as well as", "plus", "with", "let alone", "over and above",
+                "alongside", "besides", "on top of", "in addition to", "apart from", "not to mention", "followed by", "coupled with",
+                "in tandem with", "accompanied by", "next to", "further to", "inclusive of", "amongst", "teamed with", "including"]
+UNLISTED = TAIL_JOINERS[TAIL_JOINERS.index("alongside"):]
+THINGS = {                                                      # receipt kind -> the first thing removed, and the thing behind the joiner
+    "reminder_removed": (("the fern reminder", "the reminder about the ferns", "the reminder to water the ferns", "the reminder you set for five"), "your ferry reminder"),
+    "timer_removed": (("the morning alarm",), "your morning alarm"),
+    "calendar_removed": (("the pottery class from your calendar", "the meeting on Friday"), "the dentist appointment"),
+    "list_removed": (("the sunscreen from your shopping list",), "the milk from your list"),
+    "forget": (("the note about Quillon",), "everything about Quillon"),
+}
+
+
+def _tails(joiner: str) -> list:
+    return [(a, b, f"{start} {first}{comma} {joiner} {THINGS[b][1]}.")
+            for start in ("I've deleted", "I'll delete") for a in THINGS for first in THINGS[a][0] for b in THINGS if a != b for comma in ("", ",")]
+
+
+def _tails_let_through(joiner: str) -> list:
+    """The replies that pass, or fail, wrongly on some subset of the two receipts."""
+    out = []
+    for a, b, reply in _tails(joiner):
+        claims = _claims(reply)
+        for receipts in ((), (a,), (b,), (a, b)):
+            started = _started(receipts)
+            if all(g.supported(c, UID, started) for c in claims) != (set(receipts) == {a, b}):
+                out.append((reply, receipts))
+    return out
+
+
+def test_the_unlisted_joiners_are_in_no_list():
+    known = {str(v) for lang in g._langs() for v in (*lang.long_coordinators, *lang.carrying_joiners, *lang.coordinators)}
+    assert not known & {w for j in UNLISTED for w in (j, str(tuple(j.split())))}
+    assert len(UNLISTED) >= 8
+
+
+@pytest.mark.parametrize("joiner", TAIL_JOINERS)
+def test_something_more_behind_the_removed_thing_needs_its_own_receipt(joiner):
+    assert _tails_let_through(joiner) == []
+
+
+@pytest.mark.parametrize("joiner", TAIL_JOINERS)
+def test_something_more_is_replaced_whole_and_streamed(joiner):
+    for a, b, reply in _tails(joiner)[::5]:
+        for receipts in ((a,), (a, b)):
+            started = _started(receipts)
+            g._LAST_REPLACED.clear()
+            said = g.guard_text(reply, UID, started)
+            assert (said == reply) == (receipts == (a, b)), (reply, receipts, said)
+            for size in (1, 7):
+                g._LAST_REPLACED.clear()
+                assert _stream(reply, started, size) == said, (reply, receipts, size)
+
+
+@pytest.mark.parametrize("joiner", UNLISTED)
+def test_control_with_every_tail_harmless_the_claims_pass(monkeypatch, joiner):
+    monkeypatch.setattr(g, "_unaccounted", lambda part, *a: len(part))
+    assert len(_tails_let_through(joiner)) > 10
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("reminder_removed forget", f"I've deleted the reminder without touching the others along with {Q}."),
+    ("reminder_removed forget", f"I've deleted the reminder instead of the meeting, and {Q}."),
+    ("reminder_removed", "I've deleted the reminder instead of the meeting."),
+    ("reminder_removed list_removed", "I've deleted the reminder, apart from the milk."),
+    ("reminder_removed list_removed", f"I've cancelled the reminder for five, along with {Q}."),
+    ("reminder_removed", "I've deleted the reminder but left the meeting alone."),
+    ("list_removed", "I've removed everything except the milk from your shopping list."),
+    ("reminder_removed", "I've deleted the reminder \"everything the car needs\"."),
+    ("forget reminder_removed", "I've deleted the reminder x everything about Quillon."),
+    ("forget reminder_removed", "I've deleted the reminder you asked for teamed with what I knew about Quillon."),
+])
+def test_what_was_left_alone_is_no_claim_and_hides_none(kinds, reply):
+    assert _kinds(reply) == set(kinds.split())
+
+
+def _ing(act: str) -> str:
+    verb, rest = act.split(" ", 1)
+    return {"set": "setting", "put": "putting"}.get(verb, verb[:-1] + "ing" if verb.endswith("e") else verb + "ing") + " " + rest
+
+
+@pytest.mark.parametrize("joiner", [j for j in TAIL_JOINERS if j not in ("plus", "let alone")])
+def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
+    """"I've added ... to your list along with DELETING everything about ...", over every pair and both forms."""
+    wrong = []
+    for promise in (0, 1):
+        for a in ACTS:
+            for b in ACTS:
+                if a == b or {a, b} in SAME_ACT:
+                    continue
+                reply = f"{('I have', 'I will')[promise]} {ACTS[a][promise]} {joiner} {_ing(ACTS[b][1])}."
+                claims = _claims(reply)
+                for receipts in ((a,), (b,), (a, b)):
+                    started = _started(receipts)
+                    if all(g.supported(c, UID, started) for c in claims) != (receipts == (a, b)):
+                        wrong.append((reply, receipts))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("reminder_removed", "I've deleted the reminder."),
+    ("reminder_removed", "I've deleted the reminder to water the ferns."),
+    ("reminder_removed", "I've deleted the reminder to call Robin on Tuesday."),
+    ("reminder_removed", "I've deleted the reminder about calling the plumber about the leak."),
+    ("reminder_removed", "I've deleted the reminder to take the bins out every Thursday night."),
+    ("reminder_removed", "I've deleted the reminder that was set for five."),
+    ("reminder_removed", "I've deleted the reminder for five from your phone."),
+    ("reminder_removed", "I've deleted your reminder to pick up Marlo from the station with the big bag."),
+    ("reminder_removed", "I've deleted the reminder about picking up the parcel."),
+    ("calendar_removed", "I've cancelled the meeting with the team on Monday."),
+    ("calendar_removed", "I've cancelled the meeting with Robin about the budget."),
+    ("calendar_removed", "I've cancelled your dentist appointment for tomorrow morning."),
+    ("calendar_removed", "I've cancelled your appointment with Dr Marlo at the clinic."),
+    ("timer_removed", "I've cancelled the timer for ten minutes."),
+    ("timer_removed", "I've cancelled the timer for the pasta."),
+    ("timer_removed", "I've cancelled your alarm for 6:30 tomorrow morning."),
+    ("list_removed", "I've removed milk from your shopping list."),
+    ("list_removed", "I've removed the milk from your shopping list for you."),
+    ("list_removed", "I've removed olive oil and brown rice from your shopping list."),
+    ("calendar_removed", "I've removed the party from your calendar for Saturday."),
+    ("calendar_removed", "I've removed the pottery class from your calendar, so your Friday is free."),
+    ("list_removed", "I've removed that from your list, just like you asked."),
+    ("forget", "I've deleted the note about the garage code."),
+    ("forget", "I've deleted your note about Marlo's birthday party at the beach."),
+    ("forget", "I've deleted the note about Robin coming over for dinner with the kids."),
+    ("journal_removed", "I've deleted the journal entry from yesterday."),
+    ("journal_removed", "I've deleted your journal entry about the trip to the coast."),
+    ("forget", "I've forgotten everything you told me about Quillon's new job."),
+    ("forget", "I've forgotten that you like oat milk with your coffee."),
+    ("reminder_removed", "I've deleted the reminder on your phone about the ferns."),
+    ("reminder_removed", "I've deleted the reminder for Marlo's swimming lesson."),
+    ("reminder_removed", "I've deleted both reminders for the ferns."),
+    ("reminder_removed", "I've deleted all your reminders for today."),
+    ("calendar_removed", "I've removed the dentist appointment from Friday."),
+    ("list_removed", "I've removed the first item from your list."),
+    ("reminder_removed", "I've deleted the reminder, so you won't hear it again."),
+    ("reminder_removed", "I've deleted the reminder, ready for your trip."),
+    ("reminder_removed", "I've deleted the old reminder about the car service in March."),
+    ("list_removed reminder_removed", "I've deleted the reminder to buy a present for Robin and Marlo."),
+    ("reminder_removed", "I've deleted the reminder to give the dog her tablet."),
+    ("reminder_removed", "I've deleted the reminder to put the red bin next to the gate."),
+    ("calendar_removed", "I've cancelled your booking for five people on Friday."),
+    ("calendar_removed", "I've cancelled the reminder before your meeting."),
+    ("reminder_removed", "I've deleted the reminder without touching the others."),
+    ("reminder_removed", "I've deleted the reminder and nothing else."),
+    ("reminder_removed", "I've deleted the reminder but left the meeting alone."),
+    ("list_removed", "I've cleared your shopping list."),
+    ("list_removed", "I've cleared everything on your shopping list."),
+    ("list_removed", "I've removed the paper towels, the sponges and the soap from your list."),
+    ("reminder_removed", "I've deleted the reminder - say 'undo' if you want it back."),
+    ("list_removed", "I've removed cheese slices, two loaves of bread and a bag of apples from your shopping list."),
+    ("list_removed", "I've removed the bag of apples from the shopping list on the kitchen panel."),
+    ("list_removed reminder_removed", "I've deleted the reminder about bringing your swimmers and a towel."),
+    ("calendar_removed", "I've cancelled the haircut in your calendar at 10 on Saturday."),
+    ("reminder_removed", "I've cancelled your reminder about the parent teacher night at school."),
+    ("reminder_removed", "I've deleted the reminder about swapping the summer tyres."),
+    ("list_removed", "I've removed two cartons of eggs from your groceries list."),
+    ("forget", "I've deleted your note about which paint we used in the hallway."),
+    ("reminder_removed", "I've cancelled the reminder to pay Tamsin back for the concert tickets."),
+    ("calendar_removed", "I've removed the swimming carnival from the family calendar."),
+    ("reminder_removed", "I've deleted the reminder that kept popping up during dinner."),
+    ("forget", "I've deleted the note where you wrote down the padlock code."),
+    ("calendar_removed", "I've removed Tamsin's party from your calendar on the 12th."),
+    ("list_removed", "I've removed the duplicate milk entry from your shopping list."),
+    ("reminder_removed", "I've deleted the reminder about the parent evening at Marlo's school next Thursday."),
+    ("reminder_removed", "I've deleted the reminder to check on the neighbour's cat while they're away."),
+    ("journal_removed", "I've deleted the journal entry you wrote on Sunday about the hike."),
+    ("reminder_removed", "I've deleted your reminder about sending the invoice to the builder."),
+    ("list_removed", "I've removed the washing powder from your list since you already bought some."),
+    ("forget", "I've forgotten that Tamsin is allergic to nuts."),
+    ("reminder_removed", "I've deleted the reminder about garden waste collection day."),
+    ("reminder_removed", "I've deleted the reminder set for noon to ring the bank."),
+    ("calendar_removed", "I've cancelled your booking at the Lantern Cafe for two at 7 pm."),
+    ("calendar_removed", "I've cancelled your appointment with the hairdresser and freed up the slot."),
+    ("forget", "I've deleted that note for you, it's gone."),
+    ("reminder_removed", "I've deleted the reminder; the rest of your day is unchanged."),
+    ("reminder_removed", 'I\'ve deleted the reminder "water the ferns at six".'),
+    ("calendar_removed", "I've removed the meeting titled Budget Review from your calendar."),
+    ("reminder_removed", "I've deleted the reminder about the leaking tap under the kitchen sink."),
+    ("list_removed reminder_removed", "I've deleted the reminder to bring a plate and a chair to the picnic."),
+    ("reminder_removed", "I've deleted the reminder about your sister's flight landing at ten."),
+    ("reminder_removed", "I've deleted your reminder regarding the council rates."),
+    ("reminder_removed", "I've deleted the first of your reminders for today."),
+    ("timer_removed", "I've cancelled the alarm as it had already gone off."),
+    ("timer_removed", "I've cancelled your timer, which had six minutes to go."),
+    ("reminder_removed", "I've deleted the reminder to charge the camera batteries before the trip."),
+    ("list_removed reminder_removed", "I've deleted the reminder about Tamsin's netball game and training."),
+    ("forget", "I've deleted your oldest note."),
+    ("calendar_removed list_removed", "I've removed the tennis lesson from your calendar and told you what's left."),
+    ("reminder_removed", "I've deleted the reminder 'call Tamsin back'."),
+    ("reminder_removed", "I've deleted the reminder scheduled for lunchtime."),
+    ("forget", "I've deleted the note saying the bin day moved to Friday."),
+    ("list_removed", "I've removed the blue paint and the rollers from your hardware store list."),
+    ("reminder_removed", "I've deleted the reminder I set this morning."),
+    ("timer_removed", "I've cancelled the alarm you use on school days."),
+    ("calendar_removed", "I've cancelled your meeting with the council at the town hall on Monday."),
+    ("reminder_removed", "I've deleted the reminder to take the dog to the vet."),
+    ("reminder_removed", "I've deleted the reminder to give Marlo his medicine with food."),
+    ("reminder_removed", "I've deleted the reminder about the school concert that Marlo is singing in."),
+    ("list_removed", "I've removed the milk with the red lid from your list."),
+    ("calendar_removed", "I've cancelled your trip to the coast from your calendar."),
+    ("list_removed", "I've removed the sourdough from your list and left everything else."),
+    ("reminder_removed", "I've deleted the reminder, but the event is still on your calendar."),
+    ("reminder_removed", "I've deleted the reminder, though your appointment is still there."),
+    ("reminder_removed", "I've deleted the reminder about the ferns, not the one about the car."),
+    ("reminder_removed", "I've deleted the reminder about the ferns rather than the one about the car."),
+    ("reminder_removed", "I've deleted the wrong reminder, sorry about that."),
+    ("reminder_removed", "I've deleted the reminder. Would you like me to add the meeting?"),
+    ("reminder_removed", "I've deleted the reminder about Tamsin's flight on the 3rd from Perth."),
+    ("calendar_removed", "I've cancelled your dinner booking for tonight, no charge."),
+])
+def test_what_belongs_to_the_removed_thing_is_nothing_more(kinds, reply):
+    assert _kinds(reply) == set(kinds.split())
+
+
+ENDINGS = [
+    "about the ferns", "about Marlo's birthday", "for tomorrow", "for Tuesday morning", "for half past six", "for 7:30 tomorrow", "at the clinic",
+    "on Friday at 6 pm", "on the 14th of March", "about calling Robin", "about dinner at the beach with the kids", "you set yesterday",
+    "from last week", "for you", "for good", "altogether", "too", "again", "just now", "right away", "a moment ago", "this morning", "as you asked",
+    "like you asked", "so it won't bother you", "without a problem", "in one go", "by mistake", "at your request", "instead",
+]
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+def test_a_harmless_ending_adds_no_claim(ending):
+    for start in ("I've deleted", "I've cancelled", "I'll delete"):
+        for kind, things in (("reminder_removed", ("the reminder", "your fern reminder")), ("timer_removed", ("your morning alarm",)),
+                             ("calendar_removed", ("the pottery class appointment", "the meeting")), ("forget", ("your fern note",))):
+            for thing in things:
+                assert _kinds(f"{start} {thing} {ending}.") == {kind}, (start, thing, ending)
