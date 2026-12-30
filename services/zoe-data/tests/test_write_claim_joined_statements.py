@@ -345,7 +345,7 @@ def _ing(act: str) -> str:
     return {"set": "setting", "put": "putting"}.get(verb, verb[:-1] + "ing" if verb.endswith("e") else verb + "ing") + " " + rest
 
 
-@pytest.mark.parametrize("joiner", [j for j in TAIL_JOINERS if j not in ("plus", "let alone")])
+@pytest.mark.parametrize("joiner", ["along with", "together with", "as well as", "on top of", "next to", "followed by", "in tandem with", "including"])
 def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
     """"I've added ... to your list along with DELETING everything about ...", over every pair and both forms."""
     wrong = []
@@ -494,3 +494,155 @@ def test_a_harmless_ending_adds_no_claim(ending):
                              ("calendar_removed", ("the pottery class appointment", "the meeting")), ("forget", ("your fern note",))):
             for thing in things:
                 assert _kinds(f"{start} {thing} {ending}.") == {kind}, (start, thing, ending)
+
+
+# -- a long sentence is judged in units: the cut ends no claim (review round 9) ----------------------------------------------
+
+#: Each runs past the twelfth word, so the comma behind it cuts the sentence.
+LONG = {
+    "reminder_removed": "the reminder about picking the ferns up from the garden centre on Saturday morning",
+    "calendar_removed": "the pottery class with the long name from your calendar for next Saturday morning",
+}
+CUTS = [", and ", ", and also ", ", plus ", ", along with ", ", together with ", ", as well as ", ", alongside ", ", apart from ", ", then ", ", ",
+        "; and ", " \u2014 and ", ", as you asked, and ", ", which you made last week, and "]
+#: receipt kind -> things with a pronoun, a relative clause or a that-clause INSIDE them
+WORDY = {
+    "forget": ["everything I know about Quillon", "everything you told me about Quillon and what I noted", "all I had on Quillon", "what I was told about Quillon",
+               "everything we said about Quillon", "the note you made about Quillon", "the note that you wrote down", "the note that is about Quillon",
+               "everything that I ever noted about Quillon while you were away at the coast last summer"],
+    "timer_removed": ["the alarm you set", "the alarm that I set for you", "the alarm you no longer need"],
+}
+
+
+def _over_the_cut(cut: str) -> list:
+    return [(a, b, f"{start} {first}{cut}{thing}.") for start in ("I've deleted", "I'll delete", "I'm deleting")
+            for a, first in LONG.items() for b, things in WORDY.items() for thing in things]
+
+
+def _wrong_over_the_cut(cut: str) -> list:
+    out = []
+    for a, b, reply in _over_the_cut(cut):
+        claims = _claims(reply)
+        for receipts in ((), (a,), (b,), (a, b)):
+            started = _started(receipts)
+            if all(g.supported(c, UID, started) for c in claims) != (receipts == (a, b)):
+                out.append((reply, receipts))
+    return out
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_the_cut_of_a_long_sentence_ends_no_list_of_removed_things(cut):
+    assert len(g.split_sentences(_over_the_cut(cut)[0][2])) > 1        # it IS cut
+    assert _wrong_over_the_cut(cut) == []
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_over_the_cut_whole_and_streamed(cut):
+    for a, b, reply in _over_the_cut(cut)[::4]:
+        for receipts in ((), (a,), (b,), (a, b)):
+            started = _started(receipts)
+            g._LAST_REPLACED.clear()
+            said = g.guard_text(reply, UID, started)
+            assert (said == reply) == (receipts == (a, b)), (reply, receipts, said)
+            for size in (1, 7):
+                g._LAST_REPLACED.clear()
+                assert _stream(reply, started, size) == said, (reply, receipts, size)
+
+
+def test_control_when_a_cut_ends_the_claim_the_second_thing_passes(monkeypatch):
+    monkeypatch.setattr(g, "carry_over", lambda unit, carried=None: None)
+    assert len(_wrong_over_the_cut(", and ")) > 40
+
+
+@pytest.mark.parametrize("first,second,act", [
+    ("reminder_removed", "list", "I've added milk to your list"), ("reminder_removed", "timer", "I have set an alarm for six"),
+    ("calendar_removed", "forget", "I've deleted everything I know about Quillon"), ("reminder_removed", "note", "I've made a note of what you said"),
+])
+def test_a_second_act_behind_the_cut_is_judged_on_its_own(first, second, act):
+    reply = f"I've deleted {LONG[first]}, and {act}."
+    assert _kinds(reply) == {first, second}
+    for receipts in ((), (first,), (second,), (first, second)):
+        started = _started(receipts)
+        g._LAST_REPLACED.clear()
+        said = g.guard_text(reply, UID, started)
+        assert (said == reply) == (len(receipts) == 2), receipts
+        g._LAST_REPLACED.clear()
+        assert _stream(reply, started, 1) == said
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("list note", "I've added the kite string and the paper lanterns to your shopping list for Saturday, and everything I know about lanterns to your notes."),
+    ("list reminder", "I've added the kite string and the paper lanterns to your shopping list for Saturday, and a reminder for five."),
+    ("list reminder", "I've added milk to your list, as you asked, and a reminder for five."),
+    ("journal note", "I've saved the long story you told me about the garden centre on Saturday to your journal, and a note about what I said."),
+    ("reminder_removed forget", f"The reminder about picking the ferns up from the garden centre on Saturday has been deleted, and {Q}."),
+    ("reminder_removed forget", "I've deleted the reminder and everything I was told about Quillon."),
+    ("reminder_removed list_removed", f"I've deleted {LONG['reminder_removed']}, and the milk you wanted."),
+    ("reminder_removed list_removed", f"I've deleted {LONG['reminder_removed']}, and the bin one, and the milk."),
+    ("reminder_removed list_removed forget timer_removed",
+     f"I've deleted {LONG['reminder_removed']}, and {Q}, the pottery class and all the other things you mentioned yesterday, and your morning alarm."),
+    ("", f"I haven't deleted {LONG['reminder_removed']}, or everything I know about Quillon."),
+    ("timer_removed", "I've deleted your morning alarm that you no longer need."),
+])
+def test_other_claims_and_forms_go_on_over_the_cut_too(kinds, reply):
+    assert _kinds(reply) == set(kinds.split())
+
+
+@pytest.mark.parametrize("more", [
+    "and it's gone for good",
+    "and you won't hear about it again",
+    "and that's everything for today",
+    'and the rest of your day is clear',
+    'and your Saturday is free now',
+    "and there's nothing else on",
+    'and everything else is unchanged',
+    'and everything else stays as it was',
+    'and all the others are still there',
+    'and the other one is still set',
+    'and I left everything else alone',
+    "and I haven't touched anything else",
+    'and nothing else changed',
+    'and let me know if you want it back',
+    'and say the word if you want it back',
+    'and just tell me if you need it again',
+    'and I can put it back whenever you like',
+    'and you still have two more',
+    'and the kids will be pleased',
+    'and your sister can relax',
+    'and hopefully that helps',
+    'and now you can relax',
+    'and well done for getting it sorted',
+    'and have a lovely time',
+    'and enjoy your weekend',
+    'and thanks for letting me know',
+    'and we can sort out the rest later',
+    'and what you do next is up to you',
+    'and if you need it again just ask',
+    'and yes, I checked it twice',
+    'as you asked',
+    'just like you wanted',
+    'so you can forget about it',
+    'which you said was out of date',
+    'since you already did it',
+    'because you told me it was done',
+    'though the car one is still there',
+    'but everything you noted is still here',
+    'but I kept the one you made last week',
+    'no worries',
+    'and Robin already knows',
+    'and she said that was fine',
+    'and the garden centre opens at nine',
+    'and that leaves you with one for Monday',
+    'and your next one is at five',
+    'the other one stays',
+    'the one you made on Friday, not the older one',
+    'and your weekend looks quiet',
+    'and the ferns can wait',
+    'and your sister sends her love',
+    'leaving the one you made on Monday',
+    "and tomorrow's one is untouched",
+    'and the plumber still comes at six',
+])
+def test_a_statement_of_its_own_behind_the_cut_adds_no_claim(more):
+    for first in LONG:
+        assert _kinds(f"I've deleted {LONG[first]}, {more}.") == {first}
