@@ -66,11 +66,14 @@ def home(env, ledger, forget_env, monkeypatch):  # noqa: F811
 
     def tap(member, kind, ref):
         who["id"] = member
-        token = prc.mint(PANEL, member, "memories", {"it": {"type": kind, "ref": ref, "text": ""}})
+        env.last_token = prc.mint(PANEL, member, "memories", {"it": {"type": kind, "ref": ref, "text": ""}})
+        return again(env.last_token, kind)
+
+    def again(token, kind="person"):
         return client.post("/api/panel/memories/act", headers={"X-Panel-Card": token},
                            json={"item": "it", "action": "forget_person" if kind == "person" else "forget", "choice": "yes"})
 
-    env.tap, env.rotated, env.ledger = tap, rotated, ledger
+    env.tap, env.again, env.rotated, env.ledger = tap, again, rotated, ledger
     yield env
     prc.reset()
     mv.reset()
@@ -348,20 +351,16 @@ def test_the_names_are_matched_in_a_worker_thread_and_only_against_curated_rows(
 
     import memory_forgotten
 
-    real, seen = memory_forgotten.name_pattern, []
+    real, seen = memory_forgotten.ForgetName.takes, []
 
-    class Spy:
-        def __init__(self, name):
-            self.re = real(name)
-
-        def search(self, text):
-            seen.append((threading.get_ident(), text))
-            return self.re.search(text)
+    def takes(self, text):
+        seen.append((threading.get_ident(), text))
+        return real(self, text)
 
     _curated(home)
     for i in range(5):
         _put(home, f"I have {i + 2} red kites.")
-    monkeypatch.setattr(memory_forgotten, "name_pattern", Spy)
+    monkeypatch.setattr(memory_forgotten.ForgetName, "takes", takes)
     loop_thread = threading.get_ident()                       # ``run`` drives the loop on this thread
     assert run(memory_space.name_locked(KID, "Marlo", svc=home.svc)) == memory_space.LOCKED_ABOUT_REPLY
     assert [t for _i, t in seen if t] == [CURATED], "the store narrows to what a curator added: nothing else is loaded or matched"
@@ -379,3 +378,92 @@ def test_another_members_curated_rows_are_not_read(home):
     _curated(home)
     assert [r.text for r in run(home.svc.list_curated_strict(user_id=KID))] == [CURATED]
     assert run(home.svc.list_curated_strict(user_id=ADULT)) == []
+
+
+# -- one test of "does this text name them" for the lock, the ledger and the sweep ----------------------------------------------------------
+
+#: (the note's words, the forgotten name, does the ledger hide the note): the raw pattern misses every one
+SPELLINGS = [
+    ("Juno's coach is \uff2d\uff41\uff52\uff4c\uff4f Vale", "Marlo", True),          # full-width letters
+    ("Juno's coach is STRAUSS Vale", "Strau\u00df", True),                              # case only a casefold sees
+    ("Juno's coach is \uff2a\uff4f\uff53\u00e9 Vale", "Jose\u0301", True),              # an accent, full-width against decomposed
+    ("Juno's coach is Jose\u0301 Vale", "Jos\u00e9", False),                           # the same accented name, written decomposed
+    ("Juno's coach is Jos\u00e9 Vale", "Jose", False),                                  # the accent left out
+]
+
+
+@pytest.mark.parametrize("words, name, hidden", SPELLINGS)
+@pytest.mark.parametrize("thing", ["", "'s boat"])
+def test_a_note_only_the_normalised_name_matches_is_refused(home, words, name, hidden, thing):
+    import memory_forgotten
+
+    words, name = words.replace(" Vale", thing + " Vale"), name + thing
+    locked = _curated(home, words)
+    doc = home.col.rows[locked][0]
+    assert not memory_forgotten.name_pattern(name).search(doc), "the raw pattern alone would do: this case proves nothing"
+    before = _snapshot(home)
+    ask = intent_router.Intent("memory_forget_entity", {"name": name})
+    assert run(intent_router.execute_intent(ask, KID)) == memory_space.LOCKED_ABOUT_REPLY
+    assert _snapshot(home) == before
+    home.col.rows.pop(locked)      # control: the same words as their own note, not a grown-up's
+    _put(home, doc)
+    run(intent_router.execute_intent(ask, KID))
+    assert run(home.ledger.matches(KID, doc, strict=True)) is hidden
+    assert bool(rows_of(home, KID)) is not hidden, "the sweep takes what the ledger hides, and never on an accent alone"
+
+
+def test_a_note_whose_quoted_words_name_them_is_refused(home):
+    """The reads check the words a note was made from too (``provenance_answers._row_words``)."""
+    locked = _curated(home, "Juno's coach is Ms Vale")
+    doc, meta = home.col.rows[locked]
+    home.col.rows[locked] = (doc, {**meta, "source_excerpt": "Marlo is Ms Vale's first name"})
+    before = _snapshot(home)
+    assert run(memory_space.name_locked(KID, "Marlo", svc=home.svc)) == memory_space.LOCKED_ABOUT_REPLY
+    assert _snapshot(home) == before
+    assert run(memory_space.name_locked(KID, "Dana", svc=home.svc)) == ""
+
+
+def test_the_lock_never_covers_less_than_the_ledger_or_the_sweep(home):
+    from memory_forgotten import ForgetName
+
+    texts = [w for w, _n, _h in SPELLINGS] + ["mari_sol came", "MARI-SOL came", "\u5c0f\u660e\u6765\u4e86", "one two three four five six", "nobody"]
+    names = [n for _w, n, _h in SPELLINGS] + ["Mari sol", "\u5c0f\u660e", "One Two Three Four Five Six Seven", "!!!", ""]
+    hits = 0
+    for n, name in enumerate(names):
+        uid = f"demo-{n}"
+        run(home.ledger.add(uid, name))
+        for text in texts:
+            hidden = run(home.ledger.matches(uid, text, strict=True))
+            assert ForgetName(name).touches(text) or not (hidden or ForgetName(name).takes(text)), (name, text)
+            hits += hidden
+    assert hits >= 6 and not ForgetName("One Two Three Four Five Six Seven").takes("one two three four five six")
+
+
+@pytest.mark.parametrize("reply", [memory_space.UNREAD_REPLY, intent_router._FORGET_CASCADE_INCOMPLETE])
+def test_the_card_keeps_a_person_whose_forget_did_not_happen(home, monkeypatch, reply):
+    said = [reply, "Okay \u2014 I've forgotten 1 thing about Marlo."]
+
+    async def says(*_a, **_k):
+        return said.pop(0)
+
+    monkeypatch.setattr(intent_router, "execute_intent", says)
+    assert home.tap(KID, "person", "Marlo").status_code == 503
+    token = home.last_token
+    out = home.again(token)
+    assert out.status_code == 200 and "forgotten 1 thing" in out.json()["note"]
+    assert home.again(token).status_code == 404 and not said      # control: a finished one is gone from the card
+
+
+def test_the_card_keeps_a_person_while_the_store_is_down(home, monkeypatch):
+    _put(home, "Marlo is funny.")
+    real = home.svc.list_curated_strict
+
+    async def down(**_k):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(home.svc, "list_curated_strict", down)
+    before = _snapshot(home)
+    out = home.tap(KID, "person", "Marlo")
+    assert out.status_code == 503 and out.json()["detail"] == "not_finished" and _snapshot(home) == before
+    monkeypatch.setattr(home.svc, "list_curated_strict", real)
+    assert home.again(home.last_token).status_code == 200 and not rows_of(home, KID)

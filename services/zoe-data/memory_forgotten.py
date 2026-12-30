@@ -198,6 +198,34 @@ def name_pattern(name: str) -> "re.Pattern[str]":
     return re.compile(head + r"[\W_]+".join(re.escape(w) for w in words) + tail, re.IGNORECASE)
 
 
+class ForgetName:
+    """What a forget of ``name`` does to a text, asked BEFORE it is recorded (no salt, no ledger read): the ledger's own span matcher
+    (``forget_match.exact_spans``) over the ledger's own key, so this answer and the ledger's cannot disagree. Pure.
+
+    ``takes``: the ledger will hide it, or the sweep's ``name_pattern`` finds it (that also joins "mari_sol"). THE test of the rows a
+    person forget erases. ``touches``: that, or it differs from the name in accents only ("Jose" / "José", composed or not), or it holds
+    the first ``MAX_KEY_TOKENS`` words of a longer name (all the ledger keeps). THE test of the rows that may stop the forget: it never
+    covers less than the ledger hides or the sweep takes."""
+
+    def __init__(self, name: str):
+        self._pattern = name_pattern(name)
+        self._key = frozenset({normalise_key(name)} - {""})
+        self._folded = frozenset({normalise_key(fm.fold(name))} - {""})
+        self._whole = len(_WORD_RE.findall(unicodedata.normalize("NFKC", str(name or "")))) <= MAX_KEY_TOKENS
+
+    @staticmethod
+    def _spans(text: str, key: "frozenset[str]") -> bool:
+        return bool(key and fm.exact_spans(text, str, key, max_tokens=MAX_KEY_TOKENS))       # ``str``: the key itself, not its hash
+
+    def takes(self, text: str) -> bool:
+        text = str(text or "")
+        return bool(self._pattern.search(text)) or (self._whole and self._spans(text, self._key))
+
+    def touches(self, text: str) -> bool:
+        text = str(text or "")
+        return self.takes(text) or self._spans(text, self._key) or self._spans(fm.fold(text), self._folded)
+
+
 class _Hasher:
     """One user's HMAC state, built once per call (``copy()`` per candidate is far cheaper than re-keying)."""
 

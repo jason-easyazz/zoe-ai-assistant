@@ -555,14 +555,12 @@ async def name_locked(user_id: str, name: str, *, svc: Any = None) -> str:
     history) is asked too. Rows that cannot be read: refused as unreadable, unless ``user_id`` is known to be an adult (their forget is
     still recorded while the store is down, as before)."""
     import forget_topic
-    from memory_forgotten import name_pattern
+    from memory_forgotten import ForgetName
 
-    named = name_pattern(name)
+    named = ForgetName(name)
 
-    def takes(r: Any) -> bool:
-        md = getattr(r, "metadata", None) or {}
-        return pa._owns(md, user_id) and bool(named.search(getattr(r, "text", "") or "")
-                                              or named.search(str(md.get("retire_quote") or "")))
+    def takes(r: Any) -> bool:      # over every text the reads check against the ledger (``_row_words``), not the row's own text alone
+        return pa._owns(getattr(r, "metadata", None) or {}, user_id) and named.touches(pa._row_words(r))
 
     try:
         svc = svc or pa._svc_default()

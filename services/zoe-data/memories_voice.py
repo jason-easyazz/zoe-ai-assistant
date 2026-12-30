@@ -719,6 +719,14 @@ async def forget_fact(member: str, words: str, *, svc: Any = None) -> str:
     return reply
 
 
+def not_done(reply: str) -> bool:
+    """Is a person forget's reply one that says it did not happen or did not finish? Then the card keeps the person, to try again."""
+    return bool(_NOT_DONE_RE.search(reply or ""))
+
+
+_NOT_DONE_RE = re.compile(r"^I couldn't (?:reach|finish)\b|nothing was changed\.$")
+
+
 async def forget_person(member: str, name: str, *, ask_role: bool = True) -> str:
     """Forget a person through the EXISTING ``memory_forget_entity`` intent: the permanent forget ledger, the verbatim words,
     the cascade (people row, edges, loops, the learned voice). The member's own calendar events and list items stay (owner D6).

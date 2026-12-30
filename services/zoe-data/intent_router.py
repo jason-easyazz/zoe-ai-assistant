@@ -5093,17 +5093,17 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
-def _own_rows_naming(rows: list, user_id: str, name_re: "re.Pattern[str]", seen: set) -> list:
+def _own_rows_naming(rows: list, user_id: str, named: Any, seen: set) -> list:
     """The rows of ``rows`` that are ``user_id``'s own (a search can surface a family-visible row of another member: a sweep only ever takes
     the caller's) and name the entity, in their text or in the owner's sentence they CITE ("I gave up the cello", ``memory_retire``: a
-    forgotten name must leave no byte of it either). Each id once: ``seen`` is read and added to. Pure otherwise; run in a worker thread."""
+    forgotten name must leave no byte of it either). ``named``: ``memory_forgotten.ForgetName``, the lock check's own test. Each id once: ``seen`` is read and added to. Pure otherwise; run in a worker thread."""
     out = []
     for r in rows:
         rid = getattr(r, "id", "") or ""
         md = getattr(r, "metadata", {}) or {}
         if not rid or rid in seen or (md.get("user_id") != user_id and md.get("wing") != user_id):
             continue
-        if name_re.search(getattr(r, "text", "") or "") or name_re.search(str(md.get("retire_quote") or "")):
+        if named.takes(getattr(r, "text", "") or "") or named.takes(str(md.get("retire_quote") or "")):
             seen.add(rid)
             out.append(r)
     return out
@@ -5483,11 +5483,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             logger.info("memory_forget_entity: lookup failed: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so nothing was changed."
         # Strict name anchoring: the row's text must contain the entity name as
-        # a whole word/phrase (case-insensitive). No stemming, no similarity.
-        from memory_forgotten import name_pattern as _forget_name_pattern
-        name_re = _forget_name_pattern(name)   # separator-blind between the words, like the ledger's tokens
+        # a whole word/phrase (as the ledger reads it). No stemming, no similarity.
+        from memory_forgotten import ForgetName
+        named = ForgetName(name)
         seen_ids: set[str] = set()
-        matches = await asyncio.to_thread(_own_rows_naming, rows, user_id, name_re, seen_ids)      # a regex per row: never on the loop
+        matches = await asyncio.to_thread(_own_rows_naming, rows, user_id, named, seen_ids)      # a regex per row: never on the loop
         # "Forgotten means forever" (owner, 2026-10-06): an archived row still holds the text and the name
         # (the document, ``review_note`` = "forget_entity:<name>", the audit trail's before/after). Erase
         # those rows for real - drawers, audit trail, and the bytes Chroma leaves in SQLite free pages, the
@@ -5518,7 +5518,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                         page = await svc.list_by_status(user_id=user_id, status=st, limit=1000, offset=off, strict=True)
                         if not page:
                             break
-                        erase_ids.extend(r.id for r in await asyncio.to_thread(_own_rows_naming, page, user_id, name_re, seen_ids))
+                        erase_ids.extend(r.id for r in await asyncio.to_thread(_own_rows_naming, page, user_id, named, seen_ids))
                         if len(page) < 1000:
                             break
                         off += len(page)
