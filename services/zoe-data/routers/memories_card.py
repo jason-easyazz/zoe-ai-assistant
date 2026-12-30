@@ -2,7 +2,7 @@
 
   POST /api/panel/memories/act      ``{"item", "action", "choice"?}``
         memory row:  wrong + voice   the next spoken turn on this panel (same member, 60 s) is the correction or "forget it"
-                     forget + yes    the audited row forget (``memory_space.forget_row``)
+                     forget + yes    the audited row forget (``memory_space.forget_row``); no role is asked (below)
                      source          where it came from (provenance + day); the member's EXACT words only behind a FRESH PIN (D13)
         person:      forget_person + yes   the existing ``memory_forget_entity`` intent - a FRESH PIN only (a voice session is
                                            not enough to forget a person: the voice path's step-up rule, kept for touch)
@@ -12,7 +12,8 @@ WHO. The card token rides in ``X-Panel-Card`` (never a URL). ``panel_review_card
 voice session on that panel is open, or when the request carries the member's own session. FRESH PIN = the request carries the
 member's own session (not a device token, not degraded) AND that member holds the panel's fresh PIN session
 (``voice_tts._resolve_fresh_panel_member``: the panel idle-logout window, the one expiry authority). An item is a card-local id;
-anything not on the card is 404. Logs carry counts and actions, never text.
+anything not on the card is 404. ROLES: a person can always forget their own things, so neither forget asks one; a correction does
+(``_require_review``). Whose row it is and the lock on a note a grown-up added are ``memory_space.forget_row``'s. Logs carry counts and actions, never text.
 """
 from __future__ import annotations
 
@@ -74,8 +75,8 @@ async def fresh_pin(card: prc.Card, caller: Optional[dict]) -> bool:
 
 
 async def _require_review(card: prc.Card) -> None:
-    """Forget / correct are ``memories.review`` actions, the same capability the phone routes and the spoken writes check
-    (``memories_voice.review_verdict``, the one authority). The card token proves the member, not their role. Fail-closed."""
+    """A CORRECTION is a ``memories.review`` action, the capability the phone routes and the spoken corrections check
+    (``memories_voice.review_verdict``, the one authority). A forget of one's own never comes here. The card token proves the member, not their role. Fail-closed."""
     if await mv.review_verdict(card.member_id) != "ok":
         raise HTTPException(status_code=403, detail="Your role does not have access to this action.")
 
@@ -122,7 +123,7 @@ async def act(body: _Act, request: Request, card: prc.Card = Depends(_require_ca
 
     _pp._note_actor({"user_id": card.member_id})      # the action doors (music, home): who acts: the card's member
     it = _item(card, body.item)
-    if body.action in ("forget", "wrong", "forget_person"):
+    if body.action == "wrong":
         await _require_review(card)
     out: dict
     if it["type"] == "memory" and body.action == "forget":
@@ -151,7 +152,11 @@ async def act(body: _Act, request: Request, card: prc.Card = Depends(_require_ca
             raise HTTPException(status_code=400, detail="confirm first")
         if not await fresh_pin(card, caller):
             raise HTTPException(status_code=403, detail=PIN_DETAIL)
-        reply = await mv.forget_person(card.member_id, it["ref"])
+        reply = await mv.forget_person(card.member_id, it["ref"], ask_role=False)
+        if reply == memory_space.LOCKED_ABOUT_REPLY:
+            raise HTTPException(status_code=409, detail="curated")      # a grown-up's note names them: nothing was changed
+        if mv.not_done(reply):
+            raise HTTPException(status_code=503, detail="not_finished")      # the person stays on the card, for the retry
         card.items.pop(body.item, None)
         out = {"ok": True, "note": reply or NOTE_FORGOTTEN}
     else:
