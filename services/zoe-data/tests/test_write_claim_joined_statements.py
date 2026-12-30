@@ -778,3 +778,87 @@ def test_what_only_looks_like_one_more_thing_adds_no_claim(more):
         started = _started((first,))
         g._LAST_REPLACED.clear()
         assert g.guard_text(reply, UID, started) == _stream(reply, started, 1) == reply
+
+
+# -- a denied second act is no claim (review round 11) ----------------------------------------------------------------------
+
+#: {pp} = "deleted ...", {b} = "delete ...", {ing} = "deleting ..."
+DENIED = {
+    0: [", not {pp}", " and not {pp}", " but not {pp}", ", but not {pp}", ", never {pp}", " and never {pp}", ", not yet {pp}", ", certainly not {pp}",
+        " but no longer {pp}", " but have not {pp}", " and have never {pp}", " and haven't {pp}", " and didn't {b}", ", but did not {b}", " but couldn't {b}",
+        " without {ing}", ", without {ing}", " rather than {ing}", " instead of {ing}", "; not {pp}", " \u2014 not {pp}", ", as you asked, and not {pp}"],
+    1: [", not {b}", " and not {b}", ", but not {b}", " and never {b}", " but won't {b}", " and will not {b}", " without {ing}", " rather than {b}"],
+}
+#: these only look like a denial: the second act IS claimed
+AFFIRMED = {
+    0: [" and not only {pp}", ", not only {pp}", ", not just {pp}", " and not merely {pp}", " and in no time {pp}", ", not without {ing}",
+        ", not deleted the kite tag, and {pp}", " without deleting the kite tag and {pp}"],
+    1: [" and not only {b}", ", not just {b}"],
+}
+
+
+def _second(first: str, form: str, second: str, promise: int) -> tuple:
+    """``(the first act alone, the whole reply)``."""
+    start = ("I've ", "I'll ")[promise] + ACTS[first][promise]
+    return start + ".", start + form.format(pp=ACTS[second][0], b=ACTS[second][1], ing=_ing(ACTS[second][1])) + "."
+
+
+def _judged(form: str, promise: int, *, denied: bool) -> list:
+    out = []
+    for a in ACTS:
+        for b in ACTS:
+            alone, reply = _second(a, form, b, promise)
+            want = _kinds(alone) | (set() if denied else _kinds(_second(b, "", b, promise)[0]))
+            if a != b and _kinds(reply) != want:
+                out.append((reply, _kinds(reply)))
+    return out
+
+
+@pytest.mark.parametrize("promise,form", [(p, f) for p, forms in DENIED.items() for f in forms])
+def test_a_denied_second_act_needs_no_receipt(promise, form):
+    assert _judged(form, promise, denied=True) == []
+
+
+@pytest.mark.parametrize("promise,form", [(p, f) for p, forms in AFFIRMED.items() for f in forms])
+def test_what_only_looks_denied_is_still_claimed(promise, form):
+    assert _judged(form, promise, denied=False) == []
+
+
+@pytest.mark.parametrize("denied", [True, False])
+def test_denied_or_not_whole_and_streamed(denied):
+    for promise, forms in (DENIED if denied else AFFIRMED).items():
+        for form in forms:
+            for a, b in (("list", "reminder_removed"), ("reminder_removed", "forget"), ("calendar", "timer_removed"), ("timer_removed", "list")):
+                reply = _second(a, form, b, promise)[1]
+                for receipts in ((), (a,), (a, b)):
+                    started = _started(receipts)
+                    g._LAST_REPLACED.clear()
+                    said = g.guard_text(reply, UID, started)
+                    assert (said == reply) == (a in receipts and (denied or b in receipts)), (reply, receipts, said)
+                    for size in (1, 7):
+                        g._LAST_REPLACED.clear()
+                        assert _stream(reply, started, size) == said, (reply, receipts, size)
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("list", "I've added milk to your list, but not the reminder."),
+    ("list_removed", "I've deleted the milk from your list, but not the reminder."),
+    ("list_removed", "I've deleted the milk from your list, not deleted the reminder, and the note about Quillon."),
+    ("list", "I've added kite string and three paper lanterns to your shopping list for Saturday, not deleted the reminder about the ferns, or the note about Quillon."),
+    ("list", "I've added kite string to your shopping list, not deleted the reminder about picking the ferns up from the garden centre, or the note about Quillon."),
+    ("reminder_removed", f"I've deleted {LONG['reminder_removed']}, not deleted everything about Quillon."),
+    ("reminder_removed", f"I've deleted {LONG['reminder_removed']}, but not all records of Quillon."),
+    ("list", "The milk was added to your list and the reminder not deleted."),
+    ("list", "I'm adding milk to your list, not deleting the reminder."),
+    ("list reminder_removed", "I've not only added milk to your list but also deleted the reminder."),
+    ("forget reminder_removed", "I've deleted not just the reminder but everything about Quillon."),
+    ("reminder_removed", "I've changed nothing, deleted the reminder."),
+    ("", "I've not just now deleted the reminder."),
+])
+def test_what_a_denial_covers(kinds, reply):
+    assert _kinds(reply) == set(kinds.split())
+
+
+def test_control_when_the_denial_is_dropped_true_replies_are_claims(monkeypatch):
+    monkeypatch.setattr(g, "_denied", lambda *a, **k: ())
+    assert all(len(_judged(form, 0, denied=True)) > 200 for form in (", not {pp}", " and never {pp}", " without {ing}", " but have not {pp}"))

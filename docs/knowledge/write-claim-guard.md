@@ -290,6 +290,10 @@ removed.
   (", the meeting stays" is a statement). The kinds the units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is
   judged as beside them. A unit that goes on from a claim is held and read whole however late its words come (`_may_claim`). A verb this
   guard does not know behind such a thing ("and the note you made says six") cannot be told from the thing, and fails safe.
+* **A denied second act is no claim.** A predicate that is given the subject in front keeps its denial (`_denied`): a word of `negations`, or a
+  phrase of `joined_denials` ("without deleting ...", "rather than ...", "but no longer ..."), with only adverbs up to the verb, so "I've added X,
+  not deleted Y" needs X's receipt alone. The denial also covers that verb's further objects over a cut (`_Mood.denied`), never the
+  next verb. "Not only" / "not just" (`affirming_negations`) and "not without" deny nothing.
 * **Whether a forget was ordered is not decided here.** `_is_forget_request` asks the forget route (`turn_forget.claimed` ->
   `forget_route.decide`) or `turn_forget.is_forget_turn`, and holds no words of its own. What the route does not claim ("forget the
   milk", "forget about <name>", "wipe everything about <name>") is no order here either: a bare "I've removed it" is then ordinary talk,

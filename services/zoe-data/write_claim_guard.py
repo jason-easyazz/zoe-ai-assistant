@@ -210,6 +210,7 @@ class _Lang:
     store_names: frozenset = frozenset()      # "from your LIST": a store things are kept in, not a thing
     indefinites: frozenset = frozenset()      # "A reminder": something new
     relative_subjects: frozenset = frozenset()        # "everything ROBIN and THEY were told"
+    joined_denials: tuple = ()                # "... WITHOUT deleting", "but NO LONGER ...": a denial, beside the ``negations``
     plural_pointers: frozenset = frozenset()  # "THOSE meetings": the word behind one, in the plural, is a noun
     owners: frozenset = frozenset()           # "HER notes": opens a thing, like a determiner
     act_suffixes: tuple = ()                  # "about Robin COMING over"
@@ -355,6 +356,7 @@ def _langs() -> tuple:
             carrying_joiners=tuple(tuple(p.split()) for p in phrases("carrying_joiners")), reporting_verbs=words("reporting_verbs"), request_verbs=words("request_verbs"),
             attaching=words("attaching"), harmless_endings=words("harmless_endings"), exceptions=words("exceptions"), store_tails=words("store_tails"),
             time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), indefinites=words("indefinites"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
+            joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
             act_suffixes=tuple(phrases("act_suffixes")),
             adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
             home_request_tail=words("home_request_tail"),
@@ -1544,8 +1546,8 @@ def _clauses(text: str, lang: "_Lang") -> list:
                 items[k:k + len(p)] = [min(lang.modifiers)] * (len(p) - 1) + [min(lang.coordinators)]
     for p in lang.affirming_negations:
         for k in range(len(items) - len(p) + 1):
-            if tuple(items[k:k + len(p)]) == p:
-                items[k:k + len(p)] = [min(lang.modifiers)] * len(p)       # an adverb in its place, so word positions do not shift
+            if tuple(items[k:k + len(p)]) == p and not any(d[0] == p[0] and items[k + len(p):k + len(p) + 1] == [d[-1]] for d in lang.claim_deferrals):
+                items[k:k + len(p)] = [min(lang.modifiers)] * len(p)       # an adverb in its place, so word positions do not shift ("not just YET" is a deferral)
     starts = lang.clause_starts | lang.subjects | lang.second_person
     clauses: list = []
     cur: list = []
@@ -1638,6 +1640,7 @@ class _Mood:
     subject: tuple              # "i"
     lead: tuple                 # "i've already"
     verb: str = ""              # its claim verb
+    denied: tuple = ()          # ("not",) when that verb was denied behind a join: its next OBJECT is denied too, a next verb is not
     kinds: frozenset = frozenset()      # what the units before removed: a bare thing in the next one ("..., and the milk") stands beside it
 
 
@@ -1670,7 +1673,7 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
                 toks, mood, lang, broken=(offset in breaks or led) and offset not in titles, names=names_of, forget_turn=forget_turn,
                 breaks=frozenset(b - offset for b in breaks), titles=frozenset(t - offset for t in titles),
                 joined=bool(led and offset))) is not None:
-            spans.append((0, thing, mood.lead + (mood.verb,), False))       # "..., and everything about her": more of that verb's object
+            spans.append((0, thing, mood.lead + mood.denied + (mood.verb,), False))       # "..., and everything about her": more of that verb's object
         else:
             spans.append((0, 0, (), False))
         for k in range(1, len(toks)):
@@ -1678,7 +1681,9 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
             if not joined and not (offset + k in breaks):
                 _begin, read, lead, _joined = spans[-1]
                 now = _mood_of(list(lead) + toks[read:k], lang)
-                if _another_act(toks, k, read, now, lang, names):
+                if _another_act(toks, k, read, now, lang, names) or (now.verb and (
+                        toks[k] in (lang.promise_verbs or {}) or _at(toks, k, (lang.note_promise or {}).get("phrases", ()))) and _denied(
+                        toks, k, k, lang, broken=False)):       # "I'll add X RATHER THAN DELETE Y"
                     spans.append((k, k, now.subject if now.subject and now.mode != "passive" else (min(lang.subjects),), True))
                 continue
             _begin, read, lead, _joined = spans[-1]
@@ -1696,9 +1701,10 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
                 main = now if now.mode else main
             elif aside and now is main and main.verb and _goes_on(toks[k - joined:], main, lang, names=names_of, forget_turn=forget_turn, bare=False,
                                                                   breaks=frozenset(b - offset - k + joined for b in breaks)) is not None:
-                spans.append((k, k, main.lead + (main.verb,), False))       # "..., AS YOU ASKED, and everything I know about Quillon"
+                spans.append((k, k, main.lead + main.denied + (main.verb,), False))       # "..., AS YOU ASKED, and everything I know about Quillon"
         for n, (begin, read, lead, joined) in enumerate(spans):
             stop = spans[n + 1][0] if n + 1 < len(spans) else len(toks)
+            denied = _denied(toks, begin, read, lang, broken=offset + begin in breaks)
             words = list(lead) + toks[read:stop]
             if n + 1 < len(spans) and spans[n + 1][3] and toks[stop - 1] not in lang.coordinators and offset + stop not in breaks:
                 words = _without_joiner(words, lang)
@@ -1706,6 +1712,8 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
                 words = words[:-1]
             last = n + 1 == len(spans)
             mood = _mood_of(words, lang)
+            if denied and mood.mode:
+                mood, words, lead = replace(mood, denied=denied), [*lead, *denied, *words[len(lead):]], (*lead, *denied)
             main = mood if mood.mode else main
             out.append(_Part(offset=offset + read - len(lead), start=offset + read, toks=words, lead=len(lead), joined=joined,
                              verb=mood.verb, removal=any(_removes(t, lang) for t in words),
@@ -1807,6 +1815,22 @@ def _another_act(toks: list, k: int, read: int, mood: _Mood, lang: "_Lang", name
     return not (k > 1 and toks[k - 2] == "to" and before not in lang.object_ends and not (k > 2 and toks[k - 3] in lang.contrast_words))
 
 
+def _denied(toks: list, begin: int, read: int, lang: "_Lang", *, broken: bool) -> tuple:
+    """The denial a joined predicate at ``toks[read]`` loses when it is given the subject in front ("I've added X, NOT deleted Y",
+    "but NEVER ...", "WITHOUT deleting ..."), as the one word that says it; () when there is none. Only adverbs stand between: "in NO
+    time deleted" and "NOTHING else, deleted" deny nothing. ("NOT ONLY" is an adverb by now, see ``_clauses``.)"""
+    word = min(lang.contrast_words or lang.negations, key=lambda w: (len(w), w), default="")
+    for k in range(read - 1, max(-1, begin - 1 if broken else begin - 3), -1):
+        said = next((len(p) for p in lang.joined_denials if k + 1 >= len(p) and tuple(toks[k + 1 - len(p):k + 1]) == p), 0)
+        if said and k >= said and toks[k - said] in lang.negations:
+            return ()                                           # "NOT WITHOUT deleting ..."
+        if said or (k >= begin and toks[k] in lang.negations):
+            return (word,)
+        if not lang.is_modifier(toks[k], by_suffix=True):
+            break
+    return ()
+
+
 def _without_joiner(words: list, lang: "_Lang") -> list:
     """``words`` without the words that only join the next act ("... your list | in addition to"), three at most."""
     stores = {w for t in (lang.targets, lang.removal_only_targets or {}) for ps in t.values() for p in ps for w in p.split()} - lang.attaching
@@ -1859,7 +1883,8 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
     doing = mood.mode == "done" and (comma or bool(lang.verbs.get(mood.verb, (0,) * 4)[3]))
     if _speaks(t, mood.mode, lang) or (doing and _speaks(t, mood.mode, lang, doing=True)):
         return None if _is_thing(toks, j, left, lang) else (k, mood.lead)
-    m = next((m for m in range(j + 1, min(end - 1, j + 3)) if _speaks(toks[m], mood.mode, lang) and toks[m + 1] in things), None)
+    m = next((m for m in range(j + 1, min(end - 1, j + 3)) if (_speaks(toks[m], mood.mode, lang) or _at(toks, m, noted)) and (
+        toks[m + 1] in things or _denied(toks, k, m, lang, broken=True))), None)         # "... and NOT ADDED kite string to ..."
     if m is not None and not set(toks[j:m]) & (lang.determiners | set(lang.verbs) | set(lang.promise_verbs or {})) and j not in names:
         return m, mood.lead                                     # "... and afterwards deleted the reminder" (not "eggs added yesterday")
     if t in lang.object_ends | lang.detail_openers:             # "... and for good measure deleted ...", "... and at the same time ..."
