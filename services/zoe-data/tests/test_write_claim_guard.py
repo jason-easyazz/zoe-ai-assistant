@@ -237,7 +237,7 @@ def test_every_claim_clause_in_a_unit_is_found_and_needs_its_own_receipt():
     ("I've added milk to your shopping list; I've set a timer for ten minutes.", {"list", "timer"}),
     ("I've added milk to your shopping list, so I've booked the dentist in your calendar.", {"list", "calendar"}),
     ("The milk was added to your shopping list and the dentist was added to your calendar.", {"list", "calendar"}),
-    ("I've added milk to your shopping list, and I've added it.", {"list"}),     # a generic claim adds nothing the list receipt lacks
+    ("I've added milk to your shopping list, and I've added it.", {"list"}),     # a generic claim adds no KIND (it needs a write of its own: test_write_claim_joined_statements)
 ])
 def test_a_second_claim_clause_widens_the_kinds_needed(sentence, kinds):
     claim = g.find_claim(sentence)

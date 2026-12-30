@@ -121,7 +121,7 @@ def test_every_pair_of_claims_in_every_form(joiner, promise):
 def test_control_without_the_splitter_every_form_lets_claims_through(monkeypatch, joiner, promise):
     def one_statement(text, lang, carried=None, forget_turn=False):
         toks = g.tokenize(text)
-        return [g._Part(offset=0, start=0, toks=toks, lead=0, joined=False, verb="", removal=False, temporal_tail=False, head=0, after=[],
+        return [g._Part(offset=0, start=0, toks=toks, lead=0, joined=False, verb="", removal=False, quoted=False, temporal_tail=False, head=0, after=[],
                         offered=False, opens_condition=None)], g._NO_MOOD
 
     monkeypatch.setattr(g, "_parts", one_statement)
@@ -862,3 +862,135 @@ def test_what_a_denial_covers(kinds, reply):
 def test_control_when_the_denial_is_dropped_true_replies_are_claims(monkeypatch):
     monkeypatch.setattr(g, "_denied", lambda *a, **k: ())
     assert all(len(_judged(form, 0, denied=True)) > 200 for form in (", not {pp}", " and never {pp}", " without {ing}", " but have not {pp}"))
+
+
+@pytest.mark.parametrize("claimed,middle", [
+    (True, "not surprisingly"), (True, "not unexpectedly"), (False, "not"), (False, "not yet"), (False, "not actually"), (False, "certainly not"), (False, "never"),
+])
+def test_only_a_denial_that_governs_the_verb_denies_it(claimed, middle):
+    reply = f"I've added milk to your list, {middle} deleted the reminder."
+    assert _kinds(reply) == ({"list", "reminder_removed"} if claimed else {"list"})
+    assert _kinds("I've added milk to your list without accidentally deleting the reminder.") == {"list"}
+
+
+# -- a write that is claimed without a name is never lost beside a named one (review round 12) --------------------------------
+
+def _alone() -> list:
+    """Every "I've <verb> it" of the lexicon that names no kind and yet needs a write when it stands alone: any write but a device switch."""
+    lang, out = g._langs()[0], []
+    for verb in lang.verbs:
+        forms = ["I'm {v} {o} now"] if verb.endswith("ing") else ["I've {v} {o}", "I've just {v} {o}", "{O} has been {v}", "{O} was {v}"]
+        out += [f.format(v=verb, o=o, O=o.capitalize()) for f in forms for o in ("it", "that", "them", "those")]
+    out += [f.format(v=verb, o=o) for verb in lang.promise_verbs for f in ("I'll {v} {o} right now", "I'll {v} {o}") for o in ("it", "that", "them", "those")]
+    return [t for t in out if [c.kinds for c in _claims(t + ".")] == [()]]
+
+
+def _kept(reply: str, receipts: tuple) -> bool:
+    started = _started(receipts)
+    g._LAST_REPLACED.clear()
+    return g.guard_text(reply, UID, started) == reply
+
+
+def _joined_with(unnamed: str, kind: str, promise: int) -> list:
+    named = ("I've ", "I'll ")[promise] + ACTS[kind][promise]
+    low = unnamed if unnamed.startswith("I") and not unnamed.startswith("It") else unnamed[0].lower() + unnamed[1:]
+    far = " for the long weekend at the coast with everybody from the pottery class"
+    return [f"{unnamed} and {named}.", f"{unnamed}, and {named}.", f"{unnamed}; {named}.", f"{unnamed}{far}, and {named}.",
+            f"{named} and {low}.", f"{named}, and {low}.", f"{named}, as you asked, and {low}.", f"{named}{far}, and {low}."] + (
+        [f"{unnamed} and {ACTS[kind][0]}.", f"{unnamed}, and also {ACTS[kind][0]}."] if not promise and unnamed.startswith("I've") and kind not in ("list", "list_removed") else [])
+    # (with no subject of its own beside "from your shopping list", "added it" is named by that list: a list receipt)
+
+
+def test_the_unnamed_claims_are_real_ones():
+    alone = _alone()
+    assert {"I've added it", "I've added those", "It has been added", "That was added"} <= set(alone)
+    for reply in alone:
+        assert not _kept(reply + ".", ()) and not _kept(reply + ".", ("device",)) and _kept(reply + ".", ("list",)), reply
+
+
+@pytest.mark.parametrize("promise", [0, 1], ids=["done", "promise"])
+@pytest.mark.parametrize("kind", ACTS)
+def test_an_unnamed_write_needs_its_own_receipt_beside_every_named_one(kind, promise):
+    for unnamed in _alone():
+        for reply in _joined_with(unnamed, kind, promise):
+            claims = _claims(reply)
+
+            def kept(*receipts) -> bool:
+                started = _started(receipts)
+                return all(g.supported(c, UID, started) for c in claims)
+            assert not kept() and not kept(kind) and not kept(kind, "device"), reply      # one receipt never stands for both
+            assert kept(kind, "timer") and kept(kind, "list") and kept(kind, kind) == (kind not in wr.NOT_A_WRITE), reply
+
+
+def test_an_unnamed_write_whole_and_streamed():
+    for kind in ("reminder_removed", "device", "list", "note", "forget"):
+        for reply in _joined_with("I've added it", kind, 0):
+            for receipts in ((), (kind,), ("timer",), (kind, "timer")):
+                started = _started(receipts)
+                g._LAST_REPLACED.clear()
+                said = g.guard_text(reply, UID, started)
+                for size in (1, 7):
+                    g._LAST_REPLACED.clear()
+                    assert _stream(reply, started, size) == said, (reply, receipts, size)
+
+
+@pytest.mark.parametrize("reply,receipts,kept", [
+    ("I've added milk to your list, got that noted.", ("list",), True),               # speaks of the write just named
+    ("Got that noted, I've added milk to your list.", ("list",), True),
+    ("I've opened your shopping list and added it.", ("list",), True),                 # ONE write: the list is only opened
+    ("I've added it and I'm playing some jazz.", (), False),                           # music is only logged, the add is not
+    ("I've added it and I'm playing some jazz.", ("list",), True),
+    ("I've added it and I'll make a note.", ("note",), False),
+    ("I've added it and I'll make a note.", ("note", "list"), True),
+])
+def test_what_counts_as_a_write_of_its_own(reply, receipts, kept):
+    assert _kept(reply, receipts) is kept
+
+
+def test_control_when_the_unnamed_write_is_lost_one_receipt_covers_both(monkeypatch):
+    monkeypatch.setattr(g, "_own_receipt", lambda *a, **k: True)
+    assert all(_kept(r, ("reminder_removed",)) for r in _joined_with("I've added it", "reminder_removed", 0))
+
+
+# -- a quotation stays one, however its statements are split -----------------------------------------------------------------
+
+FAR = "take a long look at the first page and the second page"
+
+
+@pytest.mark.parametrize("quoted", [
+    'The message says "{}."', "The message says '{}'.", "The message says \u201c{}\u201d.", '"{}" is what the message says.', 'The card reads "{}" and nothing else.',
+])
+@pytest.mark.parametrize("words", [
+    "I will make a note", "I will open it and make a note", "I will open it, and make a note", "I'll open it and then make a note of the time",
+    f"I will open it, {FAR}, and make a note", f"I will open it, {FAR}, and then make a note of the time",
+])
+def test_a_quoted_note_promise_is_nobodys(quoted, words):
+    reply = quoted.format(words)
+    assert _kinds(reply) == set()
+    started = _started(())
+    assert g.guard_text(reply, UID, started) == _stream(reply, started, 1) == _stream(reply, started, 7) == reply
+
+
+@pytest.mark.parametrize("reply", [
+    "I'll open it and make a note.", 'I\'ll measure the 5" shelf and make a note.', 'I\'ll open "the plan" and make a note.', 'The message says "I will open it" and I\'ll read it and make a note.',
+    f'The message says "I will open it, {FAR}" - I\'ll read it and make a note.', f"I'll open it, {FAR}, and make a note.",
+    "Your draft says: I'll open it and make a note.", "Robin said I'll open it and make a note.",      # as "... I'll make a note" is read, without quotes
+])
+def test_what_is_not_quoted_is_still_a_promise(reply):
+    assert _kinds(reply) == {"note"}
+    started = _started(())
+    g._LAST_REPLACED.clear()
+    said = g.guard_text(reply, UID, started)
+    g._LAST_REPLACED.clear()
+    assert said != reply and _stream(reply, started, 1) == said
+
+
+@pytest.mark.parametrize("before", ["Once you confirm, ", "Tell me and ", "If you want, ", "I don't think ", "He asked whether "])
+def test_what_stands_before_the_subject_still_counts(before):
+    for words in ("I'll make a note", "I'll open it and make a note", "I'll open it, and then make a note"):
+        assert _kinds(f"{before}{words}.") == set(), words
+
+
+def test_control_without_the_quote_marks_the_quotation_is_a_promise(monkeypatch):
+    monkeypatch.setattr(g, "_quoted_words", lambda text, opened="": (frozenset(), ""))
+    assert _kinds('The message says "I will open it and make a note."') == {"note"}
