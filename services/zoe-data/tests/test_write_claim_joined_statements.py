@@ -10,7 +10,11 @@ unbacked claims let through. Hand controls (each went red, then restored): see t
 """
 from __future__ import annotations
 
+import ast
 import asyncio
+import functools
+import re
+from pathlib import Path
 
 import pytest
 
@@ -646,3 +650,131 @@ def test_other_claims_and_forms_go_on_over_the_cut_too(kinds, reply):
 def test_a_statement_of_its_own_behind_the_cut_adds_no_claim(more):
     for first in LONG:
         assert _kinds(f"I've deleted {LONG[first]}, {more}.") == {first}
+
+
+# -- where a thing stands cannot change its kind (review round 10) -----------------------------------------------------------
+
+_REMOVED_THING = re.compile(r"(?:Okay, |Done[.,] )?(?:I've|I'll|I have|I will) (?:just |also |now )?(?:deleted?|removed?|cancel(?:led)?|erased?|wiped?|"
+                            r"cleared|clear|forgotten|forget) ([^.?!;]+)[.!]?")
+
+
+@functools.lru_cache(maxsize=None)
+def _objects() -> tuple:
+    """Every thing the replies of the guard's test files say was removed, the tables above, and collective words with no determiner."""
+    out = {"all records of Quillon", "records of Quillon", "every record of Quillon", "any trace of Quillon", "all of Quillon's details", "all reminders",
+           "every reminder", "both reminders", "all my notes", "your notes on Quillon", "that detail from my memory", "those meetings from your calendar",
+           "three of your reminders", "most of the notes about Quillon", "Quillon's old records", "half of the notes"}
+    out |= {t for first, second in THINGS.values() for t in (*first, second)} | {t for things in WORDY.values() for t in things}
+    for path in sorted(Path(__file__).parent.glob("test_write_claim*.py")):
+        texts = [n.value for n in ast.walk(ast.parse(path.read_text(encoding="utf-8"))) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        out |= {m.group(1) for t in texts if len(t) < 300 and (m := _REMOVED_THING.fullmatch(t))}
+        out |= {t for t in texts if len(t) < 80 and re.match(r"(?:everything|anything|all|every|the stuff) (?:\w+ )*(?:about|on|I|you|we) ", t)}
+    return tuple(sorted(out))
+
+
+@functools.lru_cache(maxsize=None)
+def _short(thing: str, ordered: bool = False) -> tuple:
+    return tuple(_claims(f"I've deleted {thing}.", forget_turn=ordered))
+
+
+def _short_kinds(thing: str, ordered: bool = False) -> set:
+    return {k for c in _short(thing, ordered) for k in c.kinds}
+
+
+def _first_beside(kinds: set) -> str:
+    """A long first thing of another kind than ``kinds``, so its own receipt backs nothing else."""
+    return next((k for k in LONG if k not in kinds), "reminder_removed")
+
+
+@functools.lru_cache(maxsize=None)
+def _behind(first: str, cut: str, thing: str) -> tuple:
+    return tuple(_claims(f"I've deleted {LONG[first]}{cut}{thing}."))
+
+
+def _moved(cut: str, **turn) -> list:
+    """``(object, its kinds in "I've deleted <object>.", the kinds it is given behind a long first thing)`` for each object whose kind differs."""
+    out = []
+    for thing in _objects():
+        alone = _short_kinds(thing, bool(turn))
+        if not alone or (turn and g.UNTARGETED in alone):       # ("removed" on an order: a thing of no kind)
+            continue
+        first = _first_beside(alone)
+        there = _kinds(f"I've deleted {LONG[first]}{cut}{thing}.", **turn) if turn else {k for c in _behind(first, cut, thing) for k in c.kinds}
+        if there != alone | {first}:
+            out.append((thing, alone, there))
+    return out
+
+
+def test_the_object_table_is_a_real_one():
+    named = [t for t in _objects() if _short(t)]
+    assert len(named) > 200 and {k for t in named for k in _short_kinds(t)} >= {
+        "forget", "reminder_removed", "timer_removed", "calendar_removed", "list_removed", "contact_removed"}
+
+
+@pytest.mark.parametrize("cut", [*CUTS, ", not to mention "])
+def test_a_thing_has_the_kind_it_has_in_a_short_sentence(cut):
+    assert _moved(cut) == []
+
+
+@pytest.mark.parametrize("cut", [", and ", ", plus ", ", as well as "])
+def test_on_a_forget_order_too(cut):
+    assert _moved(cut, forget_turn=True) == []
+
+
+@pytest.mark.parametrize("cut", CUTS)
+def test_and_it_needs_the_receipts_it_needs_there_whole_and_streamed(cut):
+    for n, thing in enumerate(_objects()):
+        short, kinds = _short(thing), _short_kinds(thing)
+        if not short:
+            continue
+        first = _first_beside(kinds)
+        reply = f"I've deleted {LONG[first]}{cut}{thing}."
+        claims = _behind(first, cut, thing)
+        for receipts in ((), (first,), tuple(sorted(kinds)), (first, *sorted(kinds))):
+            started = _started(receipts)
+            kept = first in receipts and all(g.supported(c, UID, started) for c in short)
+            assert all(g.supported(c, UID, started) for c in claims) == kept, (reply, receipts)
+            if first not in receipts:
+                continue
+            g._LAST_REPLACED.clear()
+            said = g.guard_text(reply, UID, started)
+            assert (said == reply) == kept, (reply, receipts, said)
+            if len(receipts) == 1:                              # each thing goes letter by letter behind some of the joiners
+                g._LAST_REPLACED.clear()
+                assert _stream(reply, started, 1 if (n + CUTS.index(cut)) % 7 == 0 else 40) == said, (reply, receipts)
+
+
+def test_control_with_the_carry_broken_things_lose_their_kind(monkeypatch):
+    _behind.cache_clear()
+    monkeypatch.setattr(g, "_goes_on", lambda *a, **k: None)
+    try:
+        assert len(_moved(", and ")) > 150
+    finally:
+        _behind.cache_clear()
+
+
+@pytest.mark.parametrize("cut", [", and ", ", plus ", ", as well as ", ", and also "])
+def test_a_collective_word_is_no_joining_word(cut):
+    """The reviewer's sentence: "ALL records of ..." behind a long reminder, with only the reminder's receipt."""
+    reply = f"I've deleted {LONG['reminder_removed']}{cut}all records of Quillon."
+    started = _started(("reminder_removed",))
+    said = g.guard_text(reply, UID, started)
+    assert said != reply
+    g._LAST_REPLACED.clear()
+    assert _stream(reply, started, 1) == said
+
+
+@pytest.mark.parametrize("more", [
+    ", all the rest stays", ", then all the rest stays", ", half of the week looks free", ", all your other notes stay safe", "; all the rest stays",
+    ", but the meeting on Friday stays", ", but your other alarm stays on", ", but that reminder still works", ", but notes stay private",
+    ", but three reminders remain", ", but three of your reminders stay on", ", but enjoy the weekend", ", then the meeting on Friday stays", ", then that clears your calendar",
+    ", then these reminders remain", ", then the alarm rings at seven", ", not to worry, the meeting stays", ", that takes care of your reminders",
+    ", those look good on your calendar", ", the one you made on Friday", ", the one you made on Friday, not the older one",
+])
+def test_what_only_looks_like_one_more_thing_adds_no_claim(more):
+    for first, thing in LONG.items():
+        reply = f"I've deleted {thing}{more}."
+        assert _kinds(reply) == {first}, reply
+        started = _started((first,))
+        g._LAST_REPLACED.clear()
+        assert g.guard_text(reply, UID, started) == _stream(reply, started, 1) == reply

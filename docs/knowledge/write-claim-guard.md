@@ -280,13 +280,16 @@ removed.
   everything about <name>"), and a second claim verb is one more act ("along with DELETING ...", `_another_act`). To let a true reply
   through, add a harmless ending; never add a joiner. "Without ..." / "except ..." (`exceptions`) name what was NOT removed. The price
   is a few true replies replaced: "the reminder with the wrong time", "the meeting in the front room with the builder".
-* **A cut ends no claim.** Where a long sentence is cut into units, or an aside stands between ("..., as you asked, and ..."), the claim
-  verb goes on with what follows (`carry_over`, `_goes_on`) unless that is a statement of its own (`_own_statement`): a subject in
-  front ("and I've added ...", "and you're all set") or a predicate ("and the meeting is still there"). A pronoun, relative clause or
-  hedge INSIDE the thing ("everything I know about <name>", "the note you made", "the alarm you no longer need") is part of it. The kinds the
-  units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is judged as beside them. A unit that goes on from a claim is
-  held and read whole however late its words come (`_may_claim`). A verb this guard does not know behind such a thing ("and the
-  note you made says six") cannot be told from the thing, and fails safe.
+* **A cut ends no claim, and where a thing stands cannot change its kind.** Where a long sentence is cut into units, or an aside stands
+  between ("..., as you asked, and ..."), the claim verb goes on with what follows (`carry_over`, `_goes_on`): the verb is put in front of
+  it and the same reader (`_removal_kinds`) reads "I've deleted <thing>", so the second thing has exactly the kind and the receipt it has in
+  that short sentence. There is no second reading by position; a property test holds this for every thing in the test files. Only
+  a statement of its own ends the claim (`_own_statement`): a subject in front ("and I've added ...", "and you're all set") or a predicate
+  ("and the meeting is still there"). A pronoun, relative clause or hedge INSIDE the thing ("everything I know about <name>", "the note
+  you made", "the alarm you no longer need") is part of it. A thing with no joining word in front must also be accounted for to its end
+  (", the meeting stays" is a statement). The kinds the units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is
+  judged as beside them. A unit that goes on from a claim is held and read whole however late its words come (`_may_claim`). A verb this
+  guard does not know behind such a thing ("and the note you made says six") cannot be told from the thing, and fails safe.
 * **Whether a forget was ordered is not decided here.** `_is_forget_request` asks the forget route (`turn_forget.claimed` ->
   `forget_route.decide`) or `turn_forget.is_forget_turn`, and holds no words of its own. What the route does not claim ("forget the
   milk", "forget about <name>", "wipe everything about <name>") is no order here either: a bare "I've removed it" is then ordinary talk,

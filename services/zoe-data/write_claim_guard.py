@@ -210,6 +210,7 @@ class _Lang:
     store_names: frozenset = frozenset()      # "from your LIST": a store things are kept in, not a thing
     indefinites: frozenset = frozenset()      # "A reminder": something new
     relative_subjects: frozenset = frozenset()        # "everything ROBIN and THEY were told"
+    plural_pointers: frozenset = frozenset()  # "THOSE meetings": the word behind one, in the plural, is a noun
     owners: frozenset = frozenset()           # "HER notes": opens a thing, like a determiner
     act_suffixes: tuple = ()                  # "about Robin COMING over"
     reporting_verbs: frozenset = frozenset()  # "I THINK Robin looked and added it": what follows is not Zoe's own act
@@ -353,7 +354,7 @@ def _langs() -> tuple:
             change_blockers=phrases("change_blockers"), coordinators=words("coordinators"), determiners=words("determiners"),
             carrying_joiners=tuple(tuple(p.split()) for p in phrases("carrying_joiners")), reporting_verbs=words("reporting_verbs"), request_verbs=words("request_verbs"),
             attaching=words("attaching"), harmless_endings=words("harmless_endings"), exceptions=words("exceptions"), store_tails=words("store_tails"),
-            time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), indefinites=words("indefinites"), relative_subjects=words("relative_subjects"),
+            time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), indefinites=words("indefinites"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
             act_suffixes=tuple(phrases("act_suffixes")),
             adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
             home_request_tail=words("home_request_tail"),
@@ -523,15 +524,22 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         found: list = [(("note",), True)] if noted else []      # (kinds, in_progress) of each claim ("I'll make a note": on EVERY turn)
         read: list = []
         before = carried[lang.code].kinds if carried and lang.code in carried else frozenset()
+
+        def judged(n: int, beside: frozenset = frozenset()) -> list:
+            """One statement by its own words; only a thing they name no store of ("..., and the milk") is judged by what the units before removed."""
+            out = _read_part(ctx, n, bool(n and read[n - 1]), beside=beside)
+            if before and ctx.parts[n].removal and not {k for kinds, _ in out for k in kinds} - {UNTARGETED}:
+                out = _read_part(ctx, n, bool(n and read[n - 1]), beside=beside | before)
+            return out
+
         for n in range(len(ctx.parts)):
-            read.append(_read_part(ctx, n, bool(read and read[-1]), beside=before if ctx.parts[n].removal else frozenset()))
+            read.append(judged(n))
         removed = [frozenset(k for kinds, _ in r for k in kinds if k == "forget" or k.endswith("_removed")) for r in read]
         if sum(1 for r in removed if r) and sum(1 for p in ctx.parts if p.removal) > 1:
             # the removals of one sentence are ``beside`` each other: what a bare thing is ("the milk") depends on them, on either side
             for n, p in enumerate(ctx.parts):
                 if p.removal:
-                    read[n] = _read_part(ctx, n, bool(n and read[n - 1]),
-                                         beside=before.union(*(r for m, r in enumerate(removed) if m != n)))
+                    read[n] = judged(n, frozenset().union(*(r for m, r in enumerate(removed) if m != n)))
         noted = noted or any(kinds is _NOTE_KINDS for r in read for kinds, _ in r)
         found += [c for r in read for c in r]
         if found:
@@ -1655,11 +1663,13 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
         spans: list = []                    # (first own word, first word to read, subject taken over, joined)
         ends = [k - (toks[k - 1] in lang.coordinators) for k in range(1, len(toks)) if toks[k - 1] in lang.coordinators or offset + k in breaks]
         first = _opens(toks, 0, next((e for e in ends if e), len(toks)), [], mood, lang, comma=bool(c), before=out[-1].toks if out else [], names=names, forget_turn=forget_turn) if mood.mode else None
+        led = not c and all(lang.is_modifier(t) for t in tokenize(text)[:offset])       # "THEN the milk", not "BUT the milk stays"
         if first and first[1] is not None:
             spans.append((0, *first, True))
-        elif mood.mode and mood.verb and (c or carried) and not first and _goes_on(toks, mood, lang, broken=(offset in breaks or not (c or offset)) and offset not in titles, names=names_of):
-            thing = 0 if lang.is_modifier(toks[0]) or toks[0] in lang.coordinators else next(
-                (k for k in range(len(toks)) if _opens_thing(toks, k, lang)), 0)                # ", APART FROM the milk"
+        elif mood.mode and mood.verb and (c or carried) and not first and (thing := _goes_on(
+                toks, mood, lang, broken=(offset in breaks or led) and offset not in titles, names=names_of, forget_turn=forget_turn,
+                breaks=frozenset(b - offset for b in breaks), titles=frozenset(t - offset for t in titles),
+                joined=bool(led and offset))) is not None:
             spans.append((0, thing, mood.lead + (mood.verb,), False))       # "..., and everything about her": more of that verb's object
         else:
             spans.append((0, 0, (), False))
@@ -1684,8 +1694,8 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
             if opened:
                 spans.append((k, opened[0], opened[1] or (), opened[1] is not None))
                 main = now if now.mode else main
-            elif aside and now is main and main.verb and _names_a_store(toks[k:end], main.verb, lang) and _goes_on(
-                    toks[k - joined:end], main, lang, names=names_of):
+            elif aside and now is main and main.verb and _goes_on(toks[k - joined:], main, lang, names=names_of, forget_turn=forget_turn, bare=False,
+                                                                  breaks=frozenset(b - offset - k + joined for b in breaks)) is not None:
                 spans.append((k, k, main.lead + (main.verb,), False))       # "..., AS YOU ASKED, and everything I know about Quillon"
         for n, (begin, read, lead, joined) in enumerate(spans):
             stop = spans[n + 1][0] if n + 1 < len(spans) else len(toks)
@@ -1897,32 +1907,53 @@ def _contained(left: list, mood: _Mood, lang: "_Lang", ordered) -> bool:
         and not ordered()
 
 
-def _goes_on(toks: list, mood: _Mood, lang: "_Lang", *, broken: bool = True, names: frozenset = frozenset()) -> bool:
+def _goes_on(toks: list, mood: _Mood, lang: "_Lang", *, broken: bool = True, names: frozenset = frozenset(), forget_turn=False,
+             breaks: frozenset = frozenset(), titles: frozenset = frozenset(), bare: bool = True, joined: bool = False) -> Optional[int]:
     """Do the words of this clause (or of the next unit of the sentence) give the verb before them one more object ("..., and everything I
-    know about Quillon"; "..., and the dentist to your calendar")? They do unless they are a statement of their own
-    (``_own_statement``); a pronoun or a verb INSIDE the object ("the note YOU MADE") does not make them one."""
+    know about Quillon"; "..., and the dentist to your calendar")? The word its object begins at, None when they are a statement of their
+    own (``_own_statement``). WHAT the object is, is not read here: the caller puts the verb in front of it and the one reader reads "I've
+    deleted <object>", so where a thing stands cannot change its kind. ``bare``: a thing of no kind ("the milk") counts too; ``joined``: a joining
+    word the clause was cut at ("THEN the milk") stood in front of it."""
     size = next((k for k, t in enumerate(toks) if t not in lang.coordinators and (
-        not lang.is_modifier(t) or t in lang.auxiliaries or _all_that(toks, k, lang))), len(toks))
+        not lang.is_modifier(t) or t in lang.auxiliaries | lang.universals)), len(toks))
     rest = toks[size:]
-    if len(toks) < 2 or not rest or rest[0] in lang.auxiliaries or _own_statement(rest, lang) or rest[0] in lang.conditionals:
-        return False
-    removes = _removes(mood.verb, lang)
-    if removes and rest[0] in lang.universals and _has_topic(rest, lang):
-        return True                                             # "... then everything about Quillon"
-    if not size:
-        if _opens_thing(toks, 0, lang):                         # ", the note you made," is a thing; ", the meeting stays" is not
-            return removes and _unaccounted(toks, mood.verb, lang, names) == len(toks) and (
-                _names_a_store(toks, mood.verb, lang) or _only_a_thing(toks, lang, names))
-        if toks[0] in lang.pointers | lang.openers - lang.coordinators or not broken or toks[0] in lang.request_verbs | lang.exceptions:
-            return False                                        # "but LEFT the meeting alone", "- SAY 'keep the contact' to undo"
-        # behind any other word ("along with", "alongside") only a thing or a store's name
-        return removes and any(_opens_thing(toks, k, lang) or _store_run(toks, k, mood.verb, lang) > k for k in range(1, len(toks)))
-    if removes:
-        return _names_a_store(rest, mood.verb, lang) or _only_a_thing(rest, lang, names)
-    if rest[0] in lang.indefinites and any(_store_run(rest, k, mood.verb, lang) > k for k in range(1, min(4, len(rest)))):
-        return True                                             # "I've set a timer ..., and A REMINDER for five"
-    return any(toks[k] in lang.object_ends and toks[k + 1] in lang.determiners and _named_kinds(" " + " ".join(toks[k:]) + " ", lang, mood.verb)
-               for k in range(len(toks) - 1))
+    if len(toks) < 2 or not rest or rest[0] in lang.auxiliaries | lang.conditionals or _own_statement(
+            rest, lang, names, frozenset(b - size for b in breaks)):
+        return None
+    if not _removes(mood.verb, lang):
+        new = rest[0] in lang.indefinites and any(_store_run(rest, k, mood.verb, lang) > k for k in range(1, min(4, len(rest))))
+        placed = any(toks[k] in lang.object_ends and toks[k + 1] in lang.determiners and _named_kinds(" " + " ".join(toks[k:]) + " ", lang, mood.verb)
+                     for k in range(len(toks) - 1))
+        return 0 if size and (new or placed) else None          # "I've set a timer ..., and A REMINDER for five"
+    if not size:                                                # no joining word: ", the note you made," is a thing; ", the meeting STAYS" is not
+        ends = lang.object_ends | lang.containers
+
+        def starts(k: int) -> bool:                             # "the ...", "records of ...", "THAT reminder", "THAT from your list"
+            return _opens_thing(toks, k, lang) or toks[k] in lang.knowledge_nouns or _store_run(toks, k, mood.verb, lang) > k \
+                or (toks[k] in lang.pointers and k + 1 < len(toks) and (
+                    starts(k + 1) or toks[k + 1] in ends | lang.coordinators or (toks[k] in lang.plural_pointers and toks[k + 1].endswith("s"))))
+        if not starts(0) and not (joined and toks[0] not in lang.pointers):
+            if toks[0] in lang.pointers | lang.openers - lang.coordinators | lang.request_verbs | lang.exceptions or not broken:
+                return None                                     # "but LEFT the meeting alone", "- SAY 'keep the contact' to undo"
+            # behind any other word ("along with", "alongside") the first thing or store's name
+            least = 3 if toks[1] == "to" else 1                 # "NOT TO MENTION the ..."
+            size = next((k for k in range(least, len(toks)) if starts(k)), 0)
+            if any(k in breaks for k in range(1, size + 1)):
+                return None                                     # "not to worry, the meeting stays"
+            bare, size = bare and size, size or least
+            rest = toks[size:]
+        else:
+            k = _unaccounted(rest, mood.verb, lang, names)
+            while k > 1 and lang.is_modifier(rest[k - 1]):
+                k -= 1
+            if k < len(rest) and not (k in breaks | titles or {rest[k - 1], rest[k]} & lang.coordinators or rest[k] in ends | lang.attaching or rest[k - 1] in lang.counts
+                                      or any(t in lang.detail_openers or (t in lang.attaching and t.endswith(tuple(lang.act_suffixes))) for t in rest[:k])
+                                      or any(_opens_thing(rest, m, lang) for m in range(k, len(rest)))):
+                return None
+            bare = bare and rest[1:2] and rest[1] not in lang.store_tails       # ", the ONE you made on Friday": the thing before it, once more
+    bare = bare or any(t in lang.verbs and rest[k] in lang.coordinators for k, t in enumerate(rest[1:]))        # "the milk AND FORGOTTEN everything ..."
+    named = _removal_kinds([mood.verb, *rest], 0, lang, forget_turn=forget_turn, names=names)
+    return size if set(named) - {UNTARGETED} or (named and not _truth(forget_turn)) or (bare and _only_a_thing(rest, lang, names)) else None
 
 
 def _all_that(toks: list, k: int, lang: "_Lang") -> bool:
@@ -1930,14 +1961,10 @@ def _all_that(toks: list, k: int, lang: "_Lang") -> bool:
     return toks[k] in lang.universals and k + 1 < len(toks) and toks[k + 1] in lang.subjects | lang.second_person
 
 
-def _names_a_store(words: list, verb: str, lang: "_Lang") -> bool:
-    """Behind an aside a bare thing may belong to the aside ("so you're free on Friday, and the whole weekend")."""
-    return (words[0] in lang.universals and _has_topic(words, lang)) or _all_that(words, 0, lang) or any(_store_run(words, k, verb, lang) > k for k in range(len(words)))
-
-
 def _only_a_thing(words: list, lang: "_Lang", names: frozenset) -> bool:
-    """"the oat milk", "the milk YOU WANTED", "Quillon": no more than a thing. "The garden centre OPENS at nine" and "ENJOY your weekend"
-    have a verb this guard does not know, told from a noun only by how much stands before what may follow a thing."""
+    """Of words the reader gives no kind, alone or here: "the oat milk", "the milk YOU WANTED", "Quillon" are no more than a thing. "The
+    garden centre OPENS at nine" and "ENJOY your weekend" have a verb this guard does not know, told from a noun only by how much stands
+    before what may follow a thing."""
     if words[0] in names:
         return all(t in names for t in words)
     start = next((k for k in range(min(2, len(words))) if _opens_thing(words, k, lang)), None)
@@ -1950,18 +1977,25 @@ def _only_a_thing(words: list, lang: "_Lang", names: frozenset) -> bool:
     return end - start - 1 <= (1 if words[start] in lang.universals else 2)
 
 
-def _own_statement(words: list, lang: "_Lang") -> bool:
+def _own_statement(words: list, lang: "_Lang", names: frozenset = frozenset(), breaks: frozenset = frozenset()) -> bool:
     """Do these words make a statement: a subject of their own in front ("I'VE added", "YOU'RE all set", "IT IS gone"), or a predicate
     ("the meeting IS still there")? An auxiliary behind a pronoun or a relative word belongs to the thing: "everything I HAD on her", "all I
-    WAS told", "the note that IS about her"."""
+    WAS told", "the note that IS about her", "the concert that Marlo IS singing in". What a next statement says ("... and MADE sure nothing
+    else changed") and what a comma sets apart (", NOT the one about the car") are not this one's."""
+    words = words[:next((k for k in range(1, len(words)) if words[k - 1] in lang.coordinators and (
+        words[k] in lang.verbs or _subject_at(words, k, lang))), len(words))]
     who = lang.subjects | lang.second_person | lang.pointers | lang.relative_subjects
     opens = lang.content_openers | (lang.object_ends - lang.attaching - {"with"}) | lang.auxiliaries | lang.negations | {"what", "whatever"}
 
     def inside(k: int) -> bool:                                 # "everything I had", "the note that is"; not "everything about HER is"
+        subject = k - 1 if words[k] in names else k - 2         # "that MARLO is", "that THE PLUMBER is"
+        if subject >= 1 and words[subject] in lang.content_openers | lang.relative_subjects and (words[k] in names or words[k - 1] in lang.determiners):
+            return True
         return words[k] in opens or (words[k] in who and not (k and words[k - 1] in lang.attaching)) or lang.is_modifier(words[k], by_suffix=True)
-    if words[0] in lang.negations | lang.contrast_words or _subject_at(words, 0, lang):
+    if (words[0] in lang.negations | lang.contrast_words and words[1:2] != ["to"]) or _subject_at(words, 0, lang):
         return True
-    return any(t in lang.auxiliaries | lang.passive_state | lang.negations and not inside(k - 1) for k, t in enumerate(words) if k)
+    return any(t in lang.auxiliaries | lang.passive_state | lang.negations and not inside(k - 1)
+               and not (t in lang.negations and k in breaks) for k, t in enumerate(words) if k)
 
 
 def _mood_of(toks: list, lang: "_Lang") -> _Mood:
