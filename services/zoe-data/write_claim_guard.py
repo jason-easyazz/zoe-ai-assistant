@@ -185,6 +185,7 @@ class _Lang:
     # house's in the clause (door, gate, blind ...), or a pronoun in a turn that asked for something at home (review 2026-12-06).
     # A target noun of these kinds counts only behind one of the kind's own verbs: "I've SET the heater" / "I've SENT a message"
     # are claims; "I've made a light version" and "I've created a message for you to copy" are not (review 2026-12-06).
+    quoting: dict = None                      # ``verbs`` that report what another says, ``own``: words that make the speaker Zoe
     target_verbs: dict = None                 # kind -> frozenset of verb tokens
     # A generic verb limited to the kinds it can claim ("started" -> a timer, a device, music; "sent" -> a message): a target
     # noun of any other kind in its clause is what the sentence is ABOUT, not what was written
@@ -356,6 +357,7 @@ def _langs() -> tuple:
             carrying_joiners=tuple(tuple(p.split()) for p in phrases("carrying_joiners")), reporting_verbs=words("reporting_verbs"), request_verbs=words("request_verbs"),
             attaching=words("attaching"), harmless_endings=words("harmless_endings"), exceptions=words("exceptions"), store_tails=words("store_tails"),
             time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), indefinites=words("indefinites"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
+            quoting={k: frozenset(tokenize(" ".join(v))) for k, v in (lex.get("quoting") or {}).items()},
             joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
             act_suffixes=tuple(phrases("act_suffixes")),
             adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
@@ -397,8 +399,9 @@ class Claim:
     # Set by ``_settled``: the honest line is the pending one, so nothing is known to have failed.
     pending: bool = False
     # The sentence also claims a write it does not name ("I've ADDED IT and deleted the reminder"): that needs a receipt of its own.
-    unnamed: bool = False
-    # What the units before this one, in the same sentence, claimed: their receipts are spent on them (``_own_receipt``).
+    # How many it does, with the units before this one in the same sentence.
+    unnamed: int = 0
+    # What the units before this one, in the same sentence, claimed, as (kind, completed): their receipts are spent on them (``_own_receipts``).
     said: frozenset = frozenset()
 
 
@@ -498,7 +501,7 @@ def _truth(value) -> bool:
 
 
 def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True, forget_turn: bool = False,
-               calendar_turn: bool = False, home_turn: bool = False, carried: Optional[dict] = None) -> Optional[Claim]:
+               calendar_turn: bool = False, home_turn: bool = False, carried: Optional[dict] = None, raw: Optional[str] = None) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. The unit is split ONCE into statements (``_parts``) and one
     reader (``_read_part``) judges each of them on its own: the Claim names the kinds of ALL of them, so a receipt for one cannot
     vouch for another, and no statement is found (or missed) because of the one beside it.
@@ -506,13 +509,17 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
     ``carried``: what the unit before this one, in the SAME sentence, was about (``carry_over``): "I'll add ... at nine, | and
     also delete ...".
 
+    ``raw``: the sentence as it was written, when ``sentence`` is what ``own_words`` left of it (else that is done here).
+
     ``implied_kind``: this turn is a write the fast path DEFERRED to the brain (``write_receipts.take_deferred_write``), so the
     request already named its target - an in-progress claim with no target noun of its own ("Adding those now.") claims THAT kind.
     ``standing``: a promise with no immediacy word ("I'll remind you at 2:30") counts as an in-progress claim (``standing_allowed``
     turns it off for a turn whose user asked a describe-question, "what reminders have I got?").
     ``forget_turn``: the user asked to forget something, so a bare "I've forgotten." is a forget claim (elsewhere it is an apology:
     "Sorry, I've forgotten")."""
-    text = (sentence or "").strip()
+    if raw is None:
+        raw, sentence = sentence or "", own_words(sentence or "")
+    text = sentence.strip()
     if not text:
         return None
     if text.endswith("?"):
@@ -521,7 +528,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             return None
     if not tokenize(text):
         return None
-    if not _may_claim(tokenize(text), carried=carried):
+    if not _may_claim(tokenize(raw if raw != sentence else text), carried=carried):
         return None                 # the stream has let this unit go already
     for lang in _langs():
         ctx = _unit(text, lang, (carried or {}).get(lang.code), standing=standing, implied_kind=implied_kind,
@@ -529,14 +536,17 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         noted = _note_promise(text, lang)
         found: list = [(("note",), True)] if noted else []      # (kinds, in_progress) of each claim ("I'll make a note": on EVERY turn)
         read: list = []
+        bare: dict = {}         # the statements that say only "saved it"
         before = carried[lang.code].kinds if carried and lang.code in carried else frozenset()
 
         def judged(n: int, beside: frozenset = frozenset()) -> list:
             """One statement by its own words; only a thing they name no store of ("..., and the milk") is judged by what the units before removed."""
             out = _read_part(ctx, n, bool(n and read[n - 1]), beside=beside)
+            bare[n] = any(kinds is _BARE for kinds, _ in out)
+            out = [c for c in out if c[0] is not _BARE]
             if before and ctx.parts[n].removal and not {k for kinds, _ in out for k in kinds} - {UNTARGETED}:
                 out = _read_part(ctx, n, bool(n and read[n - 1]), beside=beside | before)
-            return out
+            return [c for c in out if c[0] is not _BARE]
 
         for n in range(len(ctx.parts)):
             read.append(judged(n))
@@ -548,16 +558,17 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     read[n] = judged(n, frozenset().union(*(r for m, r in enumerate(removed) if m != n)))
         noted = noted or any(kinds is _NOTE_KINDS for r in read for kinds, _ in r)
         found += [c for r in read for c in r]
-        if found:
+        front = (carried or {}).get(lang.code) or _NO_MOOD
+        if found or (front.unnamed and any(bare.values())):
             specific = {k for kinds, _ in found for k in kinds}
-            front = (carried or {}).get(lang.code) or _NO_MOOD
+            unnamed = front.unnamed + sum(1 for kinds, _ in found if not kinds and kinds is not _ACKNOWLEDGED)
             ordered = tuple(k for k in lang.targets if k in specific) + tuple(sorted(specific - set(lang.targets)))
             honest = _honest_line(ordered, lang)
             # ANY in-progress clause defers the whole unit to the end of the turn (a reminder "I'm setting now" may land after the
             # sentence); judged then, every kind still needs its own receipt.
             return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found), note_promise=noted,
                          done_kinds=tuple(k for k in ordered if any(k in kinds for kinds, p in found if not p)),
-                         unnamed=front.unnamed or any(not kinds and kinds is not _ACKNOWLEDGED for kinds, _ in found), said=front.said)
+                         unnamed=unnamed + (sum(bare.values()) if unnamed else 0), said=front.said)
     return None
 
 
@@ -639,6 +650,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
     implied_kind, forget_turn, breaks = ctx.implied_kind, ctx.forget_turn, ctx.breaks if ctx.lang.claim_deferrals else frozenset()
     offset, toks, temporal_tail, after = part.offset, part.toks, part.temporal_tail, part.after
     found: list = []
+    bare = False
     if part.head and prev_claimed:
         # A temporal tail that FOLLOWS a claim ("… after I've scheduled the physio") reports a second, completed write: its
         # leading temporal word only orders the two, so it is not a blocker here and the tail's claim needs its own receipt.
@@ -709,6 +721,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
                     elif implied_kind:
                         kinds = _action_kinds((implied_kind,), p_action, lang)
                     elif p_needs:
+                        bare = bare or _only_a_pointer(toks, i, lang)
                         continue
                     else:
                         kinds = ()
@@ -768,6 +781,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
             elif implied:
                 kinds = _action_kinds((implied_kind,), action, lang) if removal else (implied_kind,)
             elif needs_target:
+                bare = bare or _only_a_pointer(toks, i, lang)
                 continue
             elif not active and aux not in lang.passive_done and verb_kind != "any":
                 continue        # "The restaurant was booked solid": a past passive with no target noun claims no write
@@ -776,7 +790,15 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
         found.append((kinds if removal else _action_kinds(kinds, action, lang),
                       progressive or _deferred(toks, i, offset, breaks, after, lang)))
         break                   # a statement has ONE verb of its own (``_parts``); any other here is in a relative or content clause
-    return found
+    return found or ([(_BARE, False)] if bare else [])
+
+
+def _only_a_pointer(toks: list, i: int, lang: "_Lang") -> bool:
+    """The statement says the act at ``toks[i]`` and nothing but a pronoun ("SAVED IT", "it has been SAVED"): not "set it FOR FIVE"."""
+    rest = {t for k, t in enumerate(toks) if k != i and (t in lang.pointers or not (t in lang.hold_words or t in lang.passive_done | lang.passive_past
+                                                             or t in lang.promise_blockers or lang.is_modifier(t, by_suffix=True)
+                                                             or any(t in p.split() for p in lang.promise_subjects)))}
+    return bool(rest) and rest <= lang.pointers
 
 
 class _Acknowledged(tuple):
@@ -784,6 +806,9 @@ class _Acknowledged(tuple):
 
 
 _ACKNOWLEDGED = _Acknowledged()
+#: "I've SAVED IT": alone it names nothing and claims nothing, as ever; beside a claim that names nothing either ("I've added it and saved it")
+#: it is one more unnamed write
+_BARE = _Acknowledged()
 
 #: the kinds of a joined note promise (compared by identity: only it makes ``Claim.note_promise``)
 _NOTE_KINDS = tuple(["note"])
@@ -791,8 +816,8 @@ _NOTE_KINDS = tuple(["note"])
 
 def _joined_note(ctx: _Unit, part: "_Part") -> bool:
     """"I'll add it AND MAKE A NOTE": the note promise of a statement that goes on with the subject before it, by the one note rule. What
-    stood in front of that subject in the unit's own text still counts: a quotation it is part of, a condition ("ONCE YOU CONFIRM, I'll ...")."""
-    return bool(part.lead and ctx.lang.note_promise and not part.quoted and not _note_offered(ctx.text, part.start, ctx.lang)
+    stood in front of that subject in the unit's own text still counts: a condition ("ONCE YOU CONFIRM, I'll ...")."""
+    return bool(part.lead and ctx.lang.note_promise and not _note_offered(ctx.text, part.start, ctx.lang)
                 and _note_promise(" ".join(part.toks), ctx.lang))
 
 
@@ -1266,11 +1291,6 @@ def _phrase_claim(toks: list, lang: "_Lang") -> tuple:
 # One rule for the whole SENTENCE (``note_promise`` in the lexicon holds its words), apart from the older kinds' per-clause rules.
 _NOTE_FIELDS = ("phrases", "subjects", "adverbs", "joiners", "denials", "offers", "deferrals", "counted_deferrals", "numbers", "objects")
 _NOTE_CLAUSE_SPLIT = re.compile(r"[,;:\u2014\u2013]|\s-+\s")
-# A quoted span: a pair of double, curly or single quotes, each at a word's outer edge (so the apostrophe in "I'll" and the inch mark
-# in 6" are none). A quote with no partner in the sentence quotes nothing.
-_QUOTED = re.compile(r"""(?<!\w)(?:"[^"]*(?<=\S)"|\u201c[^\u201d]*\u201d|['\u2018](?=\S).+?(?<=\S)['\u2019])(?!\w)""", re.S)
-
-
 def _at(toks: list, i: int, phrases_: tuple) -> bool:
     """Does one of ``phrases_`` start at ``toks[i]``?"""
     return any(tuple(toks[i:i + len(p)]) == p for p in phrases_)
@@ -1289,36 +1309,6 @@ def _note_subject(toks: list, k: int, lang: "_Lang") -> int:
         k -= 1
     # each subject at its FULL length ("i am going to" is four words)
     return next((k - len(p) for p in n["subjects"] if k >= len(p) and tuple(toks[k - len(p):k]) == p), -1)
-
-
-def _in_quotes(text: str, i: int) -> bool:
-    """Is the word ``toks[i]`` inside a quoted span? Those are words Zoe reports or explains, not her own."""
-    return any(len(tokenize(text[:q.start()])) <= i < len(tokenize(text[:q.end()])) for q in _QUOTED.finditer(text))
-
-
-#: an opening mark -> what closes it ("I'll" and "boys'" aside, an apostrophe between letters closes nothing)
-_CLOSES = {'"': '"', "\u201c": "\u201d", "'": r"(?<=\S)['\u2019](?!\w)", "\u2018": r"(?<=\S)['\u2019](?!\w)"}
-
-
-def _quoted_words(text: str, opened: str = "") -> tuple:
-    """``(the word indexes of ``text`` that stand in quotes, the mark that opened a quotation left open)``, as ``_in_quotes`` reads them. A
-    long quotation is cut into units (at a comma): ``opened`` is the mark whose end the units before still waited for."""
-    out, begin, waits = set(), 0, ""
-    if opened:
-        end = re.search(_CLOSES[opened], text)
-        begin, waits = (end.end(), "") if end else (len(text), opened)
-        out |= set(range(len(tokenize(text[:begin]))))
-    spans = [(begin + q.start(), begin + q.end()) for q in _QUOTED.finditer(text[begin:])]
-    last = max((b for _, b in spans), default=begin)
-    subjects = frozenset().union(*(lang.subjects | {p.split()[0] for p in lang.promise_subjects} for lang in _langs()))
-    # (a single mark opens a quotation only in front of a subject: "'I will ...", not "'til Friday")
-    left = next((m for m in re.finditer("(?<!\\w)[\"\u201c'\u2018](?=\\S)", text[last:])
-                 if m.group() in "\"\u201c" or (tokenize(text[last + m.end():]) or [""])[0] in subjects), None)
-    if left and text.rstrip().endswith((",", ";", ":", "\u2014", "\u2013")):
-        spans, waits = [*spans, (last + left.start(), len(text))], left.group()
-    for a, b in spans:
-        out |= set(range(len(tokenize(text[:a])), len(tokenize(text[:b]))))
-    return frozenset(out), waits
 
 
 def _note_clauses(text: str, lang: "_Lang") -> list:
@@ -1367,14 +1357,14 @@ def _note_mood(text: str, start: int, end: int, lang: "_Lang") -> str:
 def _note_promise(text: str, lang: "_Lang") -> bool:
     """Does this sentence promise a note? The phrase may sit anywhere in it, right
     behind a subject of its own (``_note_subject``); the sentence's mood must be ``promise``; and no negation stands before it in its subject's own
-    clause ("I don't think I'll make a note"). A negation in another clause changes nothing. A subject inside quotes is not Zoe's."""
+    clause ("I don't think I'll make a note"). A negation in another clause changes nothing."""
     if not lang.note_promise:
         return False
     toks = tokenize(text)
     for k in range(len(toks)):
         size = next((len(p) for p in lang.note_promise["phrases"] if tuple(toks[k:k + len(p)]) == p), 0)
         s = _note_subject(toks, k, lang) if size else -1
-        if s < 0 or _in_quotes(text, s):
+        if s < 0:
             continue
         before = toks[max(c for c in _note_clauses(text, lang) if c <= s):s]
         negations = tuple(tuple(b.split()) for b in lang.blockers if b not in lang.promise_blockers) + lang.note_promise["denials"]
@@ -1674,7 +1664,6 @@ class _Part:
     joined: bool                # opened by its own verb: it goes on with the subject before it
     verb: str                   # the claim verb it can make a claim with, "" when it has none
     removal: bool
-    quoted: bool                # its own words or the subject it goes on with stand in quotes
     temporal_tail: bool
     head: int
     after: list                 # the words of the clause behind it ("when I can")
@@ -1690,10 +1679,8 @@ class _Mood:
     lead: tuple                 # "i've already"
     verb: str = ""              # its claim verb
     denied: tuple = ()          # ("not",) when that verb was denied behind a join: its next OBJECT is denied too, a next verb is not
-    quoted: bool = False        # these are words Zoe reports: the subject stands in quotes
-    open_quote: str = ""        # the unit ended inside a quotation that this mark opened
-    said: frozenset = frozenset()       # every kind the units before claimed, and whether they claimed a write they did not name
-    unnamed: bool = False
+    said: frozenset = frozenset()       # every (kind, completed) the units before claimed, and how many writes they did not name
+    unnamed: int = 0
     kinds: frozenset = frozenset()      # what the units before removed: a bare thing in the next one ("..., and the milk") stands beside it
 
 
@@ -1708,7 +1695,6 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
     sees that it was joined to anything."""
     clauses = _clauses(text, lang)
     breaks, titles, names_of = _breaks(text), _titles(text), _names(text)
-    quotes, open_quote = _quoted_words(text, carried.open_quote if carried else "")
     capitals = _capitals(text)
     out: list = []
     mood = main = carried or _NO_MOOD       # ``main``: the last statement of Zoe's own, which goes on behind an aside (", as you asked, and ...")
@@ -1765,16 +1751,15 @@ def _parts(text: str, lang: "_Lang", carried: Optional[_Mood] = None, forget_tur
             while words and words[-1] in lang.coordinators:
                 words = words[:-1]
             last = n + 1 == len(spans)
-            quoted = offset + read in quotes or bool(lead and main.quoted)
-            mood = replace(_mood_of(words, lang), quoted=quoted)
+            mood = _mood_of(words, lang)
             if denied and mood.mode:
                 mood, words, lead = replace(mood, denied=denied), [*lead, *denied, *words[len(lead):]], (*lead, *denied)
             main = mood if mood.mode else main
             out.append(_Part(offset=offset + read - len(lead), start=offset + read, toks=words, lead=len(lead), joined=joined,
-                             verb=mood.verb, removal=any(_removes(t, lang) for t in words), quoted=quoted,
+                             verb=mood.verb, removal=any(_removes(t, lang) for t in words),
                              temporal_tail=temporal_tail, offered=bool(n) and not joined and _asked_first(out[-1].toks, words, lang),
                              head=head if not n else 0, after=after if last else [], opens_condition=condition if not n else None))
-    return out, replace(mood if mood.mode else main, open_quote=open_quote)
+    return out, mood if mood.mode else main
 
 
 def _capitals(text: str) -> list:
@@ -1788,17 +1773,19 @@ def _names(text: str) -> frozenset:
     return frozenset(toks[k] for k in _capitals(text))
 
 
-def carry_over(unit: str, carried: Optional[dict] = None) -> Optional[dict]:
+def carry_over(unit: str, carried: Optional[dict] = None, raw: Optional[str] = None) -> Optional[dict]:
     """What the next unit goes on with, per language, when ``unit`` was cut in the middle of its sentence (at a comma, not a full
-    stop): "I'll add the dentist to your calendar for Tuesday at nine, | and also delete ..."."""
+    stop): "I'll add the dentist to your calendar for Tuesday at nine, | and also delete ...". ``raw``: as in ``find_claim``."""
+    if raw is None:
+        raw, unit = unit, own_words(unit)
     if not unit.rstrip().endswith((",", ";", ":", "\u2014", "\u2013")):
         return None
     out = {lang.code: _parts(unit, lang, (carried or {}).get(lang.code))[1] for lang in _langs()}
     for lang in _langs():
         front, mood = (carried or {}).get(lang.code) or _NO_MOOD, out[lang.code]
-        claim = find_claim(unit, carried=carried)
+        claim = find_claim(unit, carried=carried, raw=raw)
         claim = claim if claim and claim.lang == lang.code else None
-        mood = out[lang.code] = replace(mood, said=front.said | frozenset(claim.kinds if claim else ()), unnamed=claim.unnamed if claim else front.unnamed)
+        mood = out[lang.code] = replace(mood, said=front.said | frozenset((k, k in claim.done_kinds) for k in (claim.kinds if claim else ())), unnamed=claim.unnamed if claim else front.unnamed)
         if mood.verb and _removes(mood.verb, lang):
             kinds = {k for k in (claim.kinds if claim else ()) if k == "forget" or k.endswith("_removed")} | (
                 carried[lang.code].kinds if carried and lang.code in carried else frozenset())
@@ -2197,7 +2184,7 @@ def _backed(claim: Claim, user_id: Optional[str], started: float, user_text: str
         turn = None
     else:
         since, turn = started, getattr(started, "turn", None)
-    if (claim.unnamed or not kinds) and not _own_receipt(claim, user_id, since, turn):
+    if claim.unnamed and not _own_receipts(claim, user_id, since, turn):
         return False
     if is_recap_question(user_text):
         # a retrospective "did you save that?" asks about COMMITTED writes: a capture merely queued for a turn (pending_capture) is a
@@ -2213,14 +2200,33 @@ def _backed(claim: Claim, user_id: Optional[str], started: float, user_text: str
                    for r in write_receipts.since(user_id, since, (kind,), turn=turn)) for kind in kinds)
 
 
-def _own_receipt(claim: Claim, user_id: Optional[str], since: float, turn: Optional[str]) -> bool:
-    """Is there a write for the one the sentence does not name ("I've added it"), beside those its named claims need? Any write backs it, as
-    when it stands alone, but one receipt never stands for both. A named claim with no receipt at all fails by itself."""
+def _own_receipts(claim: Claim, user_id: Optional[str], since: float, turn: Optional[str]) -> bool:
+    """Is there one write for EACH the sentence does not name ("I've added it and saved it"), beside those its named claims need? Each named kind
+    takes a receipt first, one of its own while there are enough; what is left counts, and any write will do, as when "I've added it"
+    stands alone. A named kind with no receipt at all fails by itself (``_backed``); the same kind claimed twice needs one receipt, as on main."""
     lang = _lang_of(claim)
-    named = (set(claim.kinds) | claim.said) - (lang.log_only_kinds or frozenset() if lang else frozenset())
-    backing = [rs for rs in (write_receipts.since(user_id, since, (k,), turn=turn) for k in sorted(named)) if rs]
-    return any(all(any(other is not r for other in rs) for rs in backing)
-               for r in write_receipts.since(user_id, since, ("any",), turn=turn) if r.source != "pending_capture")
+    log_only = (lang.log_only_kinds if lang else None) or frozenset()
+    writes = [r for r in write_receipts.since(user_id, since, ("any",), turn=turn) if r.source != "pending_capture"]
+    completed = {k for k, done in claim.said if done} | set(claim.done_kinds)
+    taken: dict = {}            # the place of a write -> the named kind that takes it
+
+    def takes(kind: str, seen: set) -> bool:
+        """``kind`` gets a write, if need be by moving another kind to a second one of its own (a maximum matching)."""
+        for n in options[kind]:
+            if n not in seen:
+                seen.add(n)
+                if n not in taken or takes(taken[n], seen):
+                    taken[n] = kind
+                    return True
+        return False
+
+    options = {}
+    for kind in sorted((set(claim.kinds) | {k for k, _ in claim.said}) - log_only):
+        backing = [r for r in write_receipts.since(user_id, since, (kind,), turn=turn) if kind not in completed or r.source != "pending_capture"]
+        options[kind] = [n for n, w in enumerate(writes) if any(r is w for r in backing)]
+        if len(options[kind]) == len(backing):              # (a device switch or a queued capture backs it and spends no write)
+            takes(kind, set())
+    return len(writes) - len(taken) >= claim.unnamed
 
 
 def _capture_queued(user_id: Optional[str], started: float) -> bool:
@@ -2425,6 +2431,106 @@ def _is_forget_request(user_text: str) -> bool:
         return False
 
 
+# ── quoted speech ──────────────────────────────────────────────────────────────────────────────────────────────────────
+# THE one rule for quotes, for every kind and mood, applied before a word is read: what somebody else is quoted as saying is not Zoe's statement.
+
+_CLOSER = {'"': '"', "\u201c": "\u201d", "'": "'\u2019", "\u2018": "'\u2019"}
+_CHUNK_RE = re.compile(r"[.!?\u2026,;:\u2014\u2013\n]|(?<=\s)-{1,2}(?=\s)")
+
+
+def _own_statement_in(quoted: str) -> bool:
+    """The quoted words hold a claim word and a subject of their own ("I'll set a reminder", "Milk has been added"): speech, not the name of a
+    thing ("milk", "dentist")."""
+    toks = tokenize(quoted)
+    return (has_claim_token(quoted) or any(_within(toks, (lang.note_promise or {}).get("phrases", ())) for lang in _langs())) and any(
+        set(toks) & (lang.subjects | lang.progressive_subjects | {p.split()[0] for p in lang.promise_subjects})
+        or any(t in lang.verbs and k and _passive_aux(toks[max(0, k - 4):k], lang) for k, t in enumerate(toks)) for lang in _langs())
+
+
+def _reports(chunk: str, *, after: bool = False) -> bool:
+    """The words beside a quotation say who else says it: "The message SAYS", "... is what Robin WROTE". Not "I said", "my note says", "Zoe says"."""
+    toks = tokenize(chunk)
+    for lang in _langs():
+        verbs, own = lang.quoting.get("verbs", frozenset()), lang.quoting.get("own", frozenset())
+        if verbs & (set(toks) if not after else {*toks[:1], *toks[-1:]}):
+            return not set(toks) & (own | lang.subjects | {p.split()[0] for p in lang.promise_subjects})
+    return False
+
+
+def _last_chunk(text: str) -> str:
+    """The words straight before a quotation, back to a break or an "and"."""
+    out = _CHUNK_RE.split(text.rstrip().rstrip(",:"))[-1]
+    joins = frozenset().union(*(lang.coordinators for lang in _langs()))
+    words = out.split()
+    at = max((k for k, w in enumerate(words) if w.lower() in joins), default=-1)
+    return " ".join(words[at + 1:])
+
+
+def _quotations(text: str, final: bool) -> tuple:
+    """``([(start, end) of each quotation of somebody else's statement], where the first one still undecided begins or None)``. Undecided: more
+    text may close it, or say behind it who said it; with ``final`` there is no more, and a quotation that never closed is none."""
+    spans, at = [], 0
+    joins = frozenset().union(*(lang.coordinators for lang in _langs()))
+    while m := re.search("(?<!\\w)[\"\u201c'\u2018](?=\\S|$)", text[at:]):
+        a, mark = at + m.start(), m.group()
+        at = a + 1
+        rest = text[a + 1:]
+        if not rest:
+            return spans, None if final else a
+        single = mark in "'\u2018"
+        if single and not rest[0].isupper():
+            continue                        # "'til Friday"
+        end = None
+        for c in re.finditer("[" + _CLOSER[mark] + "]", rest):
+            k = c.start()
+            nxt, last = rest[k + 1:k + 2], rest[k - 1:k]
+            if last.isspace() or not last:
+                if mark == '"' and last and nxt and not nxt.isspace():
+                    break                   # the next quotation opens: this one never closed
+                continue
+            if not nxt and not final:
+                return spans, a
+            if nxt.isalnum() or (single and last == "s" and rest[k + 2:k + 3].isalnum()):
+                continue                    # "I'll", "the boys' list"
+            end = a + 1 + k
+            break
+        else:
+            if not final:
+                return spans, a
+        if end is None:
+            continue
+        at = end + 1
+        if not _own_statement_in(text[a + 1:end]):
+            continue
+        framed = _reports(_last_chunk(text[:a]))
+        if not framed and text[end - 1] not in ".!?\u2026":
+            tail = text[end + 1:].lstrip(",")
+            stop = _CHUNK_RE.search(tail)
+            words, whole = (tail[:stop.start()] if stop else tail).split(), bool(stop) or final
+            cut = next((k for k, w in enumerate(words) if w.lower() in joins and (k + 1 < len(words) or whole)), None)
+            if cut is None and not whole:
+                return spans, a
+            framed = _reports(" ".join(words[:cut]), after=True)
+        if framed:
+            spans.append((a, end + 1))
+    return spans, None
+
+
+def _without(text: str, spans: list) -> str:
+    """``text`` with each quotation read as one word, "that"; every character keeps its place, so the text is cut where it was."""
+    for a, b in spans:
+        text = text[:a] + "that" + re.sub(r"[^\s.!?\u2026,;:\u2014\u2013]", " ", text[a + 4:b]) + text[b:]
+    return text
+
+
+def own_words(text: str) -> str:
+    """What Zoe herself says in ``text``: without what she quotes others as saying ('The message says "I'll set a reminder."'). Quotation marks
+    around a thing ('added "milk" to your list') or around her own words change nothing."""
+    if not re.search("[\"\u201c'\u2018]", text):
+        return text
+    return _without(text, _quotations(text, True)[0])
+
+
 # ── sentence splitting ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 _ABBREV_TAIL_RE = re.compile(r"(?:\b[a-z]\.[a-z]\.|\b(?:mr|mrs|ms|dr|st|vs|etc|no)\.)$", re.IGNORECASE)
@@ -2466,6 +2572,15 @@ def split_sentences(text: str) -> list[str]:
         rest = rest[end:]
     if rest:
         out.append(rest)
+    return out
+
+
+def units(reply: str) -> list:
+    """``(the unit as written, Zoe's own words in it)`` for each unit of a whole reply."""
+    own, at, out = own_words(reply), 0, []
+    for raw in split_sentences(reply):
+        out.append((raw, own[at:at + len(raw)]))
+        at += len(raw)
     return out
 
 
@@ -2609,10 +2724,10 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
         carried = None
-        for i, sentence in enumerate(split_sentences(reply)):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn,
+        for i, (sentence, own) in enumerate(units(reply)):
+            claim = find_claim(own, raw=sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn,
                                home_turn=hm_turn, carried=carried)
-            carried = carry_over(sentence, carried)
+            carried = carry_over(own, carried, sentence)
             if claim is None:
                 out.append(sentence)
                 continue
@@ -2683,6 +2798,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     cleared = 0         # leading characters of ``held`` already judged clean (released once a whole piece is clean)
     pending = None      # (claim, end): an unsupported in-progress claim unit ending at ``held`` offset ``end``, awaiting a receipt
     finishing = False   # the turn is over: nothing is pending any more
+    full = ""           # the reply so far, for what it quotes (``_quotations``); ``held`` is always the end of it
     standing = standing_allowed(user_text)
     emotional = _emotional(user_text)
     implied_kind = implied_kind or request_kind(user_text)
@@ -2727,19 +2843,28 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             spoke = True
         return pieces
 
-    def judge(sentence: str):
+    def in_open_quote(unit: str, end: int) -> bool:
+        """The unit up to ``held`` offset ``end`` stands in a quotation whose end, or speaker, is still to come, and it matters: it could claim,
+        or the next one goes on with it. It is held, and judged as Zoe's own if that never comes."""
+        since = _quotations(full, finishing)[1]
+        return since is not None and since < len(full) - len("".join(held)) + end and (
+            has_claim_token(unit) or carried is not None or unit.rstrip().endswith((",", ";", ":", "\u2014", "\u2013")))
+
+    def judge(sentence: str, at: int):
         """None = release the sentence untouched; a string = release that instead (may be empty); a Claim = an in-progress
         claim to hold until a receipt or the end of the turn."""
         nonlocal head, unit_clear, first_unit, pending_head, carried
         whole = head + sentence
+        begin = len(full) - len("".join(held)) + at - len(head)
+        own = _without(full, _quotations(full, finishing)[0])[begin:begin + len(whole)]
         # The reply's first clause stays in front of an honest line (ZOE_FIRST_CLAUSE_RELEASE), whether or not it already left.
         h = _first_clause_head(sentence) if (first_unit and not head) else ""
         head = ""
         unit_clear = False
         first_unit = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn,
+        claim = find_claim(own, raw=whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn,
                            home_turn=hm_turn, carried=carried)
-        carried = carry_over(whole, carried)
+        carried = carry_over(own, carried, whole)
         if claim is None:
             return None
         if supported(claim, user_id, started, user_text=user_text):
@@ -2780,6 +2905,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
                         out.append(text)
             else:
                 return out                  # still waiting for the write it promised
+        waiting = False
         while True:
             buf = "".join(held)
             # The released head of the unit counts too: where a unit ends (its word count) is then the same however the text
@@ -2788,7 +2914,10 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             if end is None:
                 break
             end -= len(head)
-            verdict = judge(buf[cleared:end])
+            waiting = in_open_quote(head + buf[cleared:end], end)
+            if waiting:
+                break
+            verdict = judge(buf[cleared:end], cleared)
             if verdict is None:
                 cleared = end            # clean: stays in its ORIGINAL pieces
                 continue
@@ -2807,7 +2936,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             if pending is not None:
                 pending = (pending[0], pending[1] - len(piece))      # its end is an offset into ``held``
             out.append(piece)
-        if pending is not None or finishing:
+        if pending is not None or finishing or waiting:
             return out
         if first_unit and not head and not unit_clear:
             # ZOE_FIRST_CLAUSE_RELEASE: the reply's first clause (no claim word in it) goes out now; the unit is still judged whole
@@ -2838,7 +2967,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         buf = "".join(held)
         if not buf:
             return pieces
-        verdict = judge(buf[cleared:]) if cleared < len(buf) else None
+        verdict = judge(buf[cleared:], cleared) if cleared < len(buf) else None
         pieces.extend(list(held) if verdict is None else [buf[:cleared] + verdict])
         held.clear()
         cleared = 0
@@ -2853,6 +2982,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
                         yield piece
                 continue
             held.append(delta)
+            full += delta
             for piece in said(advance()):
                 yield piece
         for piece in said(flush()):

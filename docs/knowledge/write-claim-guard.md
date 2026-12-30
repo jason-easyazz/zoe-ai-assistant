@@ -290,13 +290,16 @@ removed.
   (", the meeting stays" is a statement). The kinds the units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is
   judged as beside them. A unit that goes on from a claim is held and read whole however late its words come (`_may_claim`). A verb this
   guard does not know behind such a thing ("and the note you made says six") cannot be told from the thing, and fails safe.
-* **An unnamed write is never lost beside a named one.** "I've added it" names no kind; beside a named claim it stays a claim of its own
-  (`Claim.unnamed`), also over a cut (`_Mood.unnamed`, `said`). Any real write backs it, as when it stands alone, but `_own_receipt` wants one
-  beside those of the named claims: one receipt never stands for both, and a queued capture or a device switch is none. "Got that noted"
-  and its like (`_ACKNOWLEDGED`) speak of the write just named and need nothing more.
-* **A statement split off keeps what stood in front of its subject.** A joined note promise is read from rebuilt words, so its quotation mark
-  (`_Part.quoted`, carried over a cut as `_Mood.open_quote`) and a condition before the subject (`_note_offered`) are read from the
-  unit's own text: 'The message says "I will open it and make a note."' promises nothing.
+* **One receipt per claim.** "I've added it" names no kind; it stays a claim of its own beside others and they are COUNTED
+  (`Claim.unnamed`), also over a cut (`_Mood.unnamed`, `said`). `_own_receipts` gives each named kind a receipt first, one of its own while there are
+  enough, and wants one more real write for each unnamed claim; a queued capture or a device switch is none. "Saved it" (a verb and
+  a pronoun, nothing more) claims nothing alone, but beside an unnamed claim it is one more. "Got that noted" (`_ACKNOWLEDGED`) speaks
+  of the write just named. The same KIND claimed twice in a sentence still needs one receipt, as before.
+* **What somebody else is quoted as saying is not Zoe's statement**, for every kind and mood. One rule, before a word is read (`own_words`,
+  `_quotations`): a quotation with a subject and a claim word of its own, with who said it beside it (lexicon `quoting`: "The message SAYS",
+  "..." is what Robin WROTE) reads as "that". A thing in quotes ('added "milk" to your list'), quotes around Zoe's own words and "I said" /
+  "my sign says" change nothing. A quotation that never closes is none: `guard_stream` holds what could claim in it until it closes or the turn ends.
+* **A statement split off keeps what stood before its subject**: a condition is read from the unit's own text (`_note_offered`).
 * **A denied second act is no claim.** A predicate that is given the subject in front keeps its denial (`_denied`): a word of `negations`, or a
   phrase of `joined_denials` ("without deleting ...", "rather than ...", "but no longer ..."), with only adverbs up to the verb, so "I've added X,
   not deleted Y" needs X's receipt alone. The denial also covers that verb's further objects over a cut (`_Mood.denied`), never the

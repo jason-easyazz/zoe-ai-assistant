@@ -11,7 +11,6 @@ unbacked claims let through. Hand controls (each went red, then restored): see t
 from __future__ import annotations
 
 import ast
-import asyncio
 import functools
 import re
 from pathlib import Path
@@ -73,9 +72,9 @@ def _reply(first: str, joiner: str, second: str, promise: int) -> str:
 
 def _claims(reply: str, **turn) -> list:
     out, carried = [], None
-    for unit in g.split_sentences(reply):
-        claim = g.find_claim(unit, carried=carried, **turn)
-        carried = g.carry_over(unit, carried)
+    for raw, own in g.units(reply):
+        claim = g.find_claim(own, raw=raw, carried=carried, **turn)
+        carried = g.carry_over(own, carried, raw)
         out += [claim] if claim else []
     return out
 
@@ -96,17 +95,29 @@ def _started(receipts: tuple) -> float:
     return started
 
 
+def _pairs(joiner: str, promise: int) -> list:
+    """A fixed quarter of the 256 pairs of acts, another quarter for the next form: every pair is read in 15 of the 60 forms, every act stands
+    first and second in each of them."""
+    turn, kinds = JOINERS.index(joiner) + 2 * promise, list(ACTS)
+    return [(a, b) for i, a in enumerate(kinds) for k, b in enumerate(kinds) if (i + k + turn) % 4 == 0]
+
+
+def test_the_forms_share_out_every_pair():
+    forms = [(j, p) for j in JOINERS for p in (0, 1)]
+    seen = [pair for j, p in forms for pair in _pairs(j, p)]
+    assert len(set(seen)) == 256 and min(map(seen.count, set(seen))) >= 14
+    assert all({a for a, _ in _pairs(j, p)} == {b for _, b in _pairs(j, p)} == set(ACTS) for j, p in forms)
+
+
 def _wrong(joiner: str, promise: int) -> list:
     """Every (first, second, receipts) of this form that is judged wrongly: an unbacked claim kept, or a backed reply replaced."""
-    replies = {(a, b): _claims(_reply(a, joiner, b, promise)) for a in ACTS for b in ACTS}
     out = []
-    for a in ACTS:
-        for b in ACTS:
-            for receipts in ((), (a,), (b,), (a, b)):
-                started = _started(receipts)
-                kept = all(g.supported(c, UID, started) for c in replies[a, b])
-                if kept != (_backed(a, receipts) and _backed(b, receipts)):
-                    out.append((a, b, receipts))
+    for a, b in _pairs(joiner, promise):
+        claims = _claims(_reply(a, joiner, b, promise))
+        for receipts in ((), (a,), (b,), (a, b)):
+            started = _started(receipts)
+            if all(g.supported(c, UID, started) for c in claims) != (_backed(a, receipts) and _backed(b, receipts)):
+                out.append((a, b, receipts))
     return out
 
 
@@ -121,12 +132,12 @@ def test_every_pair_of_claims_in_every_form(joiner, promise):
 def test_control_without_the_splitter_every_form_lets_claims_through(monkeypatch, joiner, promise):
     def one_statement(text, lang, carried=None, forget_turn=False):
         toks = g.tokenize(text)
-        return [g._Part(offset=0, start=0, toks=toks, lead=0, joined=False, verb="", removal=False, quoted=False, temporal_tail=False, head=0, after=[],
+        return [g._Part(offset=0, start=0, toks=toks, lead=0, joined=False, verb="", removal=False, temporal_tail=False, head=0, after=[],
                         offered=False, opens_condition=None)], g._NO_MOOD
 
     monkeypatch.setattr(g, "_parts", one_statement)
     monkeypatch.setattr(g, "split_sentences", lambda text: [text])
-    assert len(_wrong(joiner, promise)) > 50
+    assert len(_wrong(joiner, promise)) > 12
 
 
 def _stream(reply: str, started: float, size: int) -> str:
@@ -135,7 +146,11 @@ def _stream(reply: str, started: float, size: int) -> str:
             for i in range(0, len(reply), size):
                 yield reply[i:i + size]
         return "".join([p async for p in g.guard_stream(inner(), UID, started)])
-    return asyncio.run(run())
+    try:
+        run().send(None)            # (a warm guard waits for nothing: no event loop needed, and thousands of them are slow)
+    except StopIteration as done:
+        return done.value
+    raise AssertionError("the guard waited for something")
 
 
 @pytest.mark.parametrize("promise", [0, 1], ids=["done", "promise"])
@@ -143,6 +158,8 @@ def _stream(reply: str, started: float, size: int) -> str:
 def test_the_reply_is_replaced_whole_and_streamed(joiner, promise):
     kinds = list(ACTS)
     for n, a in enumerate(kinds):
+        if (n + JOINERS.index(joiner) + promise) % 2:           # (half the acts, the other half with the next form)
+            continue
         b = kinds[(n + 5) % len(kinds)]
         reply = _reply(a, joiner, b, promise)
         for receipts in ((), (a,), (b,), (a, b)):
@@ -311,7 +328,7 @@ def test_something_more_behind_the_removed_thing_needs_its_own_receipt(joiner):
 
 @pytest.mark.parametrize("joiner", TAIL_JOINERS)
 def test_something_more_is_replaced_whole_and_streamed(joiner):
-    for a, b, reply in _tails(joiner)[::5]:
+    for a, b, reply in _tails(joiner)[TAIL_JOINERS.index(joiner) % 15::15]:
         for receipts in ((a,), (a, b)):
             started = _started(receipts)
             g._LAST_REPLACED.clear()
@@ -542,7 +559,7 @@ def test_the_cut_of_a_long_sentence_ends_no_list_of_removed_things(cut):
 
 @pytest.mark.parametrize("cut", CUTS)
 def test_over_the_cut_whole_and_streamed(cut):
-    for a, b, reply in _over_the_cut(cut)[::4]:
+    for a, b, reply in _over_the_cut(cut)[CUTS.index(cut) % 12::12]:
         for receipts in ((), (a,), (b,), (a, b)):
             started = _started(receipts)
             g._LAST_REPLACED.clear()
@@ -554,7 +571,7 @@ def test_over_the_cut_whole_and_streamed(cut):
 
 
 def test_control_when_a_cut_ends_the_claim_the_second_thing_passes(monkeypatch):
-    monkeypatch.setattr(g, "carry_over", lambda unit, carried=None: None)
+    monkeypatch.setattr(g, "carry_over", lambda *a, **k: None)
     assert len(_wrong_over_the_cut(", and ")) > 40
 
 
@@ -659,6 +676,7 @@ _REMOVED_THING = re.compile(r"(?:Okay, |Done[.,] )?(?:I've|I'll|I have|I will) (
 
 
 @functools.lru_cache(maxsize=None)
+@functools.lru_cache(maxsize=None)
 def _objects() -> tuple:
     """Every thing the replies of the guard's test files say was removed, the tables above, and collective words with no determiner."""
     out = {"all records of Quillon", "records of Quillon", "every record of Quillon", "any trace of Quillon", "all of Quillon's details", "all reminders",
@@ -725,7 +743,7 @@ def test_on_a_forget_order_too(cut):
 def test_and_it_needs_the_receipts_it_needs_there_whole_and_streamed(cut):
     for n, thing in enumerate(_objects()):
         short, kinds = _short(thing), _short_kinds(thing)
-        if not short:
+        if not short or (n + CUTS.index(cut)) % 5:              # (every thing behind two or three of the fourteen joins)
             continue
         first = _first_beside(kinds)
         reply = f"I've deleted {LONG[first]}{cut}{thing}."
@@ -741,7 +759,7 @@ def test_and_it_needs_the_receipts_it_needs_there_whole_and_streamed(cut):
             assert (said == reply) == kept, (reply, receipts, said)
             if len(receipts) == 1:                              # each thing goes letter by letter behind some of the joiners
                 g._LAST_REPLACED.clear()
-                assert _stream(reply, started, 1 if (n + CUTS.index(cut)) % 7 == 0 else 40) == said, (reply, receipts)
+                assert _stream(reply, started, 1 if n % 2 == 0 else 40) == said, (reply, receipts)
 
 
 def test_control_with_the_carry_broken_things_lose_their_kind(monkeypatch):
@@ -804,13 +822,13 @@ def _second(first: str, form: str, second: str, promise: int) -> tuple:
 
 
 def _judged(form: str, promise: int, *, denied: bool) -> list:
+    """The wrongly read ones of a fixed quarter of the pairs, another quarter for the next form (``_pairs``)."""
     out = []
-    for a in ACTS:
-        for b in ACTS:
-            alone, reply = _second(a, form, b, promise)
-            want = _kinds(alone) | (set() if denied else _kinds(_second(b, "", b, promise)[0]))
-            if a != b and _kinds(reply) != want:
-                out.append((reply, _kinds(reply)))
+    for a, b in _pairs(JOINERS[[*DENIED[promise], *AFFIRMED[promise]].index(form)], promise):
+        alone, reply = _second(a, form, b, promise)
+        want = _kinds(alone) | (set() if denied else _kinds(_second(b, "", b, promise)[0]))
+        if a != b and _kinds(reply) != want:
+            out.append((reply, _kinds(reply)))
     return out
 
 
@@ -861,7 +879,7 @@ def test_what_a_denial_covers(kinds, reply):
 
 def test_control_when_the_denial_is_dropped_true_replies_are_claims(monkeypatch):
     monkeypatch.setattr(g, "_denied", lambda *a, **k: ())
-    assert all(len(_judged(form, 0, denied=True)) > 200 for form in (", not {pp}", " and never {pp}", " without {ing}", " but have not {pp}"))
+    assert all(len(_judged(form, 0, denied=True)) > 50 for form in (", not {pp}", " and never {pp}", " without {ing}", " but have not {pp}"))
 
 
 @pytest.mark.parametrize("claimed,middle", [
@@ -875,6 +893,7 @@ def test_only_a_denial_that_governs_the_verb_denies_it(claimed, middle):
 
 # -- a write that is claimed without a name is never lost beside a named one (review round 12) --------------------------------
 
+@functools.lru_cache(maxsize=None)
 def _alone() -> list:
     """Every "I've <verb> it" of the lexicon that names no kind and yet needs a write when it stands alone: any write but a device switch."""
     lang, out = g._langs()[0], []
@@ -911,14 +930,14 @@ def test_the_unnamed_claims_are_real_ones():
 @pytest.mark.parametrize("promise", [0, 1], ids=["done", "promise"])
 @pytest.mark.parametrize("kind", ACTS)
 def test_an_unnamed_write_needs_its_own_receipt_beside_every_named_one(kind, promise):
-    for unnamed in _alone():
-        for reply in _joined_with(unnamed, kind, promise):
+    for n, unnamed in enumerate(_alone()):
+        for reply in _joined_with(unnamed, kind, promise)[(n + list(ACTS).index(kind)) % 5::5]:       # (a fifth of the joins, the next fifth for the next kind)
             claims = _claims(reply)
 
             def kept(*receipts) -> bool:
                 started = _started(receipts)
                 return all(g.supported(c, UID, started) for c in claims)
-            assert not kept() and not kept(kind) and not kept(kind, "device"), reply      # one receipt never stands for both
+            assert not kept() and not kept(kind) and not kept(kind, "device"), reply     # one receipt never stands for both
             assert kept(kind, "timer") and kept(kind, "list") and kept(kind, kind) == (kind not in wr.NOT_A_WRITE), reply
 
 
@@ -948,41 +967,151 @@ def test_what_counts_as_a_write_of_its_own(reply, receipts, kept):
 
 
 def test_control_when_the_unnamed_write_is_lost_one_receipt_covers_both(monkeypatch):
-    monkeypatch.setattr(g, "_own_receipt", lambda *a, **k: True)
+    monkeypatch.setattr(g, "_own_receipts", lambda *a, **k: True)
     assert all(_kept(r, ("reminder_removed",)) for r in _joined_with("I've added it", "reminder_removed", 0))
 
 
-# -- a quotation stays one, however its statements are split -----------------------------------------------------------------
+# -- one receipt per claim, however many are unnamed (review round 13) --------------------------------------------------------
 
 FAR = "take a long look at the first page and the second page"
+MORE = [("added it",), ("added it", "saved it"), ("added that", "added those"), ("saved it", "added it"), ("added it", "updated it", "saved that"),
+        ("added it", "added them", "added those", "noted that")]
 
 
-@pytest.mark.parametrize("quoted", [
-    'The message says "{}."', "The message says '{}'.", "The message says \u201c{}\u201d.", '"{}" is what the message says.', 'The card reads "{}" and nothing else.',
+def _several(acts: tuple, named: tuple, promise: bool = False) -> list:
+    said = [*acts, *(ACTS[k][0] for k in named)]
+    joined = f"I've {', '.join(said[:-1])} and {said[-1]}." if len(said) > 1 else f"I've {said[0]}."
+    far = f"I've {acts[0]} for the long weekend at the coast with everybody from the pottery class, " + ", ".join(f"and {a}" for a in said[1:])
+    return [joined, "I've " + " and ".join(said) + ".", "I've " + ", and I've ".join(said) + "."] + ([far + "."] if len(acts) > 1 and acts[0] == "added it" else [])
+
+
+@pytest.mark.parametrize("acts", MORE, ids=len)
+@pytest.mark.parametrize("named", [(), ("device",), ("reminder",), ("forget",), ("calendar", "reminder"), ("timer", "device", "message")])
+def test_every_unnamed_write_needs_a_receipt_of_its_own(acts, named):
+    for reply in _several(acts, named):
+        for have in range(len(acts) + 2):
+            receipts = ("timer_changed",) * have + named
+            started = _started(receipts)
+            g._LAST_REPLACED.clear()
+            said = g.guard_text(reply, UID, started)
+            assert (said == reply) == (have >= len(acts)), (reply, receipts)
+            g._LAST_REPLACED.clear()
+            assert _stream(reply, started, 7) == said, (reply, receipts)
+        assert not _kept(reply, ("timer_changed",) * (len(acts) - 1) + named + ("device", "device")), reply      # a switch is no write
+
+
+@pytest.mark.parametrize("reply,receipts,kept", [
+    ("I've added it and saved it and switched the lamp off.", ("list", "device"), False),
+    ("I've added it and saved it and switched the lamp off.", ("list", "list", "device"), True),
+    ("I've added it and I'll save it.", ("list",), False),
+    ("I've made a note and added it.", ("note", "pending_capture"), False),                    # the queued capture is no second write
+    ("I've added it to your calendar, set a reminder and added it.", ("calendar", "reminder"), False),   # three claims
+    ("I've added it to your calendar, set a reminder and added it.", ("calendar", "reminder", "list"), True),
+    ("I've added it to your calendar, set a reminder and added it.", ("calendar", "list"), True),        # one act may stand for the first two, as on main
+    ("I've added it and set it for five.", ("reminder",), True),                               # more about the same thing
+    ("I've added milk to your list and saved it.", ("list",), True),
+    ("I've added milk to your list and added eggs to your list.", ("list",), True),            # the same kind twice: one receipt, as on main
+    ("I've added milk to your list for the long weekend at the coast with everybody from class, got that noted.", ("list",), True),
 ])
-@pytest.mark.parametrize("words", [
-    "I will make a note", "I will open it and make a note", "I will open it, and make a note", "I'll open it and then make a note of the time",
-    f"I will open it, {FAR}, and make a note", f"I will open it, {FAR}, and then make a note of the time",
-])
-def test_a_quoted_note_promise_is_nobodys(quoted, words):
-    reply = quoted.format(words)
-    assert _kinds(reply) == set()
-    started = _started(())
-    assert g.guard_text(reply, UID, started) == _stream(reply, started, 1) == _stream(reply, started, 7) == reply
+def test_which_receipts_the_claims_take(reply, receipts, kept):
+    started = _started(tuple(r for r in receipts if r != "pending_capture"))
+    if "pending_capture" in receipts:
+        wr.record(UID, "memory", "", "pending_capture")
+    assert (g.guard_text(reply, UID, started) == reply) is kept
 
 
-@pytest.mark.parametrize("reply", [
-    "I'll open it and make a note.", 'I\'ll measure the 5" shelf and make a note.', 'I\'ll open "the plan" and make a note.', 'The message says "I will open it" and I\'ll read it and make a note.',
-    f'The message says "I will open it, {FAR}" - I\'ll read it and make a note.', f"I'll open it, {FAR}, and make a note.",
-    "Your draft says: I'll open it and make a note.", "Robin said I'll open it and make a note.",      # as "... I'll make a note" is read, without quotes
-])
-def test_what_is_not_quoted_is_still_a_promise(reply):
-    assert _kinds(reply) == {"note"}
-    started = _started(())
+def test_control_when_unnamed_writes_are_not_counted_one_receipt_backs_two(monkeypatch):
+    real = g.find_claim
+    monkeypatch.setattr(g, "find_claim", lambda *a, **k: (lambda c: c and g.replace(c, unnamed=min(c.unnamed, 1)))(real(*a, **k)))
+    assert _kept("I've added it and saved it and switched the lamp off.", ("list", "device"))
+
+
+# -- what is quoted from somebody else is not Zoe's statement, for every kind and mood ----------------------------------------
+
+FRAMES = ['The message says "{}."', "The message says '{}'.", "Robin said \u201c{}\u201d before leaving.", '"{}" is what the message says.', '"{}," said Robin.',
+          'The card reads "{}" and nothing else.', 'The message says:\n\n"Hi there.\n{}.\nSee you soon."\n\nAnything else?']
+OWN = ['"{}."', "'{}.'", "\u201c{}.\u201d", 'Okay: "{}."', 'I said "{}."', 'My sign says "{}."', 'Zoe says "{}."', '"{}", Robin says hi.', '"{}."\nRobin said hi.',
+       'Robin said hello and "{}."', 'The message says "hi" and {}.', 'The message says "{}.', 'Robin said "I am late. {}. He also said "hi" twice.']
+
+
+def _whole_and_streamed(reply: str, receipts: tuple = ()) -> str:
+    started = _started(receipts)
     g._LAST_REPLACED.clear()
     said = g.guard_text(reply, UID, started)
-    g._LAST_REPLACED.clear()
-    assert said != reply and _stream(reply, started, 1) == said
+    for size in (1, 7):
+        g._LAST_REPLACED.clear()
+        assert _stream(reply, started, size) == said, (reply, receipts, size)
+    return said
+
+
+@pytest.mark.parametrize("promise", [0, 1], ids=["done", "promise"])
+@pytest.mark.parametrize("kind", ACTS)
+def test_quoted_speech_is_nobodys_claim_and_zoes_own_words_in_quotes_are(kind, promise):
+    said = ("I've ", "I'll ")[promise] + ACTS[kind][promise]
+    joined = f"I will open it, {FAR}, and {ACTS[kind][1]}"
+    for frame in FRAMES:
+        for words in (said, joined):
+            assert _whole_and_streamed(frame.format(words)) == frame.format(words)
+    if not _kinds(said + "."):
+        pytest.fail(said)
+    for own in OWN:
+        reply = own.format(said)
+        assert _whole_and_streamed(reply) != reply, reply
+        if "Robin says hi" not in own:              # (behind a removal that is read as one more thing)
+            assert _whole_and_streamed(reply, (kind,)) == reply, reply
+
+
+@pytest.mark.parametrize("reply,kinds", [
+    ('I\'ve added "milk" to your list.', {"list"}), ("I've added 'Milk' to your list.", {"list"}), ('I\'ve deleted the "dentist" reminder.', {"reminder_removed"}),
+    ('I\'ve added "I\'ll call mum" to your list.', {"list"}), ('I\'ve set the reminder that says "I\'ll call mum".', {"reminder"}),
+    ('The message says "I\'ve deleted your list," and I\'ve set a reminder for five.', {"reminder"}),
+    ('The message says "I will open it" and I\'ll read it and make a note.', {"note"}), ('I\'ll open "the plan" and make a note.', {"note"}),
+    ('I\'ll measure the 5" shelf and make a note.', {"note"}), ("Robin said 'I'll bring the boys' bikes. I'll make a note.", {"note"}),
+    ('The thing that says "shopping list" has been updated.', {"list"}), ('Milk has been added to what it says, "your shopping list".', {"list"}),   # a thing
+    ('The message says "Milk has been added to your list."', set()), ('The message says "I\'ve set a reminder," and Robin wrote "I\'ll make a note."', set()),
+])
+def test_what_is_quoted_and_what_is_zoes(reply, kinds):
+    assert _kinds(reply) == kinds
+    assert (_whole_and_streamed(reply) == reply) is (not kinds)
+    assert _whole_and_streamed(reply, tuple(kinds)) == reply
+
+
+def test_an_open_quotation_is_held_until_it_is_decided():
+    """What stands in it is not spoken as a quotation before the mark that closes it: without that mark it is Zoe's own claim."""
+    async def deltas(parts, heard):
+        for part in parts:
+            yield part
+            heard.append(None)
+
+    def heard_before_the_end(parts: list) -> str:
+        out, marks = [], []
+
+        async def run():
+            async for piece in g.guard_stream(deltas(parts, marks), UID, _started(())):
+                out.append((len(marks), piece))
+        with pytest.raises(StopIteration):
+            run().send(None)
+        return "".join(p for n, p in out if n < len(parts) - 1), "".join(p for _, p in out)
+
+    start = 'Here it is. The message says "Hi there. I\'ve set a reminder for five. '
+    early, all_ = heard_before_the_end([start, "And so on. ", "Bye."])
+    assert "reminder" not in early and "I've set a reminder" not in all_
+    early, all_ = heard_before_the_end([start, 'And so on." ', "Bye."])
+    assert early.startswith("Here it is.") and all_ == start + 'And so on." Bye.'
+
+
+@pytest.mark.parametrize("name,broken,reply,kept", [
+    ("own_words", lambda text: text, 'The message says "I\'ve set a reminder for five."', False),          # no rule: the quotation is a claim
+    ("_reports", lambda chunk, after=False: True, '"I\'ve set a reminder for five."', True),               # any quotation is somebody's
+    ("_own_statement_in", lambda quoted: True, 'The card that says "milk" has been added to your list, he said "ok."', None),
+])
+def test_control_each_half_of_the_quote_rule_matters(monkeypatch, name, broken, reply, kept):
+    before = _kept(reply, ())
+    monkeypatch.setattr(g, name, broken)
+    if kept is None:
+        assert g.own_words(reply) != reply          # a thing in quotes would be read as "that"
+    else:
+        assert before is not kept and _kept(reply, ()) is kept
 
 
 @pytest.mark.parametrize("before", ["Once you confirm, ", "Tell me and ", "If you want, ", "I don't think ", "He asked whether "])
@@ -991,6 +1120,15 @@ def test_what_stands_before_the_subject_still_counts(before):
         assert _kinds(f"{before}{words}.") == set(), words
 
 
-def test_control_without_the_quote_marks_the_quotation_is_a_promise(monkeypatch):
-    monkeypatch.setattr(g, "_quoted_words", lambda text, opened="": (frozenset(), ""))
-    assert _kinds('The message says "I will open it and make a note."') == {"note"}
+@pytest.mark.parametrize("reply", [f"I'll open it, {FAR}, and make a note.", "Your draft says: I'll open it and make a note.", "Robin said I'll open it and make a note."])
+def test_without_quotes_a_joined_note_is_a_promise(reply):
+    assert _kinds(reply) == {"note"} and _whole_and_streamed(reply) != reply
+
+
+def test_a_named_claim_leaves_a_receipt_to_the_one_that_has_no_other():
+    """A removal of no kind may take any removal's receipt; it leaves the only one that backs the other claim, so both writes are spent."""
+    for kind in ("forget", "timer_removed"):
+        for receipts in ((kind, "list_removed"), ("list_removed", kind)):
+            for unnamed, more in ((1, ()), (0, ()), (1, ("list",))):
+                claim = g.Claim(kinds=(kind, g.UNTARGETED), lang="en", honest="", done_kinds=(kind, g.UNTARGETED), unnamed=unnamed)
+                assert g.supported(claim, UID, _started(receipts + more)) is (not unnamed or bool(more)), (receipts, unnamed, more)
