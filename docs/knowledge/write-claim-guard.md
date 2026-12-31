@@ -248,6 +248,11 @@ removed.
   AFTER the verb describes what was written and cancels nothing ("..., not Y", "... can't eat nuts"); every blocker inside the
   note's own words is content too ("a note THAT you want tea": `content_openers`). A hedge or condition after the verb still cancels.
   A participle with no subject passes over a standalone contrast only ("Added milk to your list, not bread", not "Saved notes can't be shared").
+* **What a note says is no store it was written to** (`_own_words`). "I've made a note that you can't attend the meeting" needs a note
+  receipt, not a calendar one, whatever the mood of the content. The content begins where `_content_from` says, the one boundary that
+  negation and deferral use too: a "that" / "saying" / "to say" with a clause behind it, after the note noun or straight after the verb
+  ("noted that ..."). A new claim behind it still counts ("... and deleted the reminder", "... and a reminder for five"). Not told apart:
+  a store at the very end ("a note that you're out to your calendar") is read as part of the note.
 * **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not

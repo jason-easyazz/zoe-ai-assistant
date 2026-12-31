@@ -721,7 +721,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
                 kinds = _removal_kinds(toks, i, lang, breaks=local, forget_turn=forget_turn, beside=beside, names=ctx.names,
                                     titles=frozenset(k - offset for k in ctx.titles)) if removal \
                     else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
-                    else _named_kinds(padded, lang, tok)
+                    else _named_kinds(_own_words(toks, i, local, lang), lang, tok)
                 if not kinds:
                     if any(_has_phrase(padded, o) for o in lang.other_targets):
                         continue
@@ -779,7 +779,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
             continue
         kinds = _removal_kinds(toks, i, lang, breaks=local, passive=not active, forget_turn=forget_turn, beside=beside, names=ctx.names,
                                     titles=frozenset(k - offset for k in ctx.titles)) if removal \
-            else (verb_kind,) if own else _named_kinds(padded, lang, tok)
+            else (verb_kind,) if own else _named_kinds(_own_words(toks, i, local, lang), lang, tok)
         # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
         implied = bool(progressive and implied_kind and cued)
         if not pre and not part.joined and not _completion_ellipsis(toks[i + 1:], bool(set(kinds) - {UNTARGETED}) or implied, lang):
@@ -897,11 +897,38 @@ def _inside_a_thing(toks: list, i: int, k: int, lang: "_Lang") -> bool:
 
 
 def _content_from(toks: list, i: int, lang: "_Lang") -> int:
-    """Where the words OF the note begin: the "that" straight after a note noun behind the verb at ``toks[i]``, when a clause follows
-    ("a note THAT you want tea" - not the relative "a note that could help"). Past the end when there is none."""
-    nouns = {p.split()[-1] for kind in lang.content_kinds for p in lang.targets.get(kind, ())}
-    return next((k for k in range(i + 2, len(toks) - 1) if toks[k] in lang.content_openers and toks[k - 1] in nouns
-                 and toks[k + 1] not in lang.auxiliaries and toks[k + 1] not in lang.blockers), len(toks))
+    """Where the words OF the note begin, for the verb at ``toks[i]``: the "that" (or "saying", "to say") straight after a note noun behind it, when a
+    clause follows ("a note THAT you want tea" - not the relative "a note that could help"); or one further on, or straight behind the verb,
+    when only a clause can follow ("a note for Robin THAT you ...", "noted THAT the ..."). Past the end when there is none. THE one
+    boundary: what cancels a claim (``_blocked_at``), what it writes to (``_own_words``) and what defers it (``_deferred``) all use it."""
+    nouns = {p.split()[-1] for t in (lang.targets, lang.removal_only_targets or {}) for kind in lang.content_kinds for p in t.get(kind, ())}
+    openers = lang.content_openers | lang.quoting.get("verbs", frozenset())
+    opens = lang.determining | lang.subjects | lang.second_person | lang.relative_subjects
+
+    def clause(k: int) -> bool:                                 # "THE meeting is ...", "ROBIN CAN'T ...", "ROBIN AND SAM AREN'T ..."; not "that recipe"
+        after = k + 1 + 2 * (toks[k + 1:k + 2] != [] and toks[k + 1] in lang.coordinators)
+        return toks[k] in opens or (after < len(toks) and toks[after] in lang.auxiliaries | lang.negations)
+    for k in range(i + 1, len(toks) - 1):
+        if toks[k] in lang.coordinators:
+            break
+        if toks[k] in openers and ((k > i + 1 and toks[k - 1] in nouns and toks[k + 1] not in lang.auxiliaries and toks[k + 1] not in lang.blockers) or (
+                clause(k + 1) and (set(toks[i + 1:k]) & nouns or all(lang.is_modifier(t, by_suffix=True) or t in lang.attaching for t in toks[i + 1:k])))):
+            return k
+    return len(toks)
+
+
+def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang") -> str:
+    """The statement without what its note SAYS (``_content_from``): "a note that you can't attend THE MEETING" writes no meeting. Something new
+    joined behind it is named again ("a note that you like tea AND A REMINDER for five", "along WITH A REMINDER"), and so is what a further
+    act names that ``_parts`` did not split off ("Made a note that you like tea and DELETED the reminder")."""
+    def new(k: int) -> bool:
+        if not (toks[k - 1] in lang.coordinators | {"with"} or k in breaks):
+            return False
+        act = next((m for m in range(k, len(toks)) if not lang.is_modifier(toks[m], by_suffix=True)), k)
+        return (toks[k] in lang.indefinites and _store_run(toks, k + 1, toks[i], lang) > k + 1) or (toks[k - 1] != "with" and toks[act] in lang.verbs)
+    start = _content_from(toks, i, lang)
+    end = next((k for k in range(start + 2, len(toks)) if new(k)), len(toks))
+    return " " + " ".join(toks[:start] + toks[end:]) + " "
 
 
 def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:

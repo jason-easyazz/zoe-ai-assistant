@@ -1326,3 +1326,63 @@ def test_control_without_the_rule_a_true_reply_needs_a_second_receipt(monkeypatc
     assert _kinds(reply) == kinds
     monkeypatch.setattr(g, name, broken)
     assert _kinds(reply) > kinds
+
+
+# what a note SAYS is no store it was written to: every opener x every word that names a kind x affirmed and denied
+SAYS = {"I've made a note that": "note", "I've saved a note for Robin that": "note", "Made a note that": "note", "A note has been made that": "note",
+        "I've added to your notes that": "note", "I've made a note saying": "note", "I've made a note to say": "note", "I'm making a note that": "note",
+        "I'll make a note that": "note", "I've saved a memory that": "memory", "I've saved to memory that": "memory", "I'll remember that": "memory",
+        "I'll add to your notes that": "note", "I've saved the fact that": "",
+        "I've noted that": "", "I've saved that": ""}         # (those with none name no store: an acknowledgement, as "I've noted that you like tea" was)
+CONTENT = ["you have {}", "the {} is ready", "you can't find {}", "you don't need a {}", "you won't need the {}", "your {} was never changed", "Robin can't find the {}"]
+KIND_WORDS = sorted({p for table in (EN.targets, EN.removal_only_targets) for phrases in table.values() for p in phrases})
+BEHIND = [("reminder_removed", " and deleted the reminder"), ("timer", ", and I've set a timer for five"), ("reminder", " and a reminder for five"), ("reminder", " along with a reminder for five"),
+          ("timer_removed", " and the alarm was cancelled"), ("list", " and added milk to your list"), ("forget", " and forgotten everything about Quillon")]
+PROMISED = [("timer", ", and I've set a timer for five"), ("reminder_removed", ", and I'll delete the reminder"), ("list", ", and I'll add milk to your list")]
+
+
+@pytest.mark.parametrize("opener", SAYS)
+def test_what_a_note_says_names_no_store(opener):
+    needs = {SAYS[opener]} - {""}
+    for n, (word, content) in enumerate((w, c) for w in KIND_WORDS for c in CONTENT):
+        reply = f"{opener} {content.format(word)}."
+        assert _kinds(reply) == needs, reply
+        if n % 60 == 0:
+            _needs(reply, needs)
+
+
+@pytest.mark.parametrize("opener", SAYS)
+def test_a_claim_behind_what_a_note_says_needs_its_receipt(opener):
+    for n, (content, (kind, behind)) in enumerate((c, b) for c in CONTENT for b in (PROMISED if opener.startswith("I'll") else BEHIND)):
+        if opener in ("Made a note that", "I'm making a note that") and kind == "forget":
+            continue                                        # (names no store; not read there before either)
+        reply = f"{opener} {content.format('meeting')}{behind}."
+        own = {SAYS[opener]} - {""}
+        if opener.startswith(("I've", "I'll")):
+            assert _kinds(reply) == own | {kind}, reply
+            if n % 12 == 0:
+                _needs(reply, own | {kind})
+        else:                                               # (the act may be read as another kind there; never as none)
+            assert _kinds(reply) > own and _whole_and_streamed(reply, tuple(own)) != reply, reply
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("note", "I've made a note that you can't attend the meeting."), ("note", "I've made a note that you don't need a reminder."),
+    ("note", "I've made a note that you won't need the shopping list."), ("note reminder", "I've made a note that you can't attend the meeting, and I've set a reminder."),
+    ("note reminder_removed", "I've made a note that you like tea and deleted the reminder."), ("note calendar", "I've added a note to your calendar that you're out."),
+    ("note calendar", "I've made a note that you have a meeting, and added it to your calendar."), ("", "I've noted that Robin and Sam can't attend the meeting."),
+    ("calendar", "I've added that meeting to your calendar."), ("list", "I've saved that recipe to your list."), ("list", "I've added those that you wanted to your list."),
+    ("list", "I've added the thing you said to your list."), ("timer", "I've set the alarm that you wanted."),
+])
+def test_where_what_a_note_says_begins(kinds, reply):
+    needs = set(kinds.split())
+    if needs:
+        _needs(reply, needs)
+    assert _kinds(reply) == needs and _whole_and_streamed(reply, tuple(needs)) == reply
+
+
+def test_control_when_what_a_note_says_is_read_a_true_reply_needs_a_second_receipt(monkeypatch):
+    reply = "I've made a note that you can't attend the meeting."
+    assert _kinds(reply) == {"note"}
+    monkeypatch.setattr(g, "_own_words", lambda toks, *_: " " + " ".join(toks) + " ")
+    assert _kinds(reply) == {"note", "calendar"}
