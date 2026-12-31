@@ -898,21 +898,23 @@ def _inside_a_thing(toks: list, i: int, k: int, lang: "_Lang") -> bool:
 
 def _content_from(toks: list, i: int, lang: "_Lang") -> int:
     """Where the words OF the note begin, for the verb at ``toks[i]``: the "that" (or "saying", "to say") straight after a note noun behind it, when a
-    clause follows ("a note THAT you want tea" - not the relative "a note that could help"); or one further on, or straight behind the verb,
-    when only a clause can follow ("a note for Robin THAT you ...", "noted THAT the ..."). Past the end when there is none. THE one
-    boundary: what cancels a claim (``_blocked_at``), what it writes to (``_own_words``) and what defers it (``_deferred``) all use it."""
+    clause follows ("a note THAT you want tea" - not the relative "a note that could help"); or one further on, or straight behind a verb
+    of keeping in mind, when only a clause can follow ("a note for Robin THAT you ...", "noted THAT the ..." - not "added THAT the kids want").
+    Past the end when there is none. THE one boundary: what cancels a claim (``_blocked_at``), what it writes to (``_own_words``) and what
+    defers it (``_deferred``) all use it."""
     nouns = {p.split()[-1] for t in (lang.targets, lang.removal_only_targets or {}) for kind in lang.content_kinds for p in t.get(kind, ())}
     openers = lang.content_openers | lang.quoting.get("verbs", frozenset())
     opens = lang.determining | lang.subjects | lang.second_person | lang.relative_subjects
+    things = nouns | {p.split()[-1] for ps in lang.targets.values() for p in ps}
 
-    def clause(k: int) -> bool:                                 # "THE meeting is ...", "ROBIN CAN'T ...", "ROBIN AND SAM AREN'T ..."; not "that recipe"
+    def clause(k: int) -> bool:                                 # "THE meeting is ...", "ROBIN AND SAM CAN'T ..."; not "that recipe", "that note, NOT yet"
         after = k + 1 + 2 * (toks[k + 1:k + 2] != [] and toks[k + 1] in lang.coordinators)
-        return toks[k] in opens or (after < len(toks) and toks[after] in lang.auxiliaries | lang.negations)
+        return toks[k] in opens or (toks[k] not in things and after < len(toks) and toks[after] in (lang.auxiliaries | lang.negations) - lang.contrast_words)
     for k in range(i + 1, len(toks) - 1):
         if toks[k] in lang.coordinators:
             break
         if toks[k] in openers and ((k > i + 1 and toks[k - 1] in nouns and toks[k + 1] not in lang.auxiliaries and toks[k + 1] not in lang.blockers) or (
-                clause(k + 1) and (set(toks[i + 1:k]) & nouns or all(lang.is_modifier(t, by_suffix=True) or t in lang.attaching for t in toks[i + 1:k])))):
+                clause(k + 1) and (set(toks[:k]) & nouns or toks[i] in lang.knowing_verbs and all(lang.is_modifier(t, by_suffix=True) or t in lang.attaching for t in toks[i + 1:k])))):
             return k
     return len(toks)
 

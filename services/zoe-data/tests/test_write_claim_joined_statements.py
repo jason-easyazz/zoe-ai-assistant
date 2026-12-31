@@ -1381,6 +1381,19 @@ def test_where_what_a_note_says_begins(kinds, reply):
     assert _kinds(reply) == needs and _whole_and_streamed(reply, tuple(needs)) == reply
 
 
+@pytest.mark.parametrize("thing,kind", [("note", "note_changed"), ("reminder", "reminder_changed"), ("alarm", "timer_changed")])
+def test_a_not_behind_that_thing_opens_no_words_of_a_note_says(thing, kind):
+    assert g.find_claim(f"I've changed that {thing}, not yet.").in_progress and not g.find_claim(f"I've changed that {thing}.").in_progress
+    assert _kinds(f"I've changed that {thing}, not the other one.") == {kind}
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("note", "I've saved that note and Robin can't come."), ("reminder", "I've added that reminder and Robin can't come."), ("reminder", "I've booked that reminder and Robin can't come."),
+])
+def test_that_thing_is_no_words_of_a_note_says(kinds, reply):
+    _needs(reply, set(kinds.split()))
+
+
 def test_control_when_what_a_note_says_is_read_a_true_reply_needs_a_second_receipt(monkeypatch):
     reply = "I've made a note that you can't attend the meeting."
     assert _kinds(reply) == {"note"}
