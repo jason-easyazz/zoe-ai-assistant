@@ -199,6 +199,7 @@ class _Lang:
     adding_verbs: frozenset = frozenset()     # "added milk" goes on whatever list is spoken of; "SET it aside", "MADE sure" do not
     perfect_auxiliaries: frozenset = frozenset()     # what a joined participle shares ("I HAVEN'T added X and deleted Y"; not "I couldn't find X and deleted Y")
     long_coordinators: tuple = ()             # "as well as"
+    accompanying: frozenset = frozenset()     # "ALONG WITH a reminder" behind what a note says; a bare "with" is part of it ("busy WITH the meeting")
     affirming_negations: tuple = ()           # "NOT ONLY added X but ...": no denial
     # What may stand behind a removed thing and add nothing to it (``_unaccounted``): an ALLOW-list. Anything else there is one more thing.
     attaching: frozenset = frozenset()        # "the reminder FOR five", "the milk FROM your list": opens a phrase OF the thing
@@ -378,7 +379,7 @@ def _langs() -> tuple:
             describing=words("describing"),
             joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
             act_suffixes=tuple(phrases("act_suffixes")),
-            adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
+            adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), accompanying=frozenset(phrases("accompanying")), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
             home_request_tail=words("home_request_tail"),
             compound_other_targets=phrases("compound_other_targets"),
             concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
@@ -930,7 +931,8 @@ def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang") -> str:
     joined behind it is named again ("a note that you like tea AND A REMINDER for five", "along WITH A REMINDER"), and so is what a further
     act names that ``_parts`` did not split off ("Made a note that you like tea and DELETED the reminder")."""
     def new(k: int) -> bool:
-        if not (toks[k - 1] in lang.coordinators or k in breaks):
+        beside = " ".join(toks[k - 2:k]) in lang.accompanying
+        if not (beside or toks[k - 1] in lang.coordinators or k in breaks):
             return False
         act = next((m for m in range(k, len(toks)) if not lang.is_modifier(toks[m], by_suffix=True)), k)
         return toks[act] in lang.verbs or (_names_a_store(toks, k, toks[i], lang) and not _own_statement(toks[k:], lang))
@@ -1268,7 +1270,7 @@ def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
         return known, False
     if any(_has_phrase(padded, b) for k in lang.forget_turn_only_targets for b in (lang.removal_only_targets or {}).get(k, ())):
         return ("forget" if _truth(forget_turn) else ""), False          # "a few details" are Zoe's only on a forget order
-    if all(t in lang.determining | lang.adverbs | lang.hold_words or lang.is_modifier(t, by_suffix=True) for t in head) and not (head and _all_that(part, len(head) - 1, lang)):
+    if all(t in (lang.determining - lang.universals) | lang.adverbs | lang.hold_words or lang.is_modifier(t, by_suffix=True) for t in head) and not (head and _all_that(part, len(head) - 1, lang)):
         return None, False
     return BARE, False
 
