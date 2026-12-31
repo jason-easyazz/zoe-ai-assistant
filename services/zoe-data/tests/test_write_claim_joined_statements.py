@@ -1426,7 +1426,7 @@ def test_your_reminder_behind_what_a_note_says(determiner):
 
 @pytest.mark.parametrize("kinds,reply", [
     ("note reminder", "I've made a note that you like tea and your quick reminder for five."),
-    ("note", "I've made a note that you like tea and the smell of the meeting room."), ("forget", "I've deleted everything about Quillon."),
+    ("note", "I've made a note that you like tea and the smell of meeting rooms."), ("forget", "I've deleted everything about Quillon."),
     ("message", "Texted her."), ("calendar", "Scheduled two visits."),
 ])
 def test_what_determines_a_thing_and_what_does_not_beside_a_note_says(kinds, reply):
