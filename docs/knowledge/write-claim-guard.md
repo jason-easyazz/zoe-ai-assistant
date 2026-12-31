@@ -263,7 +263,8 @@ removed.
   talk ("I've wiped the table") and is `removed` on a forget order. EVERY conjunct needs its own receipt. An "and" inside
   an item's own description (`describing`: about, with, for, from, of, on, regarding) stays in it (`_description`): "the note about tea and the weather",
   "the meeting with <name> and <name>" are ONE thing. The next thing begins where a part names its own kind with a determiner ("... about tea
-  and the shopping list", "... with <name> and my 3pm reminder"), its own container, or goes on from a time with something else ("for five and the
+  and the shopping list", "... with <name> and my 3pm reminder", "... and this alarm"; `_Lang.determining` is THE set of determiners, `singling` adds the
+  counting words for a noun already known to name a kind), its own container, or goes on from a time with something else ("for five and the
   milk"). "Everything about <name>" is no item: "... and the milk" is a second thing there, and so it is behind a comma or "along with". Beside a store claim a bare thing is a list item,
   so the other's receipt cannot vouch for it (a name beside a forget is part of the forget). The forget order is the only thing the
   classifier takes from the person's words; the container is read from the reply. No verb skips a conjunct. "Forgotten" names the
@@ -302,7 +303,8 @@ removed.
   `_quotations`): a quotation with a subject and a claim word of its own, with who said it beside it (lexicon `quoting`: "The message SAYS",
   "..." is what Robin WROTE) reads as "that". A thing in quotes ('added "milk" to your list'), quotes around Zoe's own words and "I said" /
   "my sign says" change nothing. A saying verb with no speaker of its own keeps the one the sentence had (`_reports`, `before`): "I've added X
-  AND SAID / TOLD YOU / WROTE '...'" is Zoe speaking, and what she says she said opens a statement of its own (`_breaks`). A quotation that never closes is none: `guard_stream` holds what could claim in it until it closes or the turn ends.
+  AND SAID / TOLD YOU / WROTE '...'" is Zoe speaking, and what she says she said opens a statement of its own (`_breaks`). A lead-in ("on the card", "at five") never hides
+  who is named behind it ("On the card IT says"), and "And" alone is nobody. A quotation that never closes is none: `guard_stream` holds what could claim in it until it closes or the turn ends.
 * **A statement split off keeps what stood before its subject**: a condition is read from the unit's own text (`_note_offered`).
 * **A denied second act is no claim.** A predicate that is given the subject in front keeps its denial (`_denied`): a word of `negations`, or a
   phrase of `joined_denials` ("without deleting ...", "rather than ...", "but no longer ..."), with only adverbs up to the verb, so "I've added X,
@@ -322,6 +324,10 @@ removed.
   promise the person has to act for first ("tell me the day and I'll add it": `request_verbs`). "Added milk", naming no store, takes
   the one of its neighbour: any store from one that claims nothing ("I've opened your list and added milk"), only the list from one that does.
   `tests/test_write_claim_joined_statements.py` holds the cross product of claim kinds and joins.
+* **A joined predicate that says it was not done is read with the words that say so.** A denied passive is a statement of its own
+  (`_passive_denied`: "and the reminder was not / wasn't / will never be deleted"), and so is a wish, a try or a plan (`_only_meant`: the
+  `blockers` that are no denial, or an infinitive behind a present verb: "and want to / plan to set a timer"). Neither adds a claim nor cancels the
+  one in front. "Managed to set" and "went on to set" say it was done. Tests take every entry of these lists, so a new word is covered by itself.
 * **One evidence table** (`write_receipts.BACKED_BY`): claim kind -> the receipt kinds that back it, read by every lookup. Each kind
   stands on itself; calendar / reminder and note / memory are one act under two names. "I've removed everything I had noted about
   <name>" stands on a `forget` only. A removal that names no target after a forget order ("forget what I said about the milk" -> "I've removed it") is

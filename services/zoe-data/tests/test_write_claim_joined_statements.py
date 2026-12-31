@@ -1193,7 +1193,7 @@ def test_control_without_the_description_or_with_all_of_it(monkeypatch):
         m.setattr(g, "_description", lambda part, lang: (0, []))
         assert _kinds(kept) == {"forget", "list_removed"}
     with monkeypatch.context() as m:
-        m.setattr(g, "_opens_thing", lambda *_a, **_k: False)
+        m.setattr(g, "_singled_out", lambda *_: False)
         assert _kinds(two) == {"forget"}
     assert (_kinds(kept), _kinds(two)) == ({"forget"}, {"forget", "list_removed"})
 
@@ -1230,3 +1230,99 @@ def test_control_when_the_speaker_is_lost_at_the_and(monkeypatch):
     assert not _kept(reply, ("list",))
     monkeypatch.setattr(g, "_last_chunk", lambda text: (real(text)[0], "Robin"))
     assert _kept(reply, ("list",))
+
+
+# the joined and tail paths, with EVERY entry of the lists the rest of the guard reads: a list that grows is covered here by itself
+EN = g._langs()[0]
+NAMED = [("reminder_removed", "reminder"), ("timer_removed", "alarm"), ("calendar_removed", "meeting"), ("list_removed", "shopping list"),
+         ("journal_removed", "journal entry"), ("timer_removed", "pasta timer")]
+INTENTS = sorted({*EN.blockers} - EN.negations - EN.conditionals - {*EN.promise_blockers} - {w for p in EN.temporal_clause_starts for w in p} - {"once", "when", "before", "after", "until"})
+MEANT = [("timer", "set a timer for five"), ("reminder", "set a reminder for five"), ("calendar", "put the class on your calendar")]
+SPOKEN_NO = sorted(n for n in EN.negations if any(n.startswith(a) for a in EN.auxiliaries))     # "wasn't": it holds its auxiliary
+FRONTS = [("list", "I've added milk to your list"), ("list", "I'll add milk to your list"), ("list", "Milk has been added to your list"), ("forget", "I've deleted the note")]
+
+
+def _denied_passives() -> list:
+    out = [f"{n}{more}" for n in SPOKEN_NO for more in ("", " be", " been", " get")]
+    out += [f"{aux} {n}{more}" for n in sorted(EN.negations - {*SPOKEN_NO}) for aux, more in (("was", ""), ("is", ""), ("will", " be"), ("has", " been"))]
+    return out + [f"was {' '.join(p)}" for p in EN.joined_denials]
+
+
+def _sampled(n: int, reply: str, needs: set) -> None:
+    """Its kinds; and one in 12 against every subset of the receipts, whole and streamed."""
+    assert _kinds(reply) == needs, reply
+    if n % 12 == 0:
+        _needs(reply, needs)
+
+
+@pytest.mark.parametrize("word", sorted(EN.singling))
+def test_every_determiner_opens_a_thing_of_its_own_behind_a_description(word):
+    for n, (kind, noun) in enumerate(NAMED):
+        for m, form in enumerate(("I've deleted {}.", "I'll delete {}.")):
+            _sampled(n * 7 + m, form.format(f"the note about tea and {word} {noun}"), {"forget", kind})
+
+
+@pytest.mark.parametrize("word", INTENTS + ["plan", "hope", "intend", "aim", "prefer", "would like", "will try", "could"])
+def test_every_word_of_intent_before_a_joined_act_leaves_it_undone(word):
+    replies = [f"{front}{cut} {lead}{word} to {act}." for front in ("I've added milk to your list", "I'll add milk to your list", "I'm adding milk to your list")
+               for cut, lead in ((" and", ""), (", and", ""), (" and", "still ")) for _kind, act in MEANT]
+    replies += [f"{front} and {word} to delete the reminder." for front in ("I've added milk to your list", "I'll add milk to your list")]
+    for n, reply in enumerate(replies):
+        _sampled(n, reply, {"list"})
+
+
+@pytest.mark.parametrize("denied", _denied_passives())
+def test_every_denied_passive_is_a_statement_of_its_own(denied):
+    for n, (_kind, noun) in enumerate(NAMED):
+        for m, (kind, front) in enumerate(FRONTS):
+            _sampled(n * len(FRONTS) + m, f"{front} and the {noun} {denied} deleted.", {kind})
+
+
+@pytest.mark.parametrize("lead", sorted((EN.attaching | EN.object_ends | EN.detail_openers) - EN.quoting["verbs"]))
+def test_who_speaks_behind_a_lead_in_is_kept(lead):
+    quoted, speakers = '"I\'ve set a reminder for five."', ["it", "Robin", *sorted(EN.relative_subjects)]
+    speakers += [f"{d} card" for d in sorted(EN.determining - EN.quoting["own"]) if not EN.is_modifier(d)]
+    for n, who in enumerate(speakers):
+        reply = f"{lead.capitalize()} the back {who} says {quoted}"
+        assert _kinds(reply) == set(), reply
+        if n % 12 == 0:
+            assert _whole_and_streamed(reply) == reply
+            if lead not in EN.blockers:
+                joined = f"I've added milk to your list and {reply[0].lower()}{reply[1:]}"
+                assert _whole_and_streamed(joined, ("list",)) == joined and _whole_and_streamed(joined) != joined, reply
+    for own in ("I said", "my card says") if lead not in EN.blockers else ():         # ("AFTER ...": a condition, no claim)
+        assert _whole_and_streamed(f"{lead.capitalize()} the back {own} {quoted}") != f"{lead.capitalize()} the back {own} {quoted}"
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("forget timer_removed", "I have deleted the note about tea and this alarm."), ("forget reminder_removed", "I've deleted the note about tea and those two reminders."),
+    ("", 'On the card it says "I have set a reminder for five."'), ("list", 'I\'ve added milk to your list and on the card it says "I have set a reminder for five."'),
+    ("list", "I've added milk to your list and the reminder was not deleted."), ("list", "I've added milk to your list and want to set a timer."),
+    ("list", "I've added milk to your list and need to set a timer."), ("list", "I've added milk to your list and want to add eggs."),
+    ("list", "I've added milk and bread to your list."), ("", "I've added Tamsin and Marlo to your contacts."),
+    ("list timer", "I've added milk to your list and managed to set a timer."), ("list timer", "I've added milk to your list and went on to set a timer."),
+    ("list timer", "I've added milk to your list and will set a timer."), ("list timer", "I've added milk to your list and need to go but set a timer."),
+    ("list reminder_removed", "I've added milk to your list and want to set a timer and have deleted the reminder."),
+    ("forget reminder_removed", "I've deleted the note and the reminder without deleting the list."), ("list forget reminder_removed", "I've added milk to your list and deleted the note and the reminder not set for five."),
+    ("list reminder", 'I\'ve added milk to your list. And said "I\'ve set a reminder for five."'), ("reminder", 'And then said "I\'ve set a reminder for five."'),
+])
+def test_what_the_lists_decide_whole_and_streamed(kinds, reply):
+    needs = set(kinds.split())
+    assert _kinds(reply) == needs
+    for receipts in _receipt_subsets(needs):
+        assert (_whole_and_streamed(reply, receipts) == reply) is (needs <= set(receipts)), (reply, receipts)
+
+
+def test_a_thing_and_what_it_is_for_is_no_word_of_intent():
+    reply = "I've added milk to your list and deleted the note and reminders to set an alarm."
+    assert _kinds(reply) > {"list", "forget"} and _whole_and_streamed(reply, ("list", "forget")) != reply
+
+
+@pytest.mark.parametrize("name,broken,reply,kinds", [
+    ("_passive_denied", lambda *_: False, "I've added milk to your list and the reminder was not deleted.", {"list"}),
+    ("_only_meant", lambda *_: False, "I've added milk to your list and want to set a timer.", {"list"}),
+])
+def test_control_without_the_rule_a_true_reply_needs_a_second_receipt(monkeypatch, name, broken, reply, kinds):
+    assert _kinds(reply) == kinds
+    monkeypatch.setattr(g, name, broken)
+    assert _kinds(reply) > kinds

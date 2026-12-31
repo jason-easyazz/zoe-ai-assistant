@@ -53,7 +53,7 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
@@ -249,6 +249,16 @@ class _Lang:
     containers: frozenset = frozenset()       # "... FROM the draft": something else's content, not Zoe's memory
     honest_pending: str = ""                  # a completed save claimed while its capture is only queued: true whatever the capture then does
     honest_recap: dict = None                 # receipt kind -> the line for an unbacked claim about an EARLIER turn
+
+    @cached_property
+    def determining(self) -> frozenset:
+        """THE words that stand in front of a named thing ("the", "his", "all", "this"): the one set every reader of a thing uses."""
+        return self.determiners | self.universals | self.owners | self.pointers
+
+    @cached_property
+    def singling(self) -> frozenset:
+        """... and those that do so only in front of a noun that is already known to name a kind ("some alarms", "three alarms", "the last alarm")."""
+        return self.determining | self.ellipsis_objects | self.counts | self.time_openers
 
     def is_modifier(self, tok: str, *, by_suffix: bool = False) -> bool:
         if tok in self.adverbs or tok in self.modifiers:
@@ -961,7 +971,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             break                                          # a new statement, or a contrast ("not the other one")
         kind, contained = _conjunct_kind(part, toks[i], lang, forget_turn)
         determined = part[0] in lang.determiners
-        if item and not contained and not (kind not in (BARE, None, "") and any(_opens_thing(part, k, lang) for k in range(len(part)))):
+        if item and not contained and not (kind not in (BARE, None, "") and _singled_out(part, lang)):
             more = n + 1 < len(parts) and parts[n + 1] and straight[n + 1]
             if straight[n] and (listing or not commas[n]) and _same_sort(item, part, lang):
                 listing = False
@@ -1047,7 +1057,15 @@ def _from_its_thing(part: list, lang: "_Lang") -> list:
 
 
 def _opens_thing(toks: list, k: int, lang: "_Lang") -> bool:
-    return toks[k] in lang.determiners | lang.universals | lang.owners or (toks[k].endswith("'s") and toks[k] not in lang.clause_starts)
+    """A thing of its own opens at ``toks[k]``. A pointer ("this", "that") does so only right before a store's noun ("that alarm", not "that you made")."""
+    if toks[k] in lang.pointers:
+        return _store_run(toks, k + 1, "", lang) > k + 1
+    return toks[k] in lang.determining or (toks[k].endswith("'s") and toks[k] not in lang.clause_starts)
+
+
+def _singled_out(part: list, lang: "_Lang") -> bool:
+    """``part``, which names a kind, does so with a determiner ("this alarm", "Robin's list", "three reminders"), not in passing ("tea and reminders")."""
+    return any(t in lang.singling or _opens_thing(part, k, lang) for k, t in enumerate(part))
 
 
 def _store_run(toks: list, k: int, verb: str, lang: "_Lang") -> int:
@@ -1892,7 +1910,10 @@ def _another_act(toks: list, k: int, read: int, mood: _Mood, lang: "_Lang", name
     if not spec or not mood.verb or mood.verb not in toks[read:k] or k + 1 >= len(toks) or toks[k + 1] in lang.attaching | {"~"} \
             or set(toks[:toks.index(mood.verb, read)]) & {*lang.blockers, *lang.promise_blockers} - {"will", "going", "gonna", "let"}:
         return False
-    if not spec[3] and toks[k + 1] not in lang.determiners | lang.universals | lang.pointers | lang.owners:
+    since = next((m + 1 for m in range(k - 1, read, -1) if toks[m] in lang.coordinators), None)
+    if since is not None and _only_meant(toks, since, k, mood.mode, lang):
+        return False                                            # "I'm adding milk and WANT TO set a timer"
+    if not spec[3] and toks[k + 1] not in lang.determining:
         return False                                            # "the milk ADDED yesterday"
     if before in lang.coordinators:
         return k > 1 and toks[k - 2] == min(lang.modifiers)     # a folded "as well as"
@@ -1939,7 +1960,7 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
     """Do the words at ``toks[k:end]`` (up to the next "and" / comma) open a statement of their own? ``before``: the statement it
     would go on from when ``left`` is empty; ``names``: the capitalised words. None = no; ``(k, None)`` = yes,
     with a subject of its own; ``(first word to read, the subject it goes on with)`` = yes, with only a predicate."""
-    j, things = k, lang.determiners | lang.universals | lang.pointers
+    j, things = k, lang.determining
     while j < end and (lang.is_modifier(toks[j], by_suffix=True) or toks[j] in lang.coordinators) and not _subject_at(toks, j, lang) \
             and not _all_that(toks, j, lang):
         j += 1
@@ -1955,15 +1976,19 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
     if left and any(x in lang.auxiliaries or ((x in lang.verbs or x in (lang.promise_verbs or {})) and not (m and left[m - 1] in lang.determiners))      # not "the NOTE"
                     or _subject_at(left, m, lang) for m, x in enumerate(left)):               # else ``left`` is only a list: "the milk and the eggs were added"
         for m in range(j + 1, end):
-            if toks[m] in lang.verbs and _passive_aux(toks[j:m], lang) and not set(toks[j:m]) & (
+            if toks[m] in lang.verbs and (_passive_aux(toks[j:m], lang) or _passive_denied(toks[j:m + 1], lang)) and not set(toks[j:m]) & (
                     lang.content_openers | lang.subjects | lang.second_person):
-                return k, None                                  # "... and the reminder was deleted"
+                return k, None                                  # "... and the reminder was deleted", "... was NOT deleted"
             if mood.mode == "passive" and t in lang.determiners and _speaks(toks[m], "done", lang) and (m + 1 == end or toks[m + 1] in lang.object_ends | lang.containers):
                 return m, tuple(toks[j:m]) + mood.lead[len(mood.subject):]      # "... was added and the reminder deleted"
         if j + 1 < end - 1 and toks[j + 1] in lang.verbs and toks[j + 2] in things and (j in names or (t,) in lang.temporal_clause_starts):
             return k, None                                      # "... and Robin deleted the reminder": somebody else's act
     if not mood.mode or _contained(left or before, mood, lang, lambda: _removes(t, lang) and _truth(forget_turn)):
         return None
+    to = next((m for m in range(j + 1, min(end - 1, j + 3)) if toks[m] == "to" and toks[m + 1] not in lang.determining and (
+        toks[m - 1] in lang.blockers or toks[m + 1] in lang.verbs or toks[m + 1] in (lang.promise_verbs or {}))), None)         # not "bread TO YOUR list"
+    if to is not None and mood.subject and not set(toks[j:to]) & lang.determining and _only_meant(toks, k, to + 1, mood.mode, lang):
+        return k, (mood.lead if mood.mode == "doing" else mood.subject)      # "... and WANT TO set a timer": read with the words that say it is not done
     noted = (lang.note_promise or {}).get("phrases", ()) if mood.mode == "promise" else ()
     while j + 1 < end and not _at(toks, j, noted) and t in (lang.openers | lang.promise_fillers) - lang.pointers and not _speaks(t, mood.mode, lang):
         j += 1                                                  # "... and GOT rid of", "... and WENT ahead and"
@@ -1975,13 +2000,44 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
         return None if _is_thing(toks, j, left, lang) else (k, mood.lead)
     m = next((m for m in range(j + 1, min(end - 1, j + 3)) if (_speaks(toks[m], mood.mode, lang) or _at(toks, m, noted)) and (
         toks[m + 1] in things or _denied(toks, k, m, lang, broken=True))), None)         # "... and NOT ADDED kite string to ..."
+    if m is not None and mood.subject and _only_meant(toks, k, m, mood.mode, lang):
+        return k, mood.subject                                  # "... and MAYBE set a timer"
     if m is not None and not set(toks[j:m]) & (lang.determiners | set(lang.verbs) | set(lang.promise_verbs or {})) and j not in names:
         return m, mood.lead                                     # "... and afterwards deleted the reminder" (not "eggs added yesterday")
     if t in lang.object_ends | lang.detail_openers:             # "... and for good measure deleted ...", "... and at the same time ..."
         m = next((m for m in range(j + 1, end - 1) if _speaks(toks[m], mood.mode, lang) or _at(toks, m, noted)), None)
+        if m is not None and mood.subject and _only_meant(toks, k, m, mood.mode, lang):
+            return k, mood.subject
         if m is not None and toks[m + 1] not in (lang.object_ends - lang.pointers) | lang.when_words and (toks[m + 1] in things or not set(toks[j:m]) & lang.determiners):
             return m, mood.lead
     return None
+
+
+def _only_meant(toks: list, k: int, m: int, mode: str, lang: "_Lang") -> bool:
+    """The words ``toks[k:m]`` before a claim verb say that it is wished, tried or due and not done: a blocker that is no denial (those stay with
+    the verb, ``_denied``), or an infinitive behind a present verb ("plan TO set"). A promise's own words ("going to") leave a promise one."""
+    words, own = set(toks[k:m]), set(lang.promise_blockers) if mode == "promise" else set()
+    if words & ({*lang.blockers} - lang.negations - own):
+        return True
+    if any(_store_run(toks, n, "", lang) > n for n in range(k, m)):
+        return False                                            # "... and REMINDERS to set the alarm": a thing, and what it is for
+    done = toks[m - 2].endswith("ed") or toks[m - 2] in lang.attaching              # "MANAGED to set", "went ON to set": that it was done
+    return m - 1 > k and toks[m - 1] == "to" and not done and not words & (own | lang.negations)       # ("NOT TO mention" says nothing is due)
+
+
+def _passive_denied(words: list, lang: "_Lang") -> bool:
+    """``words``, up to a claim verb, are a subject and a DENIED passive ("the reminder was not / wasn't / will never be / is no longer deleted").
+    An auxiliary must say so: "the reminder not set for five" and "the reminder without deleting ..." are things."""
+    k, said, spoken = len(words) - 1, False, False
+    while k > 0:
+        n = next((len(p) for p in lang.joined_denials if tuple(words[max(0, k - len(p)):k]) == p), 0)
+        t = words[k - 1]
+        if not n and not (t in lang.negations | lang.auxiliaries | lang.promise_fillers or lang.is_modifier(t, by_suffix=True)):
+            break
+        said = said or bool(n) or t in lang.negations
+        spoken = spoken or any(t == a or (t in lang.negations and t.startswith(a)) for a in lang.auxiliaries)
+        k -= n or 1
+    return k > 0 and said and spoken
 
 
 def _is_thing(toks: list, j: int, left: list, lang: "_Lang") -> bool:
@@ -2501,10 +2557,10 @@ def _reports(chunk: str, *, before: str = "", after: bool = False) -> bool:
         if verbs & (set(toks) if not after else {*toks[:1], *toks[-1:]}):
             at = next(k for k, t in enumerate(toks) if t in verbs)
             who = _speaker(toks if after else toks[:at], lang)
-            opens = lang.determiners | lang.relative_subjects | {t for w in chunk.split() if w[0].isupper() for t in tokenize(w)}
-            named = any(k and t in opens and who[k - 1] not in lang.attaching | lang.determiners for k, t in enumerate(who))      # "at the end of it THE CARD says", "at five ROBIN wrote"
+            opens = lang.determining | lang.relative_subjects | {t for w in chunk.split() if w[0].isupper() for t in tokenize(w)}
+            named = any(k and t in opens and who[k - 1] not in lang.attaching | lang.determiners | lang.universals for k, t in enumerate(who))      # "on the card IT says", "at five ROBIN wrote"
             if not after and not named and (not who or who[0] in lang.object_ends | lang.attaching | lang.detail_openers):
-                who = tokenize(before)
+                toks, who = toks + tokenize(before), [t for t in tokenize(before) if t not in lang.coordinators | lang.openers]
             return bool(who) and not (set(toks) | set(who)) & own
     return False
 
