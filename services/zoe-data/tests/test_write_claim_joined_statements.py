@@ -1394,6 +1394,11 @@ def test_that_thing_is_no_words_of_a_note_says(kinds, reply):
     _needs(reply, set(kinds.split()))
 
 
+@pytest.mark.parametrize("reply", ["I've saved that recipe, not yet.", "I've booked that you asked for when I can."])
+def test_a_deferral_behind_that_is_not_what_a_note_says(reply):
+    assert g.find_claim(reply).in_progress
+
+
 def test_control_when_what_a_note_says_is_read_a_true_reply_needs_a_second_receipt(monkeypatch):
     reply = "I've made a note that you can't attend the meeting."
     assert _kinds(reply) == {"note"}
