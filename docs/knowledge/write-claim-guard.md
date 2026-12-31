@@ -260,8 +260,11 @@ removed.
   came out of ("... on your calendar" -> that store, "... from the draft" -> none); "song" / "scene" standing alone -> that kind; then
   Zoe's memory. A quantifier or noun of knowing tied to a topic, or a clause of knowing ("all the information about <name>", "all I
   know", "what I was told"), is a `forget` on any turn. A bare thing ("the milk", "<name>") or a pronoun claims nothing in ordinary
-  talk ("I've wiped the table") and is `removed` on a forget order. EVERY conjunct needs its own receipt, and "about ..." belongs to
-  its own conjunct only: "the reminder about the ferns and the milk" is two things. Beside a store claim a bare thing is a list item,
+  talk ("I've wiped the table") and is `removed` on a forget order. EVERY conjunct needs its own receipt. An "and" inside
+  an item's own description (`describing`: about, with, for, from, of, on, regarding) stays in it (`_description`): "the note about tea and the weather",
+  "the meeting with <name> and <name>" are ONE thing. The next thing begins where a part names its own kind with a determiner ("... about tea
+  and the shopping list", "... with <name> and my 3pm reminder"), its own container, or goes on from a time with something else ("for five and the
+  milk"). "Everything about <name>" is no item: "... and the milk" is a second thing there, and so it is behind a comma or "along with". Beside a store claim a bare thing is a list item,
   so the other's receipt cannot vouch for it (a name beside a forget is part of the forget). The forget order is the only thing the
   classifier takes from the person's words; the container is read from the reply. No verb skips a conjunct. "Forgotten" names the
   store (`forget`) only of its own first object and of a part that names none; a thing joined to it is read as after "removed", so
@@ -298,7 +301,8 @@ removed.
 * **What somebody else is quoted as saying is not Zoe's statement**, for every kind and mood. One rule, before a word is read (`own_words`,
   `_quotations`): a quotation with a subject and a claim word of its own, with who said it beside it (lexicon `quoting`: "The message SAYS",
   "..." is what Robin WROTE) reads as "that". A thing in quotes ('added "milk" to your list'), quotes around Zoe's own words and "I said" /
-  "my sign says" change nothing. A quotation that never closes is none: `guard_stream` holds what could claim in it until it closes or the turn ends.
+  "my sign says" change nothing. A saying verb with no speaker of its own keeps the one the sentence had (`_reports`, `before`): "I've added X
+  AND SAID / TOLD YOU / WROTE '...'" is Zoe speaking, and what she says she said opens a statement of its own (`_breaks`). A quotation that never closes is none: `guard_stream` holds what could claim in it until it closes or the turn ends.
 * **A statement split off keeps what stood before its subject**: a condition is read from the unit's own text (`_note_offered`).
 * **A denied second act is no claim.** A predicate that is given the subject in front keeps its denial (`_denied`): a word of `negations`, or a
   phrase of `joined_denials` ("without deleting ...", "rather than ...", "but no longer ..."), with only adverbs up to the verb, so "I've added X,
@@ -333,8 +337,9 @@ removed.
   that does those answers in its own words, which this guard does not read, and records no receipt. A new brain tool that removes
   something MUST record its `*_removed` receipt.
 * **Not covered.** A pronoun with no forget order ("I've removed it") is spoken; so is "I've removed the second step"
-  with no routine named. Fails closed: one reminder about two things ("the reminder about the ferns and the milk") needs a list removal
-  too. False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
+  with no routine named. A passive with a long subject (10 words or more: "The reminder about
+  the ferns and the lawn and the shed has been deleted") is not read at all, as before. By rule, "the reminder about the ferns and the milk"
+  is one reminder, so a list removal meant by "the milk" is not checked there. False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
   an acknowledgement, not a claim. A contrast inside a passive SUBJECT ("The milk, not the bread, has been added") still cancels.
 
 ## Open (see `open-problems.md`, "False write claims")

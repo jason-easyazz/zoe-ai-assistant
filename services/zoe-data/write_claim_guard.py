@@ -211,6 +211,7 @@ class _Lang:
     store_names: frozenset = frozenset()      # "from your LIST": a store things are kept in, not a thing
     indefinites: frozenset = frozenset()      # "A reminder": something new
     relative_subjects: frozenset = frozenset()        # "everything ROBIN and THEY were told"
+    describing: frozenset = frozenset()       # "the note ABOUT ...", "the meeting WITH ...": what follows says which one it is
     joined_denials: tuple = ()                # "... WITHOUT deleting", "but NO LONGER ...": a denial, beside the ``negations``
     plural_pointers: frozenset = frozenset()  # "THOSE meetings": the word behind one, in the plural, is a noun
     owners: frozenset = frozenset()           # "HER notes": opens a thing, like a determiner
@@ -358,6 +359,7 @@ def _langs() -> tuple:
             attaching=words("attaching"), harmless_endings=words("harmless_endings"), exceptions=words("exceptions"), store_tails=words("store_tails"),
             time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), indefinites=words("indefinites"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
             quoting={k: frozenset(tokenize(" ".join(v))) for k, v in (lex.get("quoting") or {}).items()},
+            describing=words("describing"),
             joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
             act_suffixes=tuple(phrases("act_suffixes")),
             adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
@@ -822,8 +824,14 @@ def _joined_note(ctx: _Unit, part: "_Part") -> bool:
 
 
 def _breaks(text: str) -> frozenset:
-    """The word indexes that stand straight after a comma, semicolon, colon or dash."""
+    """The word indexes that stand straight after a comma, semicolon, colon or dash, or open what Zoe says she said ('... and told you "I've')."""
     out, i = set(), 0
+    for m in re.finditer("(?<!\\w)[\"\u201c'\u2018](?=\\w)", text):
+        toks = tokenize(_last_chunk(text[:m.start()])[0])
+        for lang in _langs():
+            at = next((k for k, t in enumerate(toks) if t in lang.quoting.get("verbs", ())), None)
+            if at is not None and not set(_speaker(toks[:at], lang)) - lang.subjects:
+                out.add(len(tokenize(text[:m.start()])))
     for part in re.split(r"[,;:\u2014\u2013]|(?<=\s)-{1,2}(?=\s)", text)[:-1]:
         i += len(tokenize(part))
         out.add(i)
@@ -899,9 +907,11 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
     """THE classifier of a removal: the RECEIPT kinds the removal verb at ``toks[i]`` claims, () when it claims none of Zoe's. Every
     removal judgement calls this one and none reads the object itself. The object (or passive subject) is split on "and" / commas;
     each conjunct is read by its OWN head noun (``_conjunct_kind``) and every kind needs its own receipt. ``breaks``: the indexes in
-    ``toks`` that follow a comma. ``forget_turn`` (the person ordered a forget) is the ONLY thing read from the person's words. "About
-    ..." belongs to its own conjunct only: "the reminder about the ferns and the milk" is two things. A conjunct that names no store ("the milk") takes the store of the container behind it ("... and
-    the eggs from your list"); beside a conjunct of another kind it is a list item, the only bare thing the brain can remove, so the
+    ``toks`` that follow a comma. ``forget_turn`` (the person ordered a forget) is the ONLY thing read from the person's words. An "and"
+    inside an item's own description stays in it: "the note about tea and the weather", "the meeting with Robin and Sam" are one thing
+    (``_description``); what names a store of its own opens the next one ("... about tea and the shopping list"). A conjunct that names
+    no store ("the milk") takes the store of the container behind it ("... and the eggs from your list"); beside a conjunct of another
+    kind it is a list item, the only bare thing the brain can remove, so the
     other's receipt cannot vouch for it. When no conjunct claims anything of Zoe's, a bare one claims nothing either, unless a forget
     was ordered. No verb skips a conjunct. "Forgotten" only names the store of what it takes itself and of what names none
     (``own``: "I've forgotten that reminder"); a thing joined to it is read as after "removed" ("everything about Quillon and
@@ -918,12 +928,14 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             end = next((m for m in range(k, len(toks)) if m not in titles), len(toks))
             if not (set(toks[k:end]) & lang.universals and _has_topic(toks[k:end], lang)):
                 region = [(t, m) for t, m in region if not k <= m < end]
-    parts, joins = [[]], [""]
+    parts, joins, commas = [[]], [""], [False]
     for t, k in region:
         if t in lang.coordinators or (k in breaks and parts[-1]):
             if parts[-1]:
                 parts.append([])
                 joins.append("")
+                commas.append(False)
+            commas[-1] = commas[-1] or k in breaks
             joins[-1] = "and" if t in lang.coordinators else (joins[-1] or ",")
             if t in lang.coordinators:
                 continue
@@ -933,10 +945,14 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             parts[n] = _from_its_thing(part, lang)
             joins[n] = "and" if len(parts[n]) < len(part) else ","      # some word joined it, whichever
     whole = [_things_in(part, toks[i], lang, names) if part else [part] for part in parts]        # "the reminder ALONG WITH everything about ..."
+    straight = [n and joins[n] == "and" and not m for n, things in enumerate(whole) for m in range(len(things))]      # the "and" itself, not "along with"
+    commas = [c for c, things in zip(commas, whole) for _ in things]
     joins = [j if not m else "and" for j, things in zip(joins, whole) for m in range(len(things))]
     parts = [thing for things in whole for thing in things]
     copulas = lang.passive_state | lang.passive_past | lang.passive_done
     read = []                                              # [(kind, named by its container, determined)]
+    item: list = []                                        # the last thing read, when a description closes it ("the note about tea")
+    listing = False                                        # "about tea, COFFEE and the weather"
     for n, part in enumerate(parts):
         if not part:
             continue
@@ -945,6 +961,18 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             break                                          # a new statement, or a contrast ("not the other one")
         kind, contained = _conjunct_kind(part, toks[i], lang, forget_turn)
         determined = part[0] in lang.determiners
+        if item and not contained and not (kind not in (BARE, None, "") and any(_opens_thing(part, k, lang) for k in range(len(part)))):
+            more = n + 1 < len(parts) and parts[n + 1] and straight[n + 1]
+            if straight[n] and (listing or not commas[n]) and _same_sort(item, part, lang):
+                listing = False
+                continue                                   # "... about tea AND THE WEATHER", "with Robin AND SAM": still what it is about
+            if joins[n] == "," and more and len(part) < 4 and not _opens_thing(part, 0, lang) and _same_sort(item, part, lang):
+                listing = True
+                continue
+        first, told = _description(part, lang) if kind not in (BARE, None, "") and not contained else (0, [])
+        if told and set(part[:first]) & lang.universals and _conjunct_kind(part[:first], toks[i], lang, forget_turn)[0] in (BARE, None, ""):
+            told = []                                      # "everything about X": no item, but all there is of X
+        item, listing = told, False
         if n and kind in (BARE, None):
             listed = joins[n] == "and" or (determined and "and" in joins[n + 1:])
             if not listed or all(lang.is_modifier(t, by_suffix=True) or t in lang.when_words for t in part):
@@ -973,6 +1001,22 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
         if kind and kind not in out:
             out.append(kind)
     return tuple(out)
+
+
+def _description(part: list, lang: "_Lang") -> tuple:
+    """``(where the description of the removed ITEM ``part`` begins, its last words)``: what it is about, with, for ... ("the note about TEA").
+    No words when nothing describes it, or when they name the store it came out of ("the meeting from YOUR CALENDAR")."""
+    at = [k for k, t in enumerate(part) if k and t in lang.describing]
+    if not at or (part[at[-1]] in lang.containers and _named_kinds(" " + " ".join(part[at[-1] + 1:]) + " ", lang)):
+        return 0, []
+    return at[0], part[at[-1] + 1:]
+
+
+def _same_sort(told: list, more: list, lang: "_Lang") -> bool:
+    """``more`` can go on with the description ``told``: a time only with a time ("for five AND SIX", not "for five AND THE MILK")."""
+    def when(words: list) -> bool:
+        return all(_is_time(words, k, lang) or t in lang.determiners for k, t in enumerate(words))
+    return bool(told) and when(told) == when(more)
 
 
 def _things_in(part: list, verb: str, lang: "_Lang", names: frozenset) -> list:
@@ -1908,8 +1952,8 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
         return k, None                                          # "... and consider it forgotten"
     if mood.mode and (t in lang.auxiliaries or (t in lang.negations and t not in lang.contrast_words | lang.negated_objects)):
         return k, mood.subject                                  # "... and will also delete", "... and haven't deleted"
-    if left and any(x in lang.auxiliaries or x in lang.verbs or x in (lang.promise_verbs or {}) or _subject_at(left, m, lang)
-                    for m, x in enumerate(left)):               # else ``left`` is only a list: "the milk and the eggs were added"
+    if left and any(x in lang.auxiliaries or ((x in lang.verbs or x in (lang.promise_verbs or {})) and not (m and left[m - 1] in lang.determiners))      # not "the NOTE"
+                    or _subject_at(left, m, lang) for m, x in enumerate(left)):               # else ``left`` is only a list: "the milk and the eggs were added"
         for m in range(j + 1, end):
             if toks[m] in lang.verbs and _passive_aux(toks[j:m], lang) and not set(toks[j:m]) & (
                     lang.content_openers | lang.subjects | lang.second_person):
@@ -2447,23 +2491,37 @@ def _own_statement_in(quoted: str) -> bool:
         or any(t in lang.verbs and k and _passive_aux(toks[max(0, k - 4):k], lang) for k, t in enumerate(toks)) for lang in _langs())
 
 
-def _reports(chunk: str, *, after: bool = False) -> bool:
-    """The words beside a quotation say who else says it: "The message SAYS", "... is what Robin WROTE". Not "I said", "my note says", "Zoe says"."""
+def _reports(chunk: str, *, before: str = "", after: bool = False) -> bool:
+    """The words beside a quotation say who else says it: "The message SAYS", "... is what Robin WROTE". Not "I said", "my note says", "Zoe says".
+    A saying verb with no subject in its own words goes on with the one the sentence had (``before``): "I've added milk AND SAID ..." is Zoe."""
     toks = tokenize(chunk)
     for lang in _langs():
         verbs, own = lang.quoting.get("verbs", frozenset()), lang.quoting.get("own", frozenset())
+        own = own | lang.subjects | {p.split()[0] for p in lang.promise_subjects}
         if verbs & (set(toks) if not after else {*toks[:1], *toks[-1:]}):
-            return not set(toks) & (own | lang.subjects | {p.split()[0] for p in lang.promise_subjects})
+            at = next(k for k, t in enumerate(toks) if t in verbs)
+            who = _speaker(toks if after else toks[:at], lang)
+            opens = lang.determiners | lang.relative_subjects | {t for w in chunk.split() if w[0].isupper() for t in tokenize(w)}
+            named = any(k and t in opens and who[k - 1] not in lang.attaching | lang.determiners for k, t in enumerate(who))      # "at the end of it THE CARD says", "at five ROBIN wrote"
+            if not after and not named and (not who or who[0] in lang.object_ends | lang.attaching | lang.detail_openers):
+                who = tokenize(before)
+            return bool(who) and not (set(toks) | set(who)) & own
     return False
 
 
-def _last_chunk(text: str) -> str:
-    """The words straight before a quotation, back to a break or an "and"."""
-    out = _CHUNK_RE.split(text.rstrip().rstrip(",:"))[-1]
+def _speaker(toks: list, lang: "_Lang") -> list:
+    """The words beside a saying verb that can name who says it ("ROBIN has just said"); [] = the one the sentence already had."""
+    return [t for t in toks if t not in lang.quoting.get("verbs", frozenset()) | lang.auxiliaries and not lang.is_modifier(t, by_suffix=True)]
+
+
+def _last_chunk(text: str) -> tuple:
+    """``(the words straight before a quotation, back to a break or an "and"; the words of its sentence in front of them)``."""
+    text = text.rstrip().rstrip(",:")
     joins = frozenset().union(*(lang.coordinators for lang in _langs()))
-    words = out.split()
+    words = _CHUNK_RE.split(text)[-1].split()
     at = max((k for k, w in enumerate(words) if w.lower() in joins), default=-1)
-    return " ".join(words[at + 1:])
+    chunk, sentence = words[at + 1:], re.split(r"[.!?;\u2026\n]", text)[-1].split()
+    return " ".join(chunk), " ".join(sentence[:len(sentence) - len(chunk)])
 
 
 def _quotations(text: str, final: bool) -> tuple:
@@ -2502,7 +2560,8 @@ def _quotations(text: str, final: bool) -> tuple:
         at = end + 1
         if not _own_statement_in(text[a + 1:end]):
             continue
-        framed = _reports(_last_chunk(text[:a]))
+        chunk, front = _last_chunk(text[:a])
+        framed = _reports(chunk, before=front)
         if not framed and text[end - 1] not in ".!?\u2026":
             tail = text[end + 1:].lstrip(",")
             stop = _CHUNK_RE.search(tail)

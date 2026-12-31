@@ -362,7 +362,8 @@ CONJUNCTS = {
     "I've deleted the reminder about the ferns from my notes.": {"reminder_removed"},
     "I've deleted the reminder about the ferns.": {"reminder_removed"},
     "I've cancelled that reminder.": {"reminder_removed"},
-    "I've removed the reminder about the ferns and the milk.": {"reminder_removed", "list_removed"},
+    "I've removed the reminder about the ferns and the milk.": {"reminder_removed"},      # one reminder about two things
+    "I've removed the reminder and the milk.": {"reminder_removed", "list_removed"},
     "I've removed everything about Quillon and the milk.": {"forget", "list_removed"},
     "I've removed everything about Quillon and Marlo.": {"forget"},
     "I've removed the reminder for Quillon, the milk and the pasta timer.": {"reminder_removed", "list_removed", "timer_removed"},

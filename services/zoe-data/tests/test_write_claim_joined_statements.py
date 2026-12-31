@@ -423,7 +423,7 @@ def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
     ("reminder_removed", "I've deleted the reminder, so you won't hear it again."),
     ("reminder_removed", "I've deleted the reminder, ready for your trip."),
     ("reminder_removed", "I've deleted the old reminder about the car service in March."),
-    ("list_removed reminder_removed", "I've deleted the reminder to buy a present for Robin and Marlo."),
+    ("reminder_removed", "I've deleted the reminder to buy a present for Robin and Marlo."),
     ("reminder_removed", "I've deleted the reminder to give the dog her tablet."),
     ("reminder_removed", "I've deleted the reminder to put the red bin next to the gate."),
     ("calendar_removed", "I've cancelled your booking for five people on Friday."),
@@ -437,7 +437,7 @@ def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
     ("reminder_removed", "I've deleted the reminder - say 'undo' if you want it back."),
     ("list_removed", "I've removed cheese slices, two loaves of bread and a bag of apples from your shopping list."),
     ("list_removed", "I've removed the bag of apples from the shopping list on the kitchen panel."),
-    ("list_removed reminder_removed", "I've deleted the reminder about bringing your swimmers and a towel."),
+    ("reminder_removed", "I've deleted the reminder about bringing your swimmers and a towel."),
     ("calendar_removed", "I've cancelled the haircut in your calendar at 10 on Saturday."),
     ("reminder_removed", "I've cancelled your reminder about the parent teacher night at school."),
     ("reminder_removed", "I've deleted the reminder about swapping the summer tyres."),
@@ -471,7 +471,7 @@ def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
     ("timer_removed", "I've cancelled the alarm as it had already gone off."),
     ("timer_removed", "I've cancelled your timer, which had six minutes to go."),
     ("reminder_removed", "I've deleted the reminder to charge the camera batteries before the trip."),
-    ("list_removed reminder_removed", "I've deleted the reminder about Tamsin's netball game and training."),
+    ("reminder_removed", "I've deleted the reminder about Tamsin's netball game and training."),
     ("forget", "I've deleted your oldest note."),
     ("calendar_removed list_removed", "I've removed the tennis lesson from your calendar and told you what's left."),
     ("reminder_removed", "I've deleted the reminder 'call Tamsin back'."),
@@ -1102,7 +1102,7 @@ def test_an_open_quotation_is_held_until_it_is_decided():
 
 @pytest.mark.parametrize("name,broken,reply,kept", [
     ("own_words", lambda text: text, 'The message says "I\'ve set a reminder for five."', False),          # no rule: the quotation is a claim
-    ("_reports", lambda chunk, after=False: True, '"I\'ve set a reminder for five."', True),               # any quotation is somebody's
+    ("_reports", lambda chunk, **_: True, '"I\'ve set a reminder for five."', True),               # any quotation is somebody's
     ("_own_statement_in", lambda quoted: True, 'The card that says "milk" has been added to your list, he said "ok."', None),
 ])
 def test_control_each_half_of_the_quote_rule_matters(monkeypatch, name, broken, reply, kept):
@@ -1132,3 +1132,101 @@ def test_a_named_claim_leaves_a_receipt_to_the_one_that_has_no_other():
             for unnamed, more in ((1, ()), (0, ()), (1, ("list",))):
                 claim = g.Claim(kinds=(kind, g.UNTARGETED), lang="en", honest="", done_kinds=(kind, g.UNTARGETED), unnamed=unnamed)
                 assert g.supported(claim, UID, _started(receipts + more)) is (not unnamed or bool(more)), (receipts, unnamed, more)
+
+
+# an "and" inside an item's own description stays in it; the next thing with a kind and a determiner of its own is another
+TOLD = [("forget", "the note about tea"), ("calendar_removed", "the meeting with Robin"), ("reminder_removed", "your reminder for Robin"),
+        ("forget", "all your notes regarding tea"), ("calendar_removed", "the meeting on tyres"), ("reminder_removed", "a reminder from Robin")]
+STAYS = ["and the weather", "and Sam", "and my old bike", ", Sam and Alex", ", Sam, and Alex", "and the weather and the garden"]
+OPENS = [("list_removed", "and the shopping list"), ("reminder_removed", "and my 3pm reminder"), ("timer_removed", "and the pasta timer"),
+         ("calendar_removed", "and your meeting with Alex"), ("forget", "and everything about Quillon"), ("list_removed", "and the weather and the shopping list"),
+         ("list_removed", "and the eggs from your list"), ("list_removed", "along with the milk")]
+TOLD_FORMS = ["I've deleted {}.", "I'll delete {}.", "{} have been deleted."]
+SUBJECT = 9         # a longer subject of "... have been deleted" is not read at all (a known limit, whatever it holds)
+
+
+def _receipt_subsets(kinds: set) -> list:
+    """Every set of the removals' receipts, with one that backs none of them."""
+    some = sorted(kinds) + ["device"]
+    return [tuple(k for n, k in enumerate(some) if bits >> n & 1) for bits in range(1 << len(some))]
+
+
+def _needs(reply: str, kinds: set) -> None:
+    assert _kinds(reply) == kinds, reply
+    for receipts in _receipt_subsets(kinds):
+        assert (_whole_and_streamed(reply, receipts) == reply) is (kinds <= set(receipts)), (reply, receipts)
+
+
+@pytest.mark.parametrize("form", TOLD_FORMS)
+@pytest.mark.parametrize("kind,item", TOLD)
+def test_what_an_item_is_about_is_no_second_item(kind, item, form):
+    for more in STAYS:
+        thing = f"{item}{more}" if more[0] == "," else f"{item} {more}"
+        if form[0] != "{" or len(thing.split()) <= SUBJECT:
+            _needs(form.format(thing), {kind})
+
+
+@pytest.mark.parametrize("form", TOLD_FORMS)
+@pytest.mark.parametrize("kind,item", TOLD)
+def test_a_thing_of_its_own_behind_a_description_needs_its_receipt(kind, item, form):
+    for other, more in OPENS:
+        if form[0] != "{" or (" from " not in more and len(f"{item} {more}".split()) <= SUBJECT):      # (there "from your list" is the store of it all)
+            _needs(form.format(f"{item} {more}"), {kind, other})
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("forget", "I've deleted the note about tea and the weather."), ("calendar_removed", "I've cancelled the meeting with Robin and Sam."),
+    ("forget list_removed", "I've deleted the note about tea and the shopping list."),
+    ("calendar_removed reminder_removed", "I've cancelled the meeting with Robin and my 3pm reminder."),
+    ("reminder_removed", "I've cancelled the reminder for five and six."), ("reminder_removed list_removed", "I've cancelled the reminder for five and the milk."),
+    ("reminder_removed list_removed", "I've cancelled the reminder and the milk."), ("forget list_removed", "I've deleted everything about tea and the weather."),
+    ("calendar_removed list_removed", "I've cancelled the meeting from your calendar and the milk."),
+    ("forget reminder_removed", "I've deleted the note about tea and three of your reminders."), ("forget list_removed", "I've deleted the note about tea, and the milk."),
+])
+def test_where_a_description_ends(kinds, reply):
+    _needs(reply, set(kinds.split()))
+
+
+def test_control_without_the_description_or_with_all_of_it(monkeypatch):
+    kept, two = "I've deleted the note about tea and the weather.", "I've deleted the note about tea and the shopping list."
+    with monkeypatch.context() as m:
+        m.setattr(g, "_description", lambda part, lang: (0, []))
+        assert _kinds(kept) == {"forget", "list_removed"}
+    with monkeypatch.context() as m:
+        m.setattr(g, "_opens_thing", lambda *_a, **_k: False)
+        assert _kinds(two) == {"forget"}
+    assert (_kinds(kept), _kinds(two)) == ({"forget"}, {"forget", "list_removed"})
+
+
+# "I've added milk AND SAID ...": the speaker in front of the "and" is still the one who speaks
+SAYING = [" and said", " and told you", " and wrote", " and I said", ", and then said", ", then told Robin", ", said", " and have said", " and for good measure wrote", ". Said"]
+OTHERS = [" and Robin said", ", and the message says", ". Robin rang and said", " and at the end of it the card says", ", and at five Robin wrote", ", and in his message he says"]
+
+
+@pytest.mark.parametrize("promise", [0, 1], ids=["done", "promise"])
+@pytest.mark.parametrize("kind", ACTS)
+def test_zoes_own_words_behind_her_own_subject_are_hers(kind, promise):
+    front, quoted = ("I've added milk to your list", "I'll add milk to your list")[promise], ("I've ", "I'll ")[promise] + ACTS[kind][promise]
+    for said in SAYING:
+        reply = f'{front}{said} "{quoted}."'
+        assert _whole_and_streamed(reply, ("list",)) != reply or kind == "list", reply
+        assert _whole_and_streamed(reply, (kind,)) != reply or kind == "list", reply
+        assert _whole_and_streamed(reply, ("list", kind)) == reply, reply
+    for said in OTHERS:
+        reply = f'{front}{said} "{quoted}."'
+        assert _whole_and_streamed(reply, ("list",)) == reply, reply
+        assert _whole_and_streamed(reply) != reply, reply
+
+
+@pytest.mark.parametrize("front", ["Your sister rang and said", "Robin rang while you were out and said", "I played the message; Robin rang and said", "At five Robin wrote",
+                                   "In the message Robin says", "In his message he says", "I've opened the message from Robin and it says", "Robin called and told you"])
+def test_somebody_elses_words_behind_their_own_subject_are_theirs(front):
+    reply = f'{front} "I\'ve set a reminder for five."'
+    assert _whole_and_streamed(reply) == reply
+
+
+def test_control_when_the_speaker_is_lost_at_the_and(monkeypatch):
+    reply, real = 'I\'ve added milk to your list and said "I\'ve set a reminder for five."', g._last_chunk
+    assert not _kept(reply, ("list",))
+    monkeypatch.setattr(g, "_last_chunk", lambda text: (real(text)[0], "Robin"))
+    assert _kept(reply, ("list",))

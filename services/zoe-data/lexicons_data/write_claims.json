@@ -142,6 +142,7 @@
     "adding_verbs": ["added", "adding", "add"],
     "long_coordinators": ["as well as", "let alone", "not forgetting", "over and above"],
     "attaching": ["about", "concerning", "regarding", "for", "to", "at", "in", "on", "from", "off", "of", "into", "onto", "until", "till", "during", "before", "after", "since", "by", "per", "up", "down", "out", "under", "saying", "telling", "listing", "showing", "called", "named", "titled"],
+    "describing": ["about", "regarding", "concerning", "with", "for", "from", "of", "on"],
     "harmless_endings": ["altogether", "forever", "good", "now", "right", "away", "there", "here", "too", "please", "thanks", "okay", "ok", "ago", "well", "completely", "request", "mistake", "me", "us", "her", "him"],
     "exceptions": ["without", "leaving", "keeping", "instead", "rather", "except", "excluding", "as", "like", "because"],
     "time_openers": ["this", "next", "last", "every", "each", "half", "past", "quarter"],
