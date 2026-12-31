@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import json
 import re
 from pathlib import Path
 
@@ -1344,10 +1345,11 @@ PROMISED = [("timer", ", and I've set a timer for five"), ("reminder_removed", "
 @pytest.mark.parametrize("opener", SAYS)
 def test_what_a_note_says_names_no_store(opener):
     needs = {SAYS[opener]} - {""}
-    for n, (word, content) in enumerate((w, c) for w in KIND_WORDS for c in CONTENT):
+    at = list(SAYS).index(opener)                           # three of the seven contents a word, the next three for the next word and the next opener
+    for n, (word, content) in enumerate((w, CONTENT[(3 * k + at + c) % 7]) for k, w in enumerate(KIND_WORDS) for c in range(3)):
         reply = f"{opener} {content.format(word)}."
         assert _kinds(reply) == needs, reply
-        if n % 60 == 0:
+        if n % 30 == 0:
             _needs(reply, needs)
 
 
@@ -1397,6 +1399,105 @@ def test_that_thing_is_no_words_of_a_note_says(kinds, reply):
 def test_a_deferral_or_a_contrast_behind_that_is_not_what_a_note_says():
     assert g.find_claim("I've booked that you asked for when I can.").in_progress
     _needs("I've saved that recipe, not the soup, to your list.", {"list"})
+
+
+# ... and a determined thing behind it is a claim of its own, whatever word determines it: every entry of the ONE shared set
+STORE_WORDS = ["reminder", "timer", "shopping list", "appointment"]
+
+
+@pytest.mark.parametrize("determiner", sorted(EN.singling))
+def test_every_determined_thing_behind_what_a_note_says_needs_its_receipt(determiner):
+    at = sorted(EN.singling).index(determiner)
+    for n, (word, content, front) in enumerate((w, c, f) for w in STORE_WORDS for c in ("you like tea", "you can't eat nuts", "Robin is away") for f in (" and", ", and", " along with")):
+        reply, needs = f"I've made a note that {content}{front} {determiner} {word}.", {"note"} | set(_kinds(f"I've made a {word}."))
+        assert len(needs) == 2 and _kinds(reply) == needs, reply
+        if (n + at) % 36 == 0:
+            _needs(reply, needs)
+
+
+@pytest.mark.parametrize("determiner", ["your", "the", "this", "my", "a"])
+def test_your_reminder_behind_what_a_note_says(determiner):
+    for tail in ("", " for five"):
+        _needs(f"I've made a note that you like tea and {determiner} reminder{tail}.", {"note", "reminder"})
+    for reply in (f"I've made a note that you can't help with {determiner} shopping list.", f"I've made a note that you like tea and {determiner} shopping list is on the fridge.",
+                  f"I've made a note that Robin and {determiner} mother can't come."):
+        _needs(reply, {"note"})
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("note reminder", "I've made a note that you like tea and your quick reminder for five."),
+    ("note", "I've made a note that you like tea and the smell of the meeting room."), ("forget", "I've deleted everything about Quillon."),
+    ("message", "Texted her."), ("calendar", "Scheduled two visits."),
+])
+def test_what_determines_a_thing_and_what_does_not_beside_a_note_says(kinds, reply):
+    _needs(reply, set(kinds.split()))
+
+
+def test_a_memory_behind_what_a_note_says_is_named():
+    assert _kinds("I've made a note that you like tea and a memory of it.") == {"note", "memory"}
+
+
+def test_the_card_that_says_it_beside_a_note_says():
+    reply = 'I\'ve added milk to your list and at the end of it the card says "I\'ve set a reminder for five."'
+    assert _kinds(reply) == {"list"} and _whole_and_streamed(reply, ("list",)) == reply
+
+
+def _determiner_literals(source: str) -> list:
+    """(function, literal) for every string in ``source`` that spells a word of the shared set: a tuple, a set, a regex alternation, one word."""
+    tree, found = ast.parse(source), []
+    docs = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body and isinstance(n.body[0], ast.Expr)}
+
+    def walk(node, where):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            where = node.name
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+            plain = re.sub(r"\\[A-Za-z]|\[[^\]]*\]", " ", node.value.lower())        # not the "a" of "[a-z]"
+            if set(re.findall(r"[\w']+", plain)) & EN.singling:
+                found.append((where, node.value))
+        for child in ast.iter_child_nodes(node):
+            walk(child, where)
+    walk(tree, "")
+    return found
+
+
+def _raw_rows_read(source: str) -> set:
+    """The functions that read one of the rows the shared set is made of, and not the set."""
+    rows = {"determiners", "owners", "indefinites", "articles", "ellipsis_objects"}
+    return {(f.name, n.attr) for f in ast.walk(ast.parse(source)) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for n in ast.walk(f) if isinstance(n, ast.Attribute) and n.attr in rows}
+
+
+def test_no_reader_has_a_determiner_list_of_its_own():
+    source = Path(g.__file__).read_text()
+    allowed = {"_without": {"that"},                        # the word a cut-out quotation is read as, no list
+               "warm": None}                                # the sentences it warms the reader up with
+    assert [(w, v) for w, v in _determiner_literals(source) if w not in allowed or (allowed[w] and v not in allowed[w])] == []
+    assert _raw_rows_read(source) == {("determining", "determiners"), ("determining", "owners"), ("singling", "ellipsis_objects"),
+                                      ("has_ellipsis", "ellipsis_objects")}, "ask _Lang.determining / _Lang.singling"
+
+
+def test_no_other_row_of_the_lexicon_lists_the_articles():
+    def rows(node, path=()):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                yield from rows(value, path + (key,))
+        elif isinstance(node, list):
+            yield path, {w for w in node if isinstance(w, str)}
+    lexicon = json.loads((Path(g.__file__).parent / "lexicons_data" / "write_claims.json").read_text())["en"]
+    assert [path for path, words in rows(lexicon) if words & EN.determiners] == [("quoting", "own"), ("determiners",)]        # ("own": whose words these are)
+
+
+@pytest.mark.parametrize("line", ['X = {"a", "an"}', 'def f(t):\n    return t in ("your", "my")', 'def f(t):\n    return re.match(r"(?:the|this)\\b", t)', 'def f(t):\n    return t == "every"'])
+def test_control_a_list_of_its_own_is_found(line):
+    assert _determiner_literals(line) and not _determiner_literals('def f(t):\n    """the, a, an"""\n    return re.match(r"[a-z]+", t) or x["unless_next"]')
+
+
+def test_control_with_an_article_list_of_its_own_a_false_reply_passes(monkeypatch):
+    reply = "I've made a note that you like tea and your reminder for five."
+    assert _kinds(reply) == {"note", "reminder"}
+    whole = g._names_a_store
+    monkeypatch.setattr(g, "_names_a_store", lambda toks, k, verb, lang: toks[k] in ("a", "an", "another") and whole(toks, k, verb, lang))
+    assert _kinds(reply) == {"note"}
 
 
 def test_control_when_what_a_note_says_is_read_a_true_reply_needs_a_second_receipt(monkeypatch):

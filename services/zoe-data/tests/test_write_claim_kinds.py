@@ -784,10 +784,10 @@ def test_coordination_is_direct_and_its_words_are_the_lexicons():
     assert set(_kinds("I have sent the message and added milk to your shopping list.")) == {"message", "list"}
     assert set(_kinds("I've started a timer and added milk to your shopping list.")) == {"timer", "list"}
     lang = g._langs()[0]
-    assert "and" in lang.coordinators and "the" in lang.determiners
+    assert "and" in lang.coordinators and "the" in lang.determining
     import inspect
     src = inspect.getsource(g._coordinated)
-    assert "lang.coordinators" in src and "lang.determiners" in src and "regarding" not in src and "re.search" not in src, \
+    assert "lang.coordinators" in src and "lang.determining" in src and "regarding" not in src and "re.search" not in src, \
         "the coordination words come from the lexicon, not from a pattern in the code"
 
 

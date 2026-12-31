@@ -123,7 +123,7 @@ class _Lang:
     discourse: frozenset = frozenset()        # "okay" / "so" / "well": skipped before judging whether a tagged unit opens a question
     tag_questions: tuple = ()                 # a trailing "okay" / "right" / "vale": a TAG on a statement, not a question about the write
     question_openers: frozenset = frozenset() # words that open a genuine question ("did", "have", "should"): "Have I added it, okay?"
-    ellipsis_objects: frozenset = frozenset() # what may follow a sentence-opening claim verb in a completion ellipsis ("Added THE milk")
+    ellipsis_objects: frozenset = frozenset() # ... and what else may follow a sentence-opening claim verb in a completion ellipsis ("Added SOME milk")
     modifiers: frozenset = frozenset()        # ordinary adverbs that may sit before a claim verb ("definitely", "again")
     modifier_suffixes: tuple = ()             # a word ending in one is an adverb too ("-ly", "-mente"), once a subject stands before it
     # IN-PROGRESS claims, judged at the END of the turn (``Claim.in_progress``): "I'm adding …" / "Adding … now" (a ``progressive``
@@ -209,7 +209,6 @@ class _Lang:
     exceptions: frozenset = frozenset()       # "WITHOUT touching the others": what stands behind it was not removed
     store_tails: frozenset = frozenset()      # "the calendar ENTRY": still the store's own thing
     store_names: frozenset = frozenset()      # "from your LIST": a store things are kept in, not a thing
-    indefinites: frozenset = frozenset()      # "A reminder": something new
     relative_subjects: frozenset = frozenset()        # "everything ROBIN and THEY were told"
     describing: frozenset = frozenset()       # "the note ABOUT ...", "the meeting WITH ...": what follows says which one it is
     joined_denials: tuple = ()                # "... WITHOUT deleting", "but NO LONGER ...": a denial, beside the ``negations``
@@ -246,6 +245,8 @@ class _Lang:
     universals: frozenset = frozenset()
     abouts: frozenset = frozenset()
     pointers: frozenset = frozenset()
+    pronouns: frozenset = frozenset()         # the pointers that stand for a thing, never in front of one ("it", "them")
+    free_relatives: frozenset = frozenset()   # the universals that open a clause ("WHAT you told me")
     containers: frozenset = frozenset()       # "... FROM the draft": something else's content, not Zoe's memory
     honest_pending: str = ""                  # a completed save claimed while its capture is only queued: true whatever the capture then does
     honest_recap: dict = None                 # receipt kind -> the line for an unbacked claim about an EARLIER turn
@@ -259,6 +260,11 @@ class _Lang:
     def singling(self) -> frozenset:
         """... and those that do so only in front of a noun that is already known to name a kind ("some alarms", "three alarms", "the last alarm")."""
         return self.determining | self.ellipsis_objects | self.counts | self.time_openers
+
+    @cached_property
+    def has_ellipsis(self) -> bool:
+        """A claim verb may open a sentence with no subject ("Added the milk")."""
+        return bool(self.ellipsis_objects)
 
     def is_modifier(self, tok: str, *, by_suffix: bool = False) -> bool:
         if tok in self.adverbs or tok in self.modifiers:
@@ -367,7 +373,7 @@ def _langs() -> tuple:
             change_blockers=phrases("change_blockers"), coordinators=words("coordinators"), determiners=words("determiners"),
             carrying_joiners=tuple(tuple(p.split()) for p in phrases("carrying_joiners")), reporting_verbs=words("reporting_verbs"), request_verbs=words("request_verbs"),
             attaching=words("attaching"), harmless_endings=words("harmless_endings"), exceptions=words("exceptions"), store_tails=words("store_tails"),
-            time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), indefinites=words("indefinites"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
+            time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
             quoting={k: frozenset(tokenize(" ".join(v))) for k, v in (lex.get("quoting") or {}).items()},
             describing=words("describing"),
             joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
@@ -382,7 +388,7 @@ def _langs() -> tuple:
             claim_deferrals=tuple(sorted((tuple(p.split()) for p in phrases("claim_deferrals")), key=len, reverse=True)),
             deferral_objects=words("deferral_objects"), detail_openers=words("detail_openers"),
             content_kinds=frozenset(str(k) for k in (lex.get("content_kinds") or [])),
-            universals=words("universals"), knowing_verbs=words("knowing_verbs"), telling_verbs=words("telling_verbs"),
+            universals=words("universals"), pronouns=words("pronouns"), free_relatives=words("free_relatives"), knowing_verbs=words("knowing_verbs"), telling_verbs=words("telling_verbs"),
             holding_verbs=words("holding_verbs"),
             knowledge_nouns=words("knowledge_nouns"), own_things=words("own_things"), settling=words("settling"), object_ends=words("object_ends"),
             not_memory_verbs=words("not_memory_verbs"), abouts=words("abouts"), pointers=words("pointers"), containers=words("containers"),
@@ -448,9 +454,9 @@ def _completion_ellipsis(rest: list, has_target: bool, lang: "_Lang") -> bool:
     """A claim verb that OPENS its clause with nothing before it is Zoe's completion ("Added the milk.", "Added it.", "Added milk
     to the shopping list.") only when what follows reads as the thing written: nothing, a determiner / pronoun, or a target noun with
     no copula after it. "Scheduled maintenance starts at 2 PM" and "Added sugar is unhealthy" use the participle as an adjective."""
-    if not lang.ellipsis_objects:
+    if not lang.has_ellipsis:
         return True                 # a language whose verbs conjugate ("añadí") has no bare-participle ambiguity
-    if not rest or rest[0] in lang.ellipsis_objects:
+    if not rest or rest[0] in lang.singling:
         return True
     copulas = lang.passive_state | lang.passive_past | lang.passive_done
     return has_target and not any(t in copulas for t in rest)
@@ -637,7 +643,7 @@ def _conditional(ctx: _Unit, n: int) -> bool:
 def _instructs(p: "_Part", lang: "_Lang") -> bool:
     """A step for the person: a base-form verb with no subject ("preheat the oven, ADD the milk")."""
     return not p.verb and not set(p.toks) & (lang.subjects | lang.second_person) and any(
-        t in (lang.promise_verbs or {}) and t not in lang.verbs and not (k and p.toks[k - 1] in lang.determiners) for k, t in enumerate(p.toks))
+        t in (lang.promise_verbs or {}) and t not in lang.verbs and not (k and p.toks[k - 1] in lang.determining) for k, t in enumerate(p.toks))
 
 
 def _neighbour_kinds(ctx: _Unit, n: int, verb: str) -> tuple:
@@ -876,7 +882,7 @@ def _blocked_at(toks: list, i: int, spots: list, lang: "_Lang") -> frozenset:
     negation standing alone, with no auxiliary in front of it ("Added oat milk to your list, not bread")."""
     if not spots:
         return frozenset()
-    bare = i == 0 and bool(lang.ellipsis_objects)
+    bare = i == 0 and lang.has_ellipsis
     content = _content_from(toks, i, lang)
     out = set()
     for k, b in spots:
@@ -893,7 +899,7 @@ def _inside_a_thing(toks: list, i: int, k: int, lang: "_Lang") -> bool:
     if toks[k] in lang.conditionals | lang.attaching or (toks[k],) in lang.temporal_clause_starts or toks[k] in lang.when_verbs:
         return False
     who = next((m for m in range(k - 1, max(i + 1, k - 4), -1) if toks[m] in lang.subjects | lang.second_person), 0)
-    return bool(who) and toks[who - 1] not in {*lang.blockers} | lang.coordinators and not set(toks[who:k]) & (lang.determiners | lang.coordinators)
+    return bool(who) and toks[who - 1] not in {*lang.blockers} | lang.coordinators and not set(toks[who:k]) & (lang.determining | lang.coordinators)
 
 
 def _content_from(toks: list, i: int, lang: "_Lang") -> int:
@@ -924,10 +930,10 @@ def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang") -> str:
     joined behind it is named again ("a note that you like tea AND A REMINDER for five", "along WITH A REMINDER"), and so is what a further
     act names that ``_parts`` did not split off ("Made a note that you like tea and DELETED the reminder")."""
     def new(k: int) -> bool:
-        if not (toks[k - 1] in lang.coordinators | {"with"} or k in breaks):
+        if not (toks[k - 1] in lang.coordinators or k in breaks):
             return False
         act = next((m for m in range(k, len(toks)) if not lang.is_modifier(toks[m], by_suffix=True)), k)
-        return (toks[k] in lang.indefinites and _store_run(toks, k + 1, toks[i], lang) > k + 1) or (toks[k - 1] != "with" and toks[act] in lang.verbs)
+        return toks[act] in lang.verbs or (_names_a_store(toks, k, toks[i], lang) and not _own_statement(toks[k:], lang))
     start = _content_from(toks, i, lang)
     end = next((k for k in range(start + 2, len(toks)) if new(k)), len(toks))
     return " " + " ".join(toks[:start] + toks[end:]) + " "
@@ -999,7 +1005,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
                   or (set(part) & copulas and _own_statement(part, lang))):
             break                                          # a new statement, or a contrast ("not the other one")
         kind, contained = _conjunct_kind(part, toks[i], lang, forget_turn)
-        determined = part[0] in lang.determiners
+        determined = part[0] in lang.determining
         if item and not contained and not (kind not in (BARE, None, "") and _singled_out(part, lang)):
             more = n + 1 < len(parts) and parts[n + 1] and straight[n + 1]
             if straight[n] and (listing or not commas[n]) and _same_sort(item, part, lang):
@@ -1054,7 +1060,7 @@ def _description(part: list, lang: "_Lang") -> tuple:
 def _same_sort(told: list, more: list, lang: "_Lang") -> bool:
     """``more`` can go on with the description ``told``: a time only with a time ("for five AND SIX", not "for five AND THE MILK")."""
     def when(words: list) -> bool:
-        return all(_is_time(words, k, lang) or t in lang.determiners for k, t in enumerate(words))
+        return all(_is_time(words, k, lang) or t in lang.determining for k, t in enumerate(words))
     return bool(told) and when(told) == when(more)
 
 
@@ -1092,6 +1098,15 @@ def _opens_thing(toks: list, k: int, lang: "_Lang") -> bool:
     return toks[k] in lang.determining or (toks[k].endswith("'s") and toks[k] not in lang.clause_starts)
 
 
+def _names_a_store(toks: list, k: int, verb: str, lang: "_Lang") -> bool:
+    """A determined thing of a store opens at ``toks[k]``: "YOUR reminder", "THE LAST quick reminder", "TWO dentist appointments"."""
+    if toks[k] not in lang.singling:
+        return False
+    end = next((m for m in range(k + 1, len(toks)) if toks[m] in lang.attaching | lang.coordinators | lang.auxiliaries), len(toks))
+    return any(_store_run(toks, m, verb, lang) > m for m in range(k + 1, min(k + 4, end))) or bool(
+        _named_kinds(" " + " ".join(toks[k + 1:min(k + 4, end)]) + " ", lang, verb))
+
+
 def _singled_out(part: list, lang: "_Lang") -> bool:
     """``part``, which names a kind, does so with a determiner ("this alarm", "Robin's list", "three reminders"), not in passing ("tea and reminders")."""
     return any(t in lang.singling or _opens_thing(part, k, lang) for k, t in enumerate(part))
@@ -1125,7 +1140,7 @@ def _unaccounted(part: list, verb: str, lang: "_Lang", names: frozenset) -> int:
         t, after = part[k], part[k + 1] if k + 1 < len(part) else ""
         run = _store_run(part, k, verb, lang)
         time_ = _is_time(part, k, lang) or (                       # "A MOMENT ago", "for THE NEXT DAY"; not "THE MORNING ALARM"
-            k and t in lang.determiners and (any(_is_time(part, m, lang) for m in range(k + 1, min(k + 3, len(part)))))
+            k and t in lang.determining and (any(_is_time(part, m, lang) for m in range(k + 1, min(k + 3, len(part)))))
             and not any(_store_run(part, m, verb, lang) > m for m in range(k + 1, min(k + 4, len(part)))))
         if _opens_thing(part, k, lang) and not time_:
             if odd is not None:
@@ -1140,13 +1155,13 @@ def _unaccounted(part: list, verb: str, lang: "_Lang", names: frozenset) -> int:
                     return k
                 told = None                                 # "to water THE FERNS": the one object of what it is to do
             opened, strict, last = True, False, k
-            if k and t in lang.universals - {"what", "whatever"} and part[k - 1] not in lang.abouts | {"for"} and (
+            if k and t in lang.universals - lang.free_relatives and part[k - 1] not in lang.abouts | {"for"} and (
                     phrase in ("place", "topic") and (t not in lang.adverbs or _has_topic(part[k:], lang))):
                 return k - 1 if part[k - 1] in lang.attaching else k     # "aside FROM EVERYTHING about ...": no place at all
         elif k and t in lang.exceptions and phrase != "told":
             return k
         elif t in lang.pointers and opened:
-            strict, opened = after not in rel and not (after and t in ("that", "this", "these", "those")), t not in ("it", "them")
+            strict, opened = after not in rel and not (after and t not in lang.pronouns), t not in lang.pronouns
         elif t == "~" or (k and t in lang.verbs and not lang.verbs[t][3] and after in lang.attaching):
             phrase, strict, opened, last = "place", False, t == "~", k      # "before THE TRIP"; "the reminder SET for noon"
         elif t == "with":
@@ -1186,7 +1201,7 @@ def _unaccounted(part: list, verb: str, lang: "_Lang", names: frozenset) -> int:
             opened = (opened and not time_) or t == "of"
             counted = after.endswith("s") and k + 1 < len(part)             # "for ten minutes"
             strict = t != "of" and (strict or (time_ and not counted and (phrase == "place" or part[k - 1] in lang.attaching - lang.abouts)))
-        elif strict or (run > k and phrase != "told" and not opened and part[k - 1] not in lang.determiners and _after_name(part, k, lang, names)):
+        elif strict or (run > k and phrase != "told" and not opened and part[k - 1] not in lang.determining and _after_name(part, k, lang, names)):
             return k
         elif t.endswith(lang.act_suffixes) and phrase == "topic":
             opened, phrase, told, act = False, "told", k, k if part[k - 1] not in lang.attaching else 0         # "about you BEING a teacher": what it is about does something, to one object
@@ -1220,7 +1235,7 @@ def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
     (no store claim); the container it came out of; a noun that is a store's only when it stands alone ("the song", "the scene", not
     "the scene where they meet"); a thing this guard does not own -> ""; then Zoe's memory: "forget" when it is tied to a topic or to
     what she held, ``UNTARGETED`` for what the person told her, ``BARE`` for a thing with no such mark, None for a pronoun."""
-    if part[0] in lang.hold_words and len(part) > 1 and part[1] in lang.determiners:
+    if part[0] in lang.hold_words and len(part) > 1 and part[1] in lang.determining:
         part = part[1:]
     cut = next((k for k, t in enumerate(part) if t in lang.abouts | lang.containers
                 or (t in lang.object_ends | (lang.attaching - lang.settling - {"of", "out"}) and not (t in lang.pointers and (not k or part[k - 1] in lang.universals)))    # "THAT reminder"
@@ -1239,7 +1254,7 @@ def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
             if store and not (store == "forget" and t in ("on", "in")):
                 return store, True
             words = " " + " ".join(inside) + " "
-            if t in lang.containers | {"of"} and inside and (inside[0] in lang.determiners or set(inside) & lang.own_things
+            if t in lang.containers | {"of"} and inside and (inside[0] in lang.determining or set(inside) & lang.own_things
                                                              or any(_has_phrase(words, o) for o in lang.other_targets)):
                 return "", False                           # "... from the draft"
     padded = " " + " ".join(head) + " "
@@ -1253,7 +1268,7 @@ def _conjunct_kind(part: list, verb: str, lang: "_Lang", forget_turn) -> tuple:
         return known, False
     if any(_has_phrase(padded, b) for k in lang.forget_turn_only_targets for b in (lang.removal_only_targets or {}).get(k, ())):
         return ("forget" if _truth(forget_turn) else ""), False          # "a few details" are Zoe's only on a forget order
-    if all(t in lang.determiners | lang.pointers | lang.adverbs | lang.hold_words or lang.is_modifier(t, by_suffix=True) for t in head) and not (head and _all_that(part, len(head) - 1, lang)):
+    if all(t in lang.determining | lang.adverbs | lang.hold_words or lang.is_modifier(t, by_suffix=True) for t in head) and not (head and _all_that(part, len(head) - 1, lang)):
         return None, False
     return BARE, False
 
@@ -1281,10 +1296,10 @@ def _tied_to_memory(r: list, lang: "_Lang") -> str:
     about = next((k for k, t in enumerate(r[:-1]) if k and (
         (t in lang.abouts and set(r[:k]) & held and (set(r[:k]) & lang.universals or not (r[k + 1] in lang.when_words or r[k + 1].isdigit())))
         or (t in ("on", "of") and (r[k - 1] in lang.knowledge_nouns | lang.universals or r[k - 1] in lang.knowing_verbs)
-            and r[k + 1] not in lang.determiners | lang.pointers))), None)
+            and r[k + 1] not in lang.determining))), None)
     knew = any(k and t in lang.subjects | lang.progressive_subjects | {"i'd", "we'd"} and _held(r[k + 1:], lang) for k, t in enumerate(r))
     head = r[:about] if about is not None else r
-    if (knew or about is not None) and not all(t in lang.determiners or t in lang.pointers for t in head):
+    if (knew or about is not None) and not all(t in lang.determining - lang.universals for t in head):
         return "forget"
     told = any(k and t in lang.second_person and set(r[k + 1:k + 3]) & lang.telling_verbs and set(r[:k]) & lang.universals
                for k, t in enumerate(r))
@@ -1525,13 +1540,13 @@ def _coordinated(padded: str, phrases_: tuple, primary_phrases: tuple, lang: "_L
             # "<fallback> and [the] <primary>"
             if b < len(toks) and toks[b] in lang.coordinators:
                 k = b + 1
-                while k < len(toks) and toks[k] in lang.determiners:
+                while k < len(toks) and toks[k] in lang.determining:
                     k += 1
                 if k < len(toks) and any(s == k for s, _e in prim):
                     return True
             # "<primary> and [the] <fallback>"
             k = a - 1
-            while k >= 0 and toks[k] in lang.determiners:
+            while k >= 0 and toks[k] in lang.determining:
                 k -= 1
             if k >= 1 and toks[k] in lang.coordinators and any(e == k for _s, e in prim):
                 return True
@@ -1946,7 +1961,7 @@ def _another_act(toks: list, k: int, read: int, mood: _Mood, lang: "_Lang", name
         return False                                            # "the milk ADDED yesterday"
     if before in lang.coordinators:
         return k > 1 and toks[k - 2] == min(lang.modifiers)     # a folded "as well as"
-    if before in lang.determiners | lang.abouts | (lang.detail_openers - {"to"}) | lang.content_openers | lang.subjects | lang.second_person | lang.owners \
+    if before in lang.determining | lang.abouts | (lang.detail_openers - {"to"}) | lang.content_openers | lang.subjects | lang.second_person \
             | lang.auxiliaries | frozenset(lang.blockers) | {"~"} or before in lang.verbs or before in (lang.promise_verbs or {}) or k - 1 in names \
             or lang.is_modifier(before, by_suffix=True) or before in lang.openers - lang.coordinators - lang.attaching or before.endswith("'s"):
         return False
@@ -1978,7 +1993,7 @@ def _without_joiner(words: list, lang: "_Lang") -> list:
                for part in spec if isinstance(part, frozenset) for p in part}       # "turned the lamp OFF"
     for _ in range(3):
         if len(words) < 3 or words[-1] in stores | lang.when_words | lang.pointers or words[-1][0].isdigit() \
-                or words[-2] in lang.determiners | lang.abouts | lang.universals or words[-1] in lang.verbs:
+                or words[-2] in lang.determining | lang.abouts or words[-1] in lang.verbs:
             break
         words = words[:-1]
     return words
@@ -2002,13 +2017,13 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
         return k, None                                          # "... and consider it forgotten"
     if mood.mode and (t in lang.auxiliaries or (t in lang.negations and t not in lang.contrast_words | lang.negated_objects)):
         return k, mood.subject                                  # "... and will also delete", "... and haven't deleted"
-    if left and any(x in lang.auxiliaries or ((x in lang.verbs or x in (lang.promise_verbs or {})) and not (m and left[m - 1] in lang.determiners))      # not "the NOTE"
+    if left and any(x in lang.auxiliaries or ((x in lang.verbs or x in (lang.promise_verbs or {})) and not (m and left[m - 1] in lang.determining))      # not "the NOTE"
                     or _subject_at(left, m, lang) for m, x in enumerate(left)):               # else ``left`` is only a list: "the milk and the eggs were added"
         for m in range(j + 1, end):
             if toks[m] in lang.verbs and (_passive_aux(toks[j:m], lang) or _passive_denied(toks[j:m + 1], lang)) and not set(toks[j:m]) & (
                     lang.content_openers | lang.subjects | lang.second_person):
                 return k, None                                  # "... and the reminder was deleted", "... was NOT deleted"
-            if mood.mode == "passive" and t in lang.determiners and _speaks(toks[m], "done", lang) and (m + 1 == end or toks[m + 1] in lang.object_ends | lang.containers):
+            if mood.mode == "passive" and t in lang.determining and _speaks(toks[m], "done", lang) and (m + 1 == end or toks[m + 1] in lang.object_ends | lang.containers):
                 return m, tuple(toks[j:m]) + mood.lead[len(mood.subject):]      # "... was added and the reminder deleted"
         if j + 1 < end - 1 and toks[j + 1] in lang.verbs and toks[j + 2] in things and (j in names or (t,) in lang.temporal_clause_starts):
             return k, None                                      # "... and Robin deleted the reminder": somebody else's act
@@ -2031,13 +2046,13 @@ def _opens(toks: list, k: int, end: int, left: list, mood: _Mood, lang: "_Lang",
         toks[m + 1] in things or _denied(toks, k, m, lang, broken=True))), None)         # "... and NOT ADDED kite string to ..."
     if m is not None and mood.subject and _only_meant(toks, k, m, mood.mode, lang):
         return k, mood.subject                                  # "... and MAYBE set a timer"
-    if m is not None and not set(toks[j:m]) & (lang.determiners | set(lang.verbs) | set(lang.promise_verbs or {})) and j not in names:
+    if m is not None and not set(toks[j:m]) & (lang.determining | set(lang.verbs) | set(lang.promise_verbs or {})) and j not in names:
         return m, mood.lead                                     # "... and afterwards deleted the reminder" (not "eggs added yesterday")
     if t in lang.object_ends | lang.detail_openers:             # "... and for good measure deleted ...", "... and at the same time ..."
         m = next((m for m in range(j + 1, end - 1) if _speaks(toks[m], mood.mode, lang) or _at(toks, m, noted)), None)
         if m is not None and mood.subject and _only_meant(toks, k, m, mood.mode, lang):
             return k, mood.subject
-        if m is not None and toks[m + 1] not in (lang.object_ends - lang.pointers) | lang.when_words and (toks[m + 1] in things or not set(toks[j:m]) & lang.determiners):
+        if m is not None and toks[m + 1] not in (lang.object_ends - lang.pointers) | lang.when_words and (toks[m + 1] in things or not set(toks[j:m]) & lang.determining):
             return m, mood.lead
     return None
 
@@ -2074,13 +2089,13 @@ def _is_thing(toks: list, j: int, left: list, lang: "_Lang") -> bool:
     your list". Only for a word no store is written with ("add ... to your list" is), and only while the statement in front names none."""
     spec = lang.verbs.get(toks[j]) or (lang.promise_verbs or {}).get(toks[j])
     action = spec[4] if len(spec) > 5 else spec[2]
-    if (spec[0] == "any" and not action) or j + 1 >= len(toks) or toks[j + 1] in lang.ellipsis_objects | lang.determiners | lang.universals:
+    if (spec[0] == "any" and not action) or j + 1 >= len(toks) or toks[j + 1] in lang.singling:
         return False
     if _named_kinds(" " + " ".join(left) + " ", lang):
         return False
-    to = next((m for m in range(j + 1, len(toks) - 2) if toks[m] == "to" and toks[m + 1] in lang.determiners), None)
+    to = next((m for m in range(j + 1, len(toks) - 2) if toks[m] == "to" and toks[m + 1] in lang.determining), None)
     return to is not None and bool(_named_kinds(" " + " ".join(toks[to:]) + " ", lang)) \
-        and not any((toks[m] in lang.verbs or toks[m] in (lang.promise_verbs or {})) and toks[m + 1] in lang.determiners | lang.universals | lang.pointers
+        and not any((toks[m] in lang.verbs or toks[m] in (lang.promise_verbs or {})) and toks[m + 1] in lang.determining
                     for m in range(j + 1, to))
 
 
@@ -2093,7 +2108,7 @@ def _contained(left: list, mood: _Mood, lang: "_Lang", ordered) -> bool:
     def told(k: int) -> bool:                                   # an infinitive or a that-clause, not "to your list" / "to Friday" / "that."
         n = left[k + 1] if k + 1 < len(left) else ""
         return bool(n) and left[k] in lang.detail_openers | lang.content_openers and left[k] not in ("about", "for") and not (
-            n in lang.determiners | lang.pointers | lang.when_words | lang.second_person or n[0].isdigit()) or (
+            n in lang.determining | lang.when_words | lang.second_person or n[0].isdigit()) or (
             bool(n) and left[k] in lang.content_openers)
     size = len(mood.lead)
     own = next((k for k in range(len(left) - size + 1) if tuple(left[k:k + size]) == mood.lead), 0) + size      # "Sure I'll ..."
@@ -2121,8 +2136,8 @@ def _goes_on(toks: list, mood: _Mood, lang: "_Lang", *, broken: bool = True, nam
             rest, lang, names, frozenset(b - size for b in breaks)):
         return None
     if not _removes(mood.verb, lang):
-        new = rest[0] in lang.indefinites and any(_store_run(rest, k, mood.verb, lang) > k for k in range(1, min(4, len(rest))))
-        placed = any(toks[k] in lang.object_ends and toks[k + 1] in lang.determiners and _named_kinds(" " + " ".join(toks[k:]) + " ", lang, mood.verb)
+        new = _names_a_store(rest, 0, mood.verb, lang)
+        placed = any(toks[k] in lang.object_ends and toks[k + 1] in lang.determining and _named_kinds(" " + " ".join(toks[k:]) + " ", lang, mood.verb)
                      for k in range(len(toks) - 1))
         return 0 if size and (new or placed) else None          # "I've set a timer ..., and A REMINDER for five"
     if not size:                                                # no joining word: ", the note you made," is a thing; ", the meeting STAYS" is not
@@ -2185,11 +2200,11 @@ def _own_statement(words: list, lang: "_Lang", names: frozenset = frozenset(), b
     words = words[:next((k for k in range(1, len(words)) if words[k - 1] in lang.coordinators and (
         words[k] in lang.verbs or _subject_at(words, k, lang))), len(words))]
     who = lang.subjects | lang.second_person | lang.pointers | lang.relative_subjects
-    opens = lang.content_openers | (lang.object_ends - lang.attaching - {"with"}) | lang.auxiliaries | lang.negations | {"what", "whatever"}
+    opens = lang.content_openers | (lang.object_ends - lang.attaching - {"with"}) | lang.auxiliaries | lang.negations | lang.free_relatives
 
     def inside(k: int) -> bool:                                 # "everything I had", "the note that is"; not "everything about HER is"
         subject = k - 1 if words[k] in names else k - 2         # "that MARLO is", "that THE PLUMBER is"
-        if subject >= 1 and words[subject] in lang.content_openers | lang.relative_subjects and (words[k] in names or words[k - 1] in lang.determiners):
+        if subject >= 1 and words[subject] in lang.content_openers | lang.relative_subjects and (words[k] in names or words[k - 1] in lang.determining):
             return True
         return words[k] in opens or (words[k] in who and not (k and words[k - 1] in lang.attaching)) or lang.is_modifier(words[k], by_suffix=True)
     if (words[0] in lang.negations | lang.contrast_words and words[1:2] != ["to"]) or _subject_at(words, 0, lang):
@@ -2509,14 +2524,14 @@ _LAST_REPLACED: dict = {}
 _RECLAIM_WINDOW_S = 1800.0
 _RECLAIM_OVERLAP = 0.6
 _MAX_SESSIONS = 256
-_FILLER = frozenset({"the", "a", "an", "to", "for", "your", "my", "on", "in", "of", "at", "it", "that", "this", "with", "and"})
+_FILLER = frozenset({"to", "for", "on", "in", "of", "at", "with", "and"})
 
 
 def _content(sentence: str) -> frozenset:
     """Hashes of the words that are not claim machinery (subjects, verbs, targets, fillers): what the claim is ABOUT."""
     lex = set(_FILLER)
     for lang in _langs():
-        lex |= lang.hold_words | frozenset(lang.promise_verbs or ()) | lang.promise_subjects | lang.progressive_subjects
+        lex |= lang.determining | lang.hold_words | frozenset(lang.promise_verbs or ()) | lang.promise_subjects | lang.progressive_subjects
         lex |= {w for ps in lang.targets.values() for p in ps for w in p.split()}
     return frozenset(hash(t) for t in tokenize(sentence) if t not in lex)
 
@@ -2587,7 +2602,7 @@ def _reports(chunk: str, *, before: str = "", after: bool = False) -> bool:
             at = next(k for k, t in enumerate(toks) if t in verbs)
             who = _speaker(toks if after else toks[:at], lang)
             opens = lang.determining | lang.relative_subjects | {t for w in chunk.split() if w[0].isupper() for t in tokenize(w)}
-            named = any(k and t in opens and who[k - 1] not in lang.attaching | lang.determiners | lang.universals for k, t in enumerate(who))      # "on the card IT says", "at five ROBIN wrote"
+            named = any(k and t in opens and who[k - 1] not in lang.attaching | (lang.determining - lang.pointers) for k, t in enumerate(who))      # "on the card IT says", "at five ROBIN wrote"
             if not after and not named and (not who or who[0] in lang.object_ends | lang.attaching | lang.detail_openers):
                 toks, who = toks + tokenize(before), [t for t in tokenize(before) if t not in lang.coordinators | lang.openers]
             return bool(who) and not (set(toks) | set(who)) & own
