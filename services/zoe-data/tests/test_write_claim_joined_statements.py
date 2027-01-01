@@ -1442,6 +1442,46 @@ def test_the_card_that_says_it_beside_a_note_says():
     assert _kinds(reply) == {"list"} and _whole_and_streamed(reply, ("list",)) == reply
 
 
+# ... and the store at the very END of what a note says is where the note was put, unless a verb of its own takes it
+WRITERS = ["I've added", "I've put", "I've saved", "I've made", "I'll add", "I've popped"]
+STORES = {"calendar": "calendar", "diary": "calendar", "shopping list": "list", "family schedule": "calendar"}
+OWN_PLACE = ["Sam added milk", "Robin and Sam put the milk", "the milk was added by Sam", "milk is", "milk isn't", "it's still", "Sam will write milk"]
+
+
+@pytest.mark.parametrize("determiner", sorted(EN.singling - EN.pronouns))
+def test_the_store_at_the_end_of_what_a_note_says_needs_its_receipt(determiner):
+    at = sorted(EN.singling).index(determiner)
+    for n, (writer, place, (store, kind)) in enumerate((w, p, s) for w in WRITERS for p in sorted(EN.placing) for s in STORES.items()):
+        if (n + at) % 8:
+            continue
+        outer = f"{writer} a note that the dentist is at three {place} {determiner} {store}."
+        inner = f"{writer} a note that {OWN_PLACE[(n + at) % 7]} {place} {determiner} {store}."
+        assert _kinds(outer) == {"note", kind}, outer
+        assert _kinds(inner) == {"note"}, inner
+        if (n + at) % 96 == 0:
+            _needs(outer, {"note", kind})
+            _needs(inner, {"note"})
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("note calendar", "I've added a note that the dentist is at three to your calendar."), ("note", "I've made a note that Sam added milk to the list."),
+    ("note calendar", "I've added a note that the dentist is booked at three to your calendar."), ("note calendar", "I've added a note that the book club is at three to your calendar."),
+    ("note calendar", "I've added a note that Sam put the bins on the kerb to your calendar."), ("note", "I've made a note that Sam has booked the dentist in the calendar."),
+    ("note calendar timer", "I've added a note that the dentist is at three to your calendar along with a timer."),
+    ("note calendar", "I've added a note that the dentist is at three to the family calendar for Friday."), ("note calendar", "I've added a note that you're at Robin's to your calendar."),
+    ("note", "I've made a note that you have a meeting and it's on your calendar."), ("note", "I've made a note that you can't come to the meeting."),
+])
+def test_whose_place_it_is_at_the_end_of_what_a_note_says(kinds, reply):
+    _needs(reply, set(kinds.split()))
+
+
+def test_control_without_the_place_a_note_says_the_dentist_passes(monkeypatch):
+    reply = "I've added a note that the dentist is at three to your calendar."
+    assert _whole_and_streamed(reply, ("note",)) != reply
+    monkeypatch.setattr(g, "_placed_from", lambda toks, start, end, lang: end)
+    assert _whole_and_streamed(reply, ("note",)) == reply
+
+
 def _determiner_literals(source: str) -> list:
     """(function, literal) for every string in ``source`` that spells a word of the shared set: a tuple, a set, a regex alternation, one word."""
     tree, found = ast.parse(source), []

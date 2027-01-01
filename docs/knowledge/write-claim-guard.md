@@ -253,8 +253,9 @@ removed.
   negation and deferral use too: a "that" / "saying" / "to say" with a clause behind it, after the note noun or straight after a verb
   of keeping in mind ("noted that ..."). A new claim behind it still counts ("... and deleted the reminder", "... and a reminder for five"). A determined
   thing is one behind ANY word of `_Lang.singling` ("your", "the last", "two"): the one set; a reader with a word list of its own fails
-  `test_no_reader_has_a_determiner_list_of_its_own`. Not told apart:
-  a store at the very end ("a note that you're out to your calendar") is read as part of the note.
+  `test_no_reader_has_a_determiner_list_of_its_own`. A store at the
+  very end is where the note was put ("a note that the dentist is at three TO YOUR CALENDAR" needs both), unless the note's own verb takes it
+  (`_takes_place`: "that Sam added milk to the list", "that milk is on the list"; the verbs are the row `placing_verbs`).
 * **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not

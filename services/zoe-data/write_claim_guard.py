@@ -200,6 +200,8 @@ class _Lang:
     perfect_auxiliaries: frozenset = frozenset()     # what a joined participle shares ("I HAVEN'T added X and deleted Y"; not "I couldn't find X and deleted Y")
     long_coordinators: tuple = ()             # "as well as"
     accompanying: frozenset = frozenset()     # "ALONG WITH a reminder" behind what a note says; a bare "with" is part of it ("busy WITH the meeting")
+    placing: frozenset = frozenset()          # "... TO your calendar": where the writing verb put the note
+    placing_verbs: frozenset = frozenset()    # "that Sam ADDED milk to the list": inside what a note says, the verb the place belongs to
     affirming_negations: tuple = ()           # "NOT ONLY added X but ...": no denial
     # What may stand behind a removed thing and add nothing to it (``_unaccounted``): an ALLOW-list. Anything else there is one more thing.
     attaching: frozenset = frozenset()        # "the reminder FOR five", "the milk FROM your list": opens a phrase OF the thing
@@ -379,7 +381,7 @@ def _langs() -> tuple:
             describing=words("describing"),
             joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
             act_suffixes=tuple(phrases("act_suffixes")),
-            adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), accompanying=frozenset(phrases("accompanying")), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
+            adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), accompanying=frozenset(phrases("accompanying")), placing=words("placing"), placing_verbs=words("placing_verbs"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
             home_request_tail=words("home_request_tail"),
             compound_other_targets=phrases("compound_other_targets"),
             concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
@@ -938,7 +940,34 @@ def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang") -> str:
         return toks[act] in lang.verbs or (_names_a_store(toks, k, toks[i], lang) and not _own_statement(toks[k:], lang))
     start = _content_from(toks, i, lang)
     end = next((k for k in range(start + 2, len(toks)) if new(k)), len(toks))
-    return " " + " ".join(toks[:start] + toks[end:]) + " "
+    return " " + " ".join(toks[:start] + toks[_placed_from(toks, start, end, lang):end] + toks[end:]) + " "
+
+
+def _placed_from(toks: list, start: int, end: int, lang: "_Lang") -> int:
+    """Where the words of a note (``toks[start:end]``) end because the writing verb's own store follows them: "I've added a note that the dentist
+    is at three TO YOUR CALENDAR"; ``end`` when none does."""
+    last = end - 2 if " ".join(toks[end - 2:end]) in lang.accompanying else end
+    for k in range(last - 2, start + 1, -1):
+        if toks[k] not in lang.placing or not _singled_out(toks[k + 1:k + 2], lang):
+            continue
+        at = next((m for m in range(k + 2, min(k + 5, last)) if _store_run(toks, m, "", lang) > m), last)
+        stop = _store_run(toks, at, "", lang) if at < last else last
+        if set(toks[at:stop]) & lang.store_names and not set(toks[k + 1:at]) & lang.attaching and all(
+                toks[m] in lang.harmless_endings | lang.attaching | lang.second_person | lang.coordinators or lang.is_modifier(toks[m])
+                or _is_time(toks, m, lang) or _store_run(toks, m, "", lang) > m for m in range(stop, last)):
+            return end if _takes_place(toks, start, k, lang) else k
+    return end
+
+
+def _takes_place(toks: list, start: int, k: int, lang: "_Lang") -> bool:
+    """The place at ``toks[k]`` belongs to what the note says: its own verb takes it ("that Sam ADDED milk to the list", "that milk IS on the
+    list"). A verb takes one place, and a booking is made IN a calendar, not TO it ("that the dentist is BOOKED at three to your calendar")."""
+    before = next((t for t in reversed(toks[start + 1:k]) if not lang.is_modifier(t) and t not in lang.determining), "")
+    if before in lang.auxiliaries | lang.passive_state | lang.negations or re.sub(r"'(?:s|re)$", "", before) in (lang.subjects | lang.relative_subjects | lang.second_person) - {before}:
+        return True
+    return any(toks[m] in lang.placing_verbs and not _opens_thing(toks, m - 1, lang)
+               and not (toks[k] == "to" and (lang.verbs.get(toks[m]) or ("",))[0] == "calendar")
+               and not any(toks[x] in lang.placing and _singled_out(toks[x + 1:x + 2], lang) for x in range(m + 1, k)) for m in range(start + 1, k))
 
 
 def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:
