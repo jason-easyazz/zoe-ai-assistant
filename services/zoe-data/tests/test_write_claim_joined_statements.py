@@ -1474,6 +1474,7 @@ def test_the_store_at_the_end_of_what_a_note_says_needs_its_receipt(determiner):
     ("note calendar", "I've added a note that you like the book club to your calendar."),
     ("note calendar timer", "I've added a note that the dentist is at three to your calendar along with a timer."),
     ("note calendar", "I've added a note that the dentist is at three to the family calendar for Friday."), ("note calendar", "I've added a note that you're at Robin's to your calendar."),
+    ("note calendar", "I've added a note that the dentist is at three to your calendar for the reminder Robin wants."),
     ("note", "I've made a note that you have a meeting and it's on your calendar."), ("note", "I've made a note that you can't come to the meeting."),
 ])
 def test_whose_place_it_is_at_the_end_of_what_a_note_says(kinds, reply):
@@ -1511,8 +1512,98 @@ def test_control_when_any_earlier_verb_takes_the_place_the_bins_pass(monkeypatch
 def test_control_without_the_place_a_note_says_the_dentist_passes(monkeypatch):
     reply = "I've added a note that the dentist is at three to your calendar."
     assert _whole_and_streamed(reply, ("note",)) != reply
-    monkeypatch.setattr(g, "_placed_from", lambda toks, start, end, lang: end)
+    monkeypatch.setattr(g, "_own_places", lambda toks, start, end, lang: [])
     assert _whole_and_streamed(reply, ("note",)) == reply
+
+
+# ... wherever it stands in those words: what follows the store rescues nothing, with a verb in it or without
+TAILS = ["for reference", "for Friday", "as you asked", "you wanted", "so you don't miss it", "that Robin keeps", "with a smile", "plimbly",
+         "because it matters", "in case you forget", "at the top", "while Sam was out", "which Sam reads"]
+
+
+@pytest.mark.parametrize("tail", TAILS)
+def test_words_behind_the_store_do_not_make_it_the_notes_own(tail):
+    at = TAILS.index(tail)
+    for n, (writer, place, determiner, (store, kind)) in enumerate((w, p, d, s) for w in WRITERS[:5] for p in sorted(EN.placing) for d in ("your", "the", "Robin's", "this") for s in STORES.items()):
+        if (n + at) % 5:
+            continue
+        outer = f"{writer} a note that the dentist is at three {place} {determiner} {store} {tail}."
+        assert _kinds(outer) >= {"note", kind}, outer
+        inner = f"{writer} a note that Sam added milk {place} {determiner} {store} {tail}."
+        assert _kinds(inner) == {"note"}, inner
+        if (n + at) % 80 == 0:
+            _needs(outer, _kinds(outer))
+            _needs(inner, {"note"})
+
+
+# A store the statement says it did NOT write to needs no receipt; the one it did write to still does
+DENIALS = sorted(EN.negations - {n for n in EN.negations if n in SPOKEN_NO} - {"unable", "nothing"}) + sorted(" ".join(p) for p in EN.joined_denials)
+WRITTEN = [("list", "I've added milk to your list"), ("list", "I'll add milk to your list now"), ("list", "Milk has been added to your list"), ("list", "Added milk to your list"),
+           ("timer", "I've set a timer for five"), ("note calendar", "I've added a note that the dentist is at three to your diary")]
+STORE_NOUNS = [(kind, p) for kind, phrases in EN.targets.items() if kind not in EN.fallback_kinds for p in phrases]
+
+
+@pytest.mark.parametrize("denial", DENIALS)
+def test_a_store_the_reply_denies_needs_no_receipt(denial):
+    at = DENIALS.index(denial)
+    for n, ((kinds, front), (kind, noun), lead) in enumerate((w, s, x) for w in WRITTEN for s in STORE_NOUNS for x in (", {} your", " and {} your", ", {} to your", " {} the")):
+        if (n + at) % 5 or kind in kinds.split() or (noun == "to do" and "to" in lead.split()):
+            continue
+        if front.startswith("Added") and denial not in EN.contrast_words | {" ".join(p) for p in EN.joined_denials}:
+            continue                                        # "Added milk never ...": with no subject a negation cancels the whole claim, as ever
+        reply = f"{front}{lead.format(denial)} {noun}."
+        assert _kinds(reply) == set(kinds.split()), reply
+        if (n + at) % 120 == 0:
+            _needs(reply, set(kinds.split()))
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("list", "I've added milk to your list, not your calendar."), ("list", "I've added milk to your list and not to your calendar."), ("reminder", "I've set a reminder, not a timer."),
+    ("list calendar", "I've added milk to your list, not your reminders but your diary."), ("calendar", "I've added milk, not to your list but to your diary."),
+    ("list", "I've added milk to your list, not your calendar, because your diary is full."), ("list calendar", "I've added milk not just to your list but also your calendar."),
+    ("list reminder", "I've added milk to your list and a reminder, not a timer."), ("note", "I've made a note, not a reminder, that you like tea."),
+    ("note calendar", "I've added a note that the dentist is at three to your diary, not your list."), ("note", "I've added a note that you like tea, not to your calendar."),
+    ("timer_removed", "I've deleted the alarm, not the reminder."), ("timer calendar", "I've set a timer, not a reminder, in your diary."),
+    ("list reminder", "I've added milk to your list, not your calendar, with a reminder for five."),
+])
+def test_what_a_denied_store_leaves_to_be_proved(kinds, reply):
+    _needs(reply, set(kinds.split()))
+
+
+# What a thing is CALLED is no second thing, whatever determiners are in the name; a store's own noun joined behind it is
+TITLES = ["Water the Ferns", "Take the Bins to the Kerb by the Gate", "The Big Green Book of the Garden", "Ferns", "Move the Meeting", "Water the Ferns and the Roses", "Sort Every Drawer in His Shed"]
+NAMED_THINGS = [("forget", "note"), ("reminder_removed", "reminder"), ("timer_removed", "alarm"), ("calendar_removed", "meeting")]
+JOINED_TO_A_TITLE = ["and the", ", and the", "plus your", "along with the", "as well as the", "alongside your", "on top of the", "next to your", "with the"]
+
+
+@pytest.mark.parametrize("lead", sorted(EN.title_leads))
+def test_what_a_removed_thing_is_called_is_no_second_thing(lead):
+    at = sorted(EN.title_leads).index(lead)
+    for n, ((kind, noun), title) in enumerate((t, x) for t in NAMED_THINGS for x in TITLES):
+        for form in ("I've deleted the {}.", "I'll delete the {} now.", "The {} has been deleted."):
+            reply = form.format(f"{noun} {lead} {title}")
+            if form.startswith("The") and " and " in title:
+                continue
+            assert _kinds(reply) == {kind}, reply
+        if (n + at) % 14 == 0:
+            _needs(f"I've deleted the {noun} {lead} {title}.", {kind})
+        for m, (joiner, (other, store)) in enumerate((j, s) for j in JOINED_TO_A_TITLE for s in NAMED):
+            if (n + m + at) % 3 or other == kind or (joiner == "with the" and (" and " in title or " " not in title)):
+                continue
+            reply = f"I've deleted the {noun} {lead} {title}{'' if joiner[0] == ',' else ' '}{joiner} {store}."
+            assert _kinds(reply) >= {kind, other}, reply
+            if (n + m + at) % 90 == 0:
+                _needs(reply, {kind, other})
+
+
+@pytest.mark.parametrize("kinds,reply", [
+    ("forget", "I've deleted the note called Water the Ferns."), ("forget list_removed", "I've deleted the note called Water the Ferns and the shopping list."),
+    ("forget", "I've deleted the note called Ferns without the alarm."), ("forget", "I've deleted the note called Ferns instead of the alarm."), ("list_removed", "I've deleted the item called Water the Ferns from your list."),
+    ("forget timer_removed", "I've deleted the note called Ferns alongside your alarm."), ("forget", "The note called Water the Ferns has been deleted."),
+    ("reminder_removed forget", "I've deleted the reminder called Water the Ferns alongside everything about Robin."),
+])
+def test_where_the_name_of_a_removed_thing_ends(kinds, reply):
+    _needs(reply, set(kinds.split()))
 
 
 def _determiner_literals(source: str) -> list:

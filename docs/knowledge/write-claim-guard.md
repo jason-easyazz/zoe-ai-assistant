@@ -253,9 +253,16 @@ removed.
   negation and deferral use too: a "that" / "saying" / "to say" with a clause behind it, after the note noun or straight after a verb
   of keeping in mind ("noted that ..."). A new claim behind it still counts ("... and deleted the reminder", "... and a reminder for five"). A determined
   thing is one behind ANY word of `_Lang.singling` ("your", "the last", "two"): the one set; a reader with a word list of its own fails
-  `test_no_reader_has_a_determiner_list_of_its_own`. A store at the
-  very end is where the note was put ("a note that the dentist is at three TO YOUR CALENDAR" needs both), unless it starts exactly
-  where the object of the note's own verb ends ("that Sam put the bins OUT to your calendar" needs both; `_takes_place`: "that Sam added milk to the list", "that milk is on the list"; the verbs are the row `placing_verbs`).
+  `test_no_reader_has_a_determiner_list_of_its_own`. A store named
+  with a determiner, wherever it stands in the content, is where the note was put ("a note that the dentist is at three TO YOUR CALENDAR
+  for reference" needs both; `_own_places`), unless it starts exactly where the object of the note's own verb ends ("that Sam put the
+  bins OUT to your calendar" needs both; `_takes_place`: "that Sam added milk to the list", "that milk is on the list"; the verbs are
+  the row `placing_verbs`). Strict on purpose: "... to the calendar you wanted" asks for the calendar too.
+* **A store the statement denies is not written to** (`_denied_places`). "I've added milk to your list, NOT YOUR CALENDAR" needs the list
+  receipt only. The denials are the rows `negations` and `joined_denials`; one ends with its own store, so "not to your list BUT TO YOUR
+  DIARY" needs the diary's.
+* **What a removed thing is called belongs to it** (row `title_leads`, `_unaccounted`). "I've deleted the note CALLED Water the Ferns" is one
+  removal. The name ends at a store's noun with a determiner of its own ("... and the shopping list", "... alongside your alarm").
 * **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not

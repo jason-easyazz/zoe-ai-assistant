@@ -242,6 +242,7 @@ class _Lang:
     telling_verbs: frozenset = frozenset()    # "everything you TOLD me"
     knowledge_nouns: frozenset = frozenset()  # what "on" / "of" may follow ("the INFORMATION on Quillon", "every TRACE of Quillon")
     own_things: frozenset = frozenset()       # a piece of a text or a state of talk: "the PARAGRAPH about cats", "the CONFUSION about Friday"
+    title_leads: frozenset = frozenset()      # what the NAME of a thing follows ("the note CALLED Water the Ferns")
     object_ends: frozenset = frozenset()      # where the words after a head noun begin ("the typo IN the message", "the reminder TO call")
     settling: frozenset = frozenset()         # "I've cleared that UP" settles something, it removes nothing
     not_memory_verbs: frozenset = frozenset() # a removal nobody says of a memory ("cancelled the class about pottery")
@@ -378,7 +379,7 @@ def _langs() -> tuple:
             attaching=words("attaching"), harmless_endings=words("harmless_endings"), exceptions=words("exceptions"), store_tails=words("store_tails"),
             time_openers=words("time_openers"), counts=words("counts"), time_units=words("time_units"), store_names=words("store_names"), owners=words("owners"), relative_subjects=words("relative_subjects"), plural_pointers=words("plural_pointers"),
             quoting={k: frozenset(tokenize(" ".join(v))) for k, v in (lex.get("quoting") or {}).items()},
-            describing=words("describing"),
+            describing=words("describing"), title_leads=words("title_leads"),
             joined_denials=tuple(tuple(p.split()) for p in phrases("joined_denials")),
             act_suffixes=tuple(phrases("act_suffixes")),
             adding_verbs=words("adding_verbs"), perfect_auxiliaries=words("perfect_auxiliaries"), accompanying=frozenset(phrases("accompanying")), placing=words("placing"), placing_verbs=words("placing_verbs"), long_coordinators=tuple(tuple(p.split()) for p in phrases("long_coordinators")), affirming_negations=tuple(tuple(p.split()) for p in phrases("affirming_negations")),
@@ -730,7 +731,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
                 kinds = _removal_kinds(toks, i, lang, breaks=local, forget_turn=forget_turn, beside=beside, names=ctx.names,
                                     titles=frozenset(k - offset for k in ctx.titles)) if removal \
                     else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
-                    else _named_kinds(_own_words(toks, i, local, lang), lang, tok)
+                    else _named_kinds(_own_words(toks, i, local, lang, after), lang, tok)
                 if not kinds:
                     if any(_has_phrase(padded, o) for o in lang.other_targets):
                         continue
@@ -788,7 +789,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
             continue
         kinds = _removal_kinds(toks, i, lang, breaks=local, passive=not active, forget_turn=forget_turn, beside=beside, names=ctx.names,
                                     titles=frozenset(k - offset for k in ctx.titles)) if removal \
-            else (verb_kind,) if own else _named_kinds(_own_words(toks, i, local, lang), lang, tok)
+            else (verb_kind,) if own else _named_kinds(_own_words(toks, i, local, lang, after), lang, tok)
         # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
         implied = bool(progressive and implied_kind and cued)
         if not pre and not part.joined and not _completion_ellipsis(toks[i + 1:], bool(set(kinds) - {UNTARGETED}) or implied, lang):
@@ -928,10 +929,16 @@ def _content_from(toks: list, i: int, lang: "_Lang") -> int:
     return len(toks)
 
 
-def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang") -> str:
+def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang", after: list = ()) -> str:
     """The statement without what its note SAYS (``_content_from``): "a note that you can't attend THE MEETING" writes no meeting. Something new
     joined behind it is named again ("a note that you like tea AND A REMINDER for five", "along WITH A REMINDER"), and so is what a further
-    act names that ``_parts`` did not split off ("Made a note that you like tea and DELETED the reminder")."""
+    act names that ``_parts`` did not split off ("Made a note that you like tea and DELETED the reminder"). A store it DENIES is not written to
+    (``_denied_places``), and the one a next clause sets against that is ("not to your list BUT TO YOUR DIARY": ``after``)."""
+    denied = _denied_places(toks, i, lang)
+    other = next((m for m, t in enumerate(after) if not (t in lang.joiner_firsts | lang.placing or lang.is_modifier(t))), len(after)) if denied else 0
+    instead = list(after[other:]) if denied and other < len(after) and _names_a_store(after, other, toks[i], lang) and not _own_statement(after[other:], lang) else []
+    toks, breaks = [t for k, t in enumerate(toks) if k not in denied], frozenset(b - sum(d < b for d in denied) for b in breaks)
+
     def new(k: int) -> bool:
         beside = " ".join(toks[k - 2:k]) in lang.accompanying
         if not (beside or toks[k - 1] in lang.coordinators or k in breaks):
@@ -940,23 +947,43 @@ def _own_words(toks: list, i: int, breaks: frozenset, lang: "_Lang") -> str:
         return toks[act] in lang.verbs or (_names_a_store(toks, k, toks[i], lang) and not _own_statement(toks[k:], lang))
     start = _content_from(toks, i, lang)
     end = next((k for k in range(start + 2, len(toks)) if new(k)), len(toks))
-    return " " + " ".join(toks[:start] + toks[_placed_from(toks, start, end, lang):end] + toks[end:]) + " "
+    return " " + " ".join(toks[:start] + _own_places(toks, start, end, lang) + toks[end:] + instead) + " "
 
 
-def _placed_from(toks: list, start: int, end: int, lang: "_Lang") -> int:
-    """Where the words of a note (``toks[start:end]``) end because the writing verb's own store follows them: "I've added a note that the dentist
-    is at three TO YOUR CALENDAR"; ``end`` when none does."""
-    last = end - 2 if " ".join(toks[end - 2:end]) in lang.accompanying else end
-    for k in range(last - 2, start + 1, -1):
+def _denied_places(toks: list, i: int, lang: "_Lang") -> frozenset:
+    """The indexes of each store the statement says the verb at ``toks[i]`` did NOT write to, with the denial in front: "to your list, NOT YOUR
+    CALENDAR", "RATHER THAN TO YOUR DIARY". Only adverbs and a place word stand between, and the denial ends with that store ("not your list
+    BUT YOUR DIARY")."""
+    named = tuple(tuple(p.split()) for phrases_ in lang.targets.values() for p in phrases_)
+
+    def run(r: int) -> int:
+        return max([_store_run(toks, r, "", lang), *(r + len(p) for p in named if _at(toks, r, (p,)))])
+    out: set = set()
+    for k in range(i + 1, len(toks)):
+        n = next((len(d) for d in lang.joined_denials if _at(toks, k, (d,))), 0) or int(toks[k] in lang.negations)
+        m = k + n
+        while n and m < len(toks) and (lang.is_modifier(toks[m]) or toks[m] in lang.placing):
+            m += 1
+        if not n or m >= len(toks):
+            continue
+        at = next((r for r in range(m, min(m + 4, len(toks))) if run(r) > r), -1)
+        if at == m or (at > m and _singled_out(toks[m:m + 1], lang) and not set(toks[m:at]) & (lang.attaching | lang.coordinators)):
+            out |= set(range(k, run(at)))
+    return frozenset(out)
+
+
+def _own_places(toks: list, start: int, end: int, lang: "_Lang") -> list:
+    """The words of a note (``toks[start:end]``) that say where the WRITING verb put it, wherever they stand in them: "I've added a note that the
+    dentist is at three TO YOUR CALENDAR for reference". A place the note's own verb takes is not one (``_takes_place``)."""
+    out: list = []
+    for k in range(start + 2, end - 2):
         if toks[k] not in lang.placing or not _singled_out(toks[k + 1:k + 2], lang):
             continue
-        at = next((m for m in range(k + 2, min(k + 5, last)) if _store_run(toks, m, "", lang) > m), last)
-        stop = _store_run(toks, at, "", lang) if at < last else last
-        if set(toks[at:stop]) & lang.store_names and not set(toks[k + 1:at]) & lang.attaching and all(
-                toks[m] in lang.harmless_endings | lang.attaching | lang.second_person | lang.coordinators or lang.is_modifier(toks[m])
-                or _is_time(toks, m, lang) or _store_run(toks, m, "", lang) > m for m in range(stop, last)):
-            return end if _takes_place(toks, start, k, lang) else k
-    return end
+        at = next((m for m in range(k + 2, min(k + 5, end)) if _store_run(toks, m, "", lang) > m), end)
+        stop = min(end, _store_run(toks, at, "", lang)) if at < end else end
+        if set(toks[at:stop]) & lang.store_names and not set(toks[k + 1:at]) & lang.attaching and not _takes_place(toks, start, k, lang):
+            out += toks[k:stop]
+    return out
 
 
 def _takes_place(toks: list, start: int, k: int, lang: "_Lang") -> bool:
@@ -1100,7 +1127,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
 def _description(part: list, lang: "_Lang") -> tuple:
     """``(where the description of the removed ITEM ``part`` begins, its last words)``: what it is about, with, for ... ("the note about TEA").
     No words when nothing describes it, or when they name the store it came out of ("the meeting from YOUR CALENDAR")."""
-    at = [k for k, t in enumerate(part) if k and t in lang.describing]
+    at = [k for k, t in enumerate(part) if k and t in lang.describing | lang.title_leads]
     if not at or (part[at[-1]] in lang.containers and _named_kinds(" " + " ".join(part[at[-1] + 1:]) + " ", lang)):
         return 0, []
     return at[0], part[at[-1] + 1:]
@@ -1184,7 +1211,7 @@ def _unaccounted(part: list, verb: str, lang: "_Lang", names: frozenset) -> int:
         return next((m for m in range(2, len(part)) if part[m] in lang.universals - lang.adverbs - lang.object_ends
                      or (_opens_thing(part, m, lang) and _store_run(part, m + 1, verb, lang) > m + 1)), len(part))
     phrase, strict, opened, odd, told, last, act = "object", False, True, None, None, -1, 0
-    k = 0
+    k = titled = 0
     while k < len(part):
         t, after = part[k], part[k + 1] if k + 1 < len(part) else ""
         run = _store_run(part, k, verb, lang)
@@ -1207,6 +1234,20 @@ def _unaccounted(part: list, verb: str, lang: "_Lang", names: frozenset) -> int:
             if k and t in lang.universals - lang.free_relatives and part[k - 1] not in lang.abouts | {"for"} and (
                     phrase in ("place", "topic") and (t not in lang.adverbs or _has_topic(part[k:], lang))):
                 return k - 1 if part[k - 1] in lang.attaching else k     # "aside FROM EVERYTHING about ...": no place at all
+        elif t in lang.title_leads and k and k >= titled:
+            # "called WATER THE FERNS": all of it is the thing's name, up to a store's noun with a determiner of its own ("called Ferns
+            # ALONGSIDE YOUR ALARM"; not the one object of its first word, "called MOVE THE MEETING"); how that is joined is judged below
+            phrase, strict, opened, last = "topic", False, False, k
+            titled = next((m for m in range(k + 3, len(part)) if _names_a_store(part, m, verb, lang)
+                           or (part[m] in lang.universals - lang.free_relatives and _has_topic(part[m:], lang))), len(part))
+            if titled < len(part):
+                if titled > k + 3 and part[titled - 2] in lang.exceptions:
+                    titled -= 1                             # "INSTEAD of your alarm"
+                elif part[titled - 1] in {"to", "of", "by"}:
+                    return titled                           # "ON TOP OF your alarm", "NEXT TO ..."
+                titled -= 1
+            k = titled
+            continue
         elif k and t in lang.exceptions and phrase != "told":
             return k
         elif t in lang.pointers and opened:
