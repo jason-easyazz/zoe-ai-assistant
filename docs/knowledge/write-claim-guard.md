@@ -254,8 +254,8 @@ removed.
   of keeping in mind ("noted that ..."). A new claim behind it still counts ("... and deleted the reminder", "... and a reminder for five"). A determined
   thing is one behind ANY word of `_Lang.singling` ("your", "the last", "two"): the one set; a reader with a word list of its own fails
   `test_no_reader_has_a_determiner_list_of_its_own`. A store at the
-  very end is where the note was put ("a note that the dentist is at three TO YOUR CALENDAR" needs both), unless the note's own verb takes it
-  (`_takes_place`: "that Sam added milk to the list", "that milk is on the list"; the verbs are the row `placing_verbs`).
+  very end is where the note was put ("a note that the dentist is at three TO YOUR CALENDAR" needs both), unless it starts exactly
+  where the object of the note's own verb ends ("that Sam put the bins OUT to your calendar" needs both; `_takes_place`: "that Sam added milk to the list", "that milk is on the list"; the verbs are the row `placing_verbs`).
 * **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not

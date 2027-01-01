@@ -1445,7 +1445,8 @@ def test_the_card_that_says_it_beside_a_note_says():
 # ... and the store at the very END of what a note says is where the note was put, unless a verb of its own takes it
 WRITERS = ["I've added", "I've put", "I've saved", "I've made", "I'll add", "I've popped"]
 STORES = {"calendar": "calendar", "diary": "calendar", "shopping list": "list", "family schedule": "calendar"}
-OWN_PLACE = ["Sam added milk", "Robin and Sam put the milk", "the milk was added by Sam", "milk is", "milk isn't", "it's still", "Sam will write milk"]
+OWN_PLACE = ["Sam added milk", "Robin and Sam put the milk", "the milk was added", "Sam has added it", "Sam added Robin's milk", "Sam will write milk"]
+IS_THERE = ["milk is", "milk isn't", "it's still"]                # (nothing is TO a calendar)
 
 
 @pytest.mark.parametrize("determiner", sorted(EN.singling - EN.pronouns))
@@ -1455,7 +1456,8 @@ def test_the_store_at_the_end_of_what_a_note_says_needs_its_receipt(determiner):
         if (n + at) % 8:
             continue
         outer = f"{writer} a note that the dentist is at three {place} {determiner} {store}."
-        inner = f"{writer} a note that {OWN_PLACE[(n + at) % 7]} {place} {determiner} {store}."
+        own = OWN_PLACE if place == "to" else OWN_PLACE + IS_THERE
+        inner = f"{writer} a note that {own[(n + at) // 8 % len(own)]} {place} {determiner} {store}."
         assert _kinds(outer) == {"note", kind}, outer
         assert _kinds(inner) == {"note"}, inner
         if (n + at) % 96 == 0:
@@ -1466,13 +1468,44 @@ def test_the_store_at_the_end_of_what_a_note_says_needs_its_receipt(determiner):
 @pytest.mark.parametrize("kinds,reply", [
     ("note calendar", "I've added a note that the dentist is at three to your calendar."), ("note", "I've made a note that Sam added milk to the list."),
     ("note calendar", "I've added a note that the dentist is booked at three to your calendar."), ("note calendar", "I've added a note that the book club is at three to your calendar."),
-    ("note calendar", "I've added a note that Sam put the bins on the kerb to your calendar."), ("note", "I've made a note that Sam has booked the dentist in the calendar."),
+    ("note calendar", "I've added a note that Sam put the bins on the kerb to your calendar."), ("note", "I've made a note that Sam has booked the dentist in the calendar."), ("note calendar", "I've added a note that Sam put the bins out to your calendar."),
+    ("note calendar", "I've added a note that Robin is away to your calendar."), ("note calendar", "I've added a note that the dentist is booked to your calendar."),
+    ("note calendar", "I've added a note that Sam logged on to your calendar."), ("note", "I've made a note that Sam added the shopping list to the diary."),
+    ("note calendar", "I've added a note that you like the book club to your calendar."),
     ("note calendar timer", "I've added a note that the dentist is at three to your calendar along with a timer."),
     ("note calendar", "I've added a note that the dentist is at three to the family calendar for Friday."), ("note calendar", "I've added a note that you're at Robin's to your calendar."),
     ("note", "I've made a note that you have a meeting and it's on your calendar."), ("note", "I've made a note that you can't come to the meeting."),
 ])
 def test_whose_place_it_is_at_the_end_of_what_a_note_says(kinds, reply):
     _needs(reply, set(kinds.split()))
+
+
+# verb + its one object + the store is the note's own; verb + object + ANY word + the store is not (every verb of the row)
+OBJECTS = ["milk", "the bins", "it", "Robin's coat", "those", "everything"]
+BETWEEN = ["out", "away", "back", "outside", "early", "today", "at three", "for Robin", "plimbly", "when Robin asked", "that Robin wanted"]
+
+
+@pytest.mark.parametrize("verb", sorted(EN.placing_verbs))
+def test_only_a_store_right_behind_the_object_is_the_notes_own(verb):
+    at = sorted(EN.placing_verbs).index(verb)
+    places = [p for p in ("to", "on", "in") if p != "to" or (EN.verbs.get(verb) or EN.promise_verbs.get(verb) or ("",))[0] != "calendar"]
+    for n, thing in enumerate(OBJECTS):
+        reply = f"I've made a note that Sam {verb} {thing} {places[n % len(places)]} the calendar."
+        assert _kinds(reply) == {"note"}, reply
+        for m, between in enumerate(BETWEEN):
+            loose = f"I've made a note that Sam {verb} {thing} {between} {places[(n + m) % len(places)]} the calendar."
+            assert _kinds(loose) >= {"note", "calendar"}, loose
+            if (at + n * len(BETWEEN) + m) % 66 == 0:
+                _needs(loose, _kinds(loose))
+        if at % 6 == n:
+            _needs(reply, {"note"})
+
+
+def test_control_when_any_earlier_verb_takes_the_place_the_bins_pass(monkeypatch):
+    reply = "I've added a note that Sam put the bins out to your calendar."
+    assert _whole_and_streamed(reply, ("note",)) != reply
+    monkeypatch.setattr(g, "_object_end", lambda toks, m, lang: max(k for k, t in enumerate(toks) if t in lang.placing))
+    assert _whole_and_streamed(reply, ("note",)) == reply
 
 
 def test_control_without_the_place_a_note_says_the_dentist_passes(monkeypatch):

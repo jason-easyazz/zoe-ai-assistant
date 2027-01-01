@@ -960,14 +960,32 @@ def _placed_from(toks: list, start: int, end: int, lang: "_Lang") -> int:
 
 
 def _takes_place(toks: list, start: int, k: int, lang: "_Lang") -> bool:
-    """The place at ``toks[k]`` belongs to what the note says: its own verb takes it ("that Sam ADDED milk to the list", "that milk IS on the
-    list"). A verb takes one place, and a booking is made IN a calendar, not TO it ("that the dentist is BOOKED at three to your calendar")."""
+    """The place at ``toks[k]`` belongs to what the note says: it starts exactly where the object of the note's own verb ends ("that Sam ADDED
+    MILK to the list", "that the milk WAS ADDED to the list"), or the thing IS there ("that milk IS on the list"). Anything in between ("that
+    Sam put the bins OUT to your calendar") leaves it to the verb that wrote the note. Nothing is, or is booked, TO a calendar."""
     before = next((t for t in reversed(toks[start + 1:k]) if not lang.is_modifier(t) and t not in lang.determining), "")
-    if before in lang.auxiliaries | lang.passive_state | lang.negations or re.sub(r"'(?:s|re)$", "", before) in (lang.subjects | lang.relative_subjects | lang.second_person) - {before}:
+    if toks[k] != "to" and (before in lang.auxiliaries | lang.passive_state | lang.negations
+                            or re.sub(r"'(?:s|re)$", "", before) in (lang.subjects | lang.relative_subjects | lang.second_person) - {before}):
         return True
     return any(toks[m] in lang.placing_verbs and not _opens_thing(toks, m - 1, lang)
                and not (toks[k] == "to" and (lang.verbs.get(toks[m]) or ("",))[0] == "calendar")
-               and not any(toks[x] in lang.placing and _singled_out(toks[x + 1:x + 2], lang) for x in range(m + 1, k)) for m in range(start + 1, k))
+               and _object_end(toks, m, lang) == k for m in range(start + 1, k))
+
+
+def _object_end(toks: list, m: int, lang: "_Lang") -> int:
+    """Where the object of the verb at ``toks[m]`` ends: ONE plain thing ("milk", "the milk", "Robin's milk", "the shopping list", "it"), none for
+    a passive ("was ADDED"). Strict: no word is known to be a second noun, so in "the oat milk" as in "the bins out" it ends at the first."""
+    if toks[m - 1] in lang.passive_state | lang.passive_past | lang.passive_done:
+        return m + 1
+    alone = lang.pointers | lang.universals | (lang.singling - lang.determining)       # "IT", "THOSE", "EVERYTHING", "TWO": a thing with no noun
+    n = m + 1
+    if n < len(toks) and toks[n] in alone:
+        return n + 1
+    if n < len(toks) and _singled_out(toks[n:n + 1], lang):
+        n += 1
+    if n >= len(toks) or toks[n] in lang.attaching | lang.singling | lang.harmless_endings | lang.auxiliaries or lang.is_modifier(toks[n]) or _is_time(toks, n, lang):
+        return -1
+    return max(n + 1, _store_run(toks, n, "", lang))
 
 
 def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:
