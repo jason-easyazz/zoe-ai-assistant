@@ -48,6 +48,11 @@ class Pending:
     erased: int = 0                    # the member's erase generation when they asked
     task: Optional[asyncio.Task] = None
     sent: bool = False
+    late: bool = False
+
+
+class TooLate(Exception):
+    """The time ran out on the way to the post: nothing was sent."""
 
 
 _PENDING: dict[str, Pending] = {}
@@ -114,7 +119,7 @@ async def offer(devices: list, intent: Any, action: str, *, acted: Optional[list
             if acted is not None:
                 continue
             raise
-        if await _secure(eid, name):
+        if _way_in(eid, name):
             continue                   # never done later, when nobody may be watching: today's answer
         # the LATEST request is the one kept, with its own caller (this turn's context), panel and permission. The same one from the
         # same person is not a new one: its time is not extended
@@ -138,12 +143,16 @@ async def offer(devices: list, intent: Any, action: str, *, acted: Optional[list
     return " ".join(lines) or None
 
 
+def _way_in(entity_id: str, name: str) -> bool:
+    """A lock, a door, a cover, an alarm, by its domain or a switch named like one. Nothing is read: this is the reply path's check."""
+    return bool(home_devices.fixed_kind(entity_id)
+                or (not entity_id.startswith(("light.", "climate.")) and _WAY_IN.search(f"{name} {entity_id}")))
+
+
 async def _secure(entity_id: str, name: str) -> bool:
-    """A lock, a door, a cover, an alarm (by its domain, by what the household says it is, or a switch named like one): never kept,
-    in either direction. Not knowing is yes."""
-    if home_devices.fixed_kind(entity_id):
-        return True
-    if not entity_id.startswith(("light.", "climate.")) and _WAY_IN.search(f"{name} {entity_id}"):
+    """``_way_in``, or the household calls it a lock or a cover (a stored row, so the background task's check, never the reply's):
+    never done later, in either direction. Not knowing is yes."""
+    if _way_in(entity_id, name):
         return True
     try:
         key = entity_id.strip().lower()
@@ -177,6 +186,9 @@ def sending(entity_id: Any) -> None:
     if p is None:
         return
     if p.task is asyncio.current_task():
+        if time.monotonic() >= p.deadline:       # judged HERE, after everything that is awaited on the way to the post
+            p.late = True
+            raise TooLate()
         p.sent = True                  # our own command: from here it can no longer be called off
         del _PENDING[p.entity_id]
     else:
@@ -189,6 +201,8 @@ def sending(entity_id: Any) -> None:
 async def _run(p: Pending) -> None:
     ended, value = "expired", None
     try:
+        if await _secure(p.entity_id, p.name):   # first of all: until this is known nothing is tried
+            p.deadline, ended = 0.0, "by_hand"
         while (left := p.deadline - time.monotonic()) > 0:
             await asyncio.sleep(min(POLL_S, left))
             row = await _row(p.entity_id)
@@ -216,8 +230,9 @@ async def _row(entity_id: str) -> Optional[dict]:
 async def _act(p: Pending, row: dict) -> tuple:
     if not await _still_allowed(p):
         return "not_allowed", None
-    if await _secure(p.entity_id, p.name):                  # the household may have said so since
-        return "failed", None
+    now_called = str((row.get("attributes") or {}).get("friendly_name") or "")
+    if await _secure(p.entity_id, f"{p.name} {now_called}"):      # it may have been renamed, or called a lock, since
+        return "by_hand", None
     value = _asked_value(p.action, p.intent)
     if p.action in home.CLIMATE_SETTINGS:
         device, why = {**home._device_from_climate(row), "name": p.name}, ""
@@ -233,14 +248,12 @@ async def _act(p: Pending, row: dict) -> tuple:
 
         if os_shadow.area_on("home"):
             body["check_limits"] = True
-    if time.monotonic() >= p.deadline:                      # the reads above took the rest of the time
-        return "too_late", None
     try:
         await home._ha_post(home_control.DEVICE, body)      # the one sender: the adults-only check and the kernel, asked afresh
     except kernel_door.Refused:
         return "not_allowed", None
     if not p.sent:
-        return "failed", None
+        return ("too_late" if p.late else "failed"), None
     for _ in range(CONFIRM_READS):
         await asyncio.sleep(CONFIRM_EVERY_S)
         now = await _row(p.entity_id)
@@ -302,6 +315,7 @@ def _line(p: Pending, ended: str, value: Any) -> str:
             "unconfirmed": f"{p.name} came back and I tried to {do}, but I can't tell whether it worked.",
             "not_allowed": f"{p.name} is connected again, but I'm not allowed to {do} for you, so I haven't.",
             "failed": f"{p.name} is connected again, but I couldn't {do}.",
+            "by_hand": f"{p.name} isn't something I do later on my own, so I didn't {do}. Ask me again when it's connected.",
             "too_late": f"{p.name} came back too late, so I didn't {do}. I've stopped trying.",
             "expired": f"{p.name} still isn't connected, so I didn't {do}. I've stopped trying."}[ended]
 
@@ -340,6 +354,13 @@ async def _tell(p: Pending, ended: str, value: Any) -> None:
 
 def _who(member: Optional[str], panel: str) -> tuple:
     return ("member", member) if member else ("panel", panel)
+
+
+def forget_user(user_id: str) -> None:
+    """A member is forgotten: nothing of theirs waits and no ending is kept for them."""
+    for p in [p for p in _PENDING.values() if p.member == user_id]:
+        _drop(p)
+    _OWED.pop(("member", user_id), None)
 
 
 def owed() -> str:

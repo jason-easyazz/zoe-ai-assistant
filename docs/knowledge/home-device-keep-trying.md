@@ -21,19 +21,21 @@ Owner decision 2027-01-02: "Keep trying". Device integrations drop out for minut
 | Another command for that device, from anyone who may send it | replaces the kept one (the one sender, `home_control.send`, drops it too) |
 | "stop", "cancel", "never mind" | calls off what this person, or this panel, asked for. "Stop trying" and "cancel the heater" work from anywhere. Needs no permission: it only prevents something. A bare "stop" with music or a timer going also stops that |
 | The device is back | permission is judged again, the command is sent once, then the device's state is read (up to 5 times). Only that state makes it "done"; otherwise "I can't tell whether it worked" |
-| It is back, but the time ran out while that was being checked | "... came back too late, so I didn't turn it on." Nothing is sent |
+| It is back, but the time ran out on the way to sending (judged last, right before the post) | "... came back too late, so I didn't turn it on." Nothing is sent |
 | The time ends | "... still isn't connected, so I didn't turn it on. I've stopped trying." |
 
-**Cost.** Nothing on the reply path but the permission ask. In the background, one read of one device every 10 seconds.
+**Cost.** Nothing on the reply path but the permission ask (with the home door on, that is the door's own read and ask, per device). In the background, one read of one device every 10 seconds.
 
 **Permission.** Asked when the command is given (with the Zoe OS home door on, that ask is closed as not sent, so the ledger shows
 one extra ask) and again before it is sent: the member's account is read afresh, or the panel's credential is judged as at the start
 of a turn; then the adults-only check and the home door decide as for any command. The task runs in the turn's own context, so the
 action is the requester's.
 
-**Never kept: locks, doors, covers, alarms**, in either direction (`_secure`, asked when kept and again before sending): by the
-entity's domain, by what the household calls the device (`home_devices`), or a switch named like a way in. A kind that cannot be
-read counts as one. The caller gets today's answer.
+**Never kept: locks, doors, covers, alarms**, in either direction. By the entity's domain, or a switch named like a way in
+(`_way_in`, nothing read): the caller gets today's answer. By what the household calls the device (`home_devices`, a stored row):
+read by the background task before it looks at the device at all, never on the reply path, so she has said she will keep trying and
+then says "... isn't something I do later on my own". Both are judged again, with the device's name at that moment, before sending.
+A kind that cannot be read counts as one.
 
 **Telling.** At a panel: that panel's speaker queue (`voice_announce`, trigger `device_retry`, panel-scoped), the lane a timer's
 ending uses. It answers something a person there asked, so it does not read `ZOE_PROACTIVE_SPOKEN`. In quiet hours, or when asked

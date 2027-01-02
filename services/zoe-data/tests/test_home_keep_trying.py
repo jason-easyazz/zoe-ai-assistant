@@ -6,18 +6,24 @@ Controls run (break the line, the named test goes red):
   * ``if now is not None and _took(...)`` -> ``if now is not None`` in ``_act``: test_never_said_done_before_the_device_shows_it
   * ``p.task.cancel()`` dropped from ``_drop``: test_stop_calls_it_off, test_a_newer_command_replaces_it
   * ``if not await _still_allowed(p)`` -> ``if False``: test_permission_is_judged_again_before_sending
-  * ``flag("ZOE_HOME_KEEP_TRYING") and`` -> ``True and`` at any one of the resolver's four calls: test_flag_off_is_todays_answer
+  * ``flag("ZOE_HOME_KEEP_TRYING") and`` -> ``True and`` at any one of the resolver's four calls, or ``if flag(...)`` -> ``if True``
+    at either in ``home_control.send``: test_flag_off_is_todays_answer / test_every_way_into_the_module_is_behind_the_flag
   * ``(key, member, panel)`` and the ``_drop(old)`` after it -> a repeat by anyone keeps the old entry:
     test_the_latest_requester_is_the_one_judged_and_told
   * ``home_control_verdict() is False`` put back in ``tier``: test_stopping_needs_no_permission
-  * ``if time.monotonic() >= p.deadline`` -> ``if False`` in ``_act``: test_back_too_late_sends_nothing
-  * ``if await _secure(eid, name)`` -> ``if False`` in ``offer``: test_a_lock_or_a_door_is_never_kept; the one in ``_act``:
-    test_a_device_called_a_lock_while_it_waits_is_not_sent
+  * ``if time.monotonic() >= p.deadline`` moved from ``sending`` back to before the post call in ``_act``:
+    test_back_too_late_sends_nothing
+  * ``if _way_in(eid, name)`` -> ``if False`` in ``offer``: test_a_switch_named_like_a_way_in_is_never_kept; -> ``if await
+    _secure(eid, name)``: test_the_reply_waits_for_no_read; ``_secure`` -> ``False`` in ``_run``:
+    test_one_the_household_calls_a_lock_is_never_tried; ``now_called`` dropped in ``_act``:
+    test_a_device_that_becomes_a_way_in_while_it_waits_is_not_sent
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -243,16 +249,39 @@ def test_the_latest_requester_is_the_one_judged_and_told(house, monkeypatch, sec
     assert (told["user_id"], told["panel_id"]) == (second or "guest", PANEL_2) and len(house.sent) == 1
 
 
-def test_back_too_late_sends_nothing(house, monkeypatch):
-    """The time ran out while the state or the permission was being read."""
-    real = hkt._still_allowed
+def scripted_door(monkeypatch, refuse_from=99):
+    """The kernel's home door on, its two calls replaced: asks are allowed until the ``refuse_from``-th."""
+    import os_shadow
 
-    async def slow(p):
-        ok = await real(p)
-        p.deadline = 0.0
-        return ok
+    asks, reports = [], []
 
-    monkeypatch.setattr(hkt, "_still_allowed", slow)
+    async def ask_door(area, verb, person, **ids):
+        asks.append((person, ids.get("target")))
+        return ("refuse", "adults_only", None, None) if len(asks) >= refuse_from else ("allow", "-", len(asks), {})
+
+    monkeypatch.setenv("ZOE_OS_HOME", "kernel")
+    monkeypatch.setattr(os_shadow, "ask_door", ask_door)
+    monkeypatch.setattr(os_shadow, "report_door", lambda area, ask, outcome, stamps=None: reports.append((ask, outcome)))
+    return asks, reports
+
+
+@pytest.mark.parametrize("slow", ["permission", "adults-only check", "home door"])
+def test_back_too_late_sends_nothing(house, monkeypatch, slow):
+    """The time runs out inside something awaited on the way to the post, the last of them included."""
+    import action_doors
+
+    reports = scripted_door(monkeypatch)[1] if slow == "home door" else None
+    where, name = {"permission": (hkt, "_still_allowed"), "adults-only check": (home_opening, "refused"),
+                   "home door": (action_doors, "before_home")}[slow]
+    real = getattr(where, name)
+
+    async def takes_the_rest(*a, **k):
+        out = await real(*a, **k)
+        for p in hkt._PENDING.values():
+            p.deadline = 0.0
+        return out
+
+    monkeypatch.setattr(where, name, takes_the_rest)
 
     async def go():
         await say("turn_on", HEATER)
@@ -260,21 +289,12 @@ def test_back_too_late_sends_nothing(house, monkeypatch):
         await until(lambda: lines(house))
     turn(go)
     assert house.sent == [] and lines(house) == ["Den Heater came back too late, so I didn't turn it on. I've stopped trying."]
+    assert reports in (None, [(1, "failed"), (2, "failed")])               # the kernel's ask is closed, not left open
 
 
 @pytest.mark.parametrize("action", ["turn_on", "turn_off"])
-@pytest.mark.parametrize("how", ["named", "called a lock", "called a cover", "unreadable"])
-def test_a_lock_or_a_door_is_never_kept(house, monkeypatch, how, action):
-    """Nothing security-class is done later: a switch named like a way in, one the household calls a lock or a cover, or one whose
-    kind cannot be read. (A ``lock.*`` / ``cover.*`` is not in the resolver's device list at all; ``fixed_kind`` covers it.)"""
-    if how == "named":
-        house.names[HEATER] = "Garage Door"
-    elif how == "unreadable":
-        async def broken(ids, db=None):
-            raise OSError("no table")
-        monkeypatch.setattr(home_devices, "_read", broken)
-    else:
-        house.told.kinds[HEATER] = (how.rsplit(" ", 1)[1], None)
+def test_a_switch_named_like_a_way_in_is_never_kept(house, action):
+    house.names[HEATER] = "Garage Door"
 
     async def go():
         assert (await say(action, HEATER)).endswith("looks offline right now.") and hkt._PENDING == {}
@@ -282,6 +302,45 @@ def test_a_lock_or_a_door_is_never_kept(house, monkeypatch, how, action):
         await asyncio.sleep(0.05)
     turn(go)
     assert house.sent == [] and lines(house) == []
+
+
+@pytest.mark.parametrize("how", ["lock", "cover", "unreadable"])
+def test_one_the_household_calls_a_lock_is_never_tried(house, monkeypatch, how):
+    """That is a stored row, so the background task reads it, before it looks at the device even once. She says so."""
+    if how == "unreadable":
+        async def broken(ids, db=None):
+            raise OSError("no table")
+        monkeypatch.setattr(home_devices, "_read", broken)
+    else:
+        house.told.kinds[HEATER] = (how, None)
+
+    async def go():
+        await say("turn_on", HEATER)
+        house.state[HEATER] = "off"
+        await until(lambda: lines(house))
+    turn(go)
+    assert house.sent == [] and hkt._PENDING == {} and f"/entities/{HEATER}" not in house.reads
+    assert lines(house) == ["Den Heater isn't something I do later on my own, so I didn't turn it on. Ask me again when it's connected."]
+
+
+def test_the_reply_waits_for_no_read(house, monkeypatch):
+    """The stored kind is read by the background task: the reply is out while that read is stuck, and nothing is tried until it is in."""
+    async def go():
+        ready = asyncio.Event()
+
+        async def stuck(ids, db=None):
+            await ready.wait()
+            return {}
+
+        monkeypatch.setattr(home_devices, "_read", stuck)
+        assert "keep trying" in await asyncio.wait_for(say("turn_on", HEATER), 1)
+        house.state[HEATER] = "off"
+        await asyncio.sleep(0.05)
+        assert house.sent == [] and f"/entities/{HEATER}" not in house.reads
+        ready.set()
+        await until(lambda: lines(house))
+    turn(go)
+    assert len(house.sent) == 1
 
 
 def test_every_secure_domain_counts_and_an_indoor_light_does_not(house):
@@ -293,14 +352,19 @@ def test_every_secure_domain_counts_and_an_indoor_light_does_not(house):
     turn(go)
 
 
-def test_a_device_called_a_lock_while_it_waits_is_not_sent(house):
+@pytest.mark.parametrize("how", ["renamed", "called a lock"])
+def test_a_device_that_becomes_a_way_in_while_it_waits_is_not_sent(house, how):
     async def go():
         await say("turn_on", HEATER)
-        house.told.kinds[HEATER] = ("lock", None)
+        await until(lambda: f"/entities/{HEATER}" in house.reads)           # the first check is past
+        if how == "renamed":
+            house.names[HEATER] = "Garage Door"
+        else:
+            house.told.kinds[HEATER] = ("lock", None)
         house.state[HEATER] = "off"
         await until(lambda: lines(house))
     turn(go)
-    assert house.sent == [] and "couldn't turn it on" in lines(house)[0]
+    assert house.sent == [] and "isn't something I do later" in lines(house)[0]
 
 
 @pytest.mark.parametrize("member", [None, "child-wren"])
@@ -409,17 +473,7 @@ def test_a_member_erased_while_it_waits_leaves_no_trace(house, monkeypatch):
 @pytest.mark.parametrize("later", ["allow", "refuse"])
 def test_with_the_kernel_door_on_it_is_asked_both_times_as_the_requester(house, monkeypatch, later):
     """The ask made when the command is given is closed ``failed`` (nothing was sent); the one before the send decides."""
-    import os_shadow
-
-    asks, reports = [], []
-
-    async def ask_door(area, verb, person, **ids):
-        asks.append((person, ids.get("target")))
-        return ("refuse", "adults_only", None, None) if later == "refuse" and len(asks) == 2 else ("allow", "-", len(asks), {})
-
-    monkeypatch.setenv("ZOE_OS_HOME", "kernel")
-    monkeypatch.setattr(os_shadow, "ask_door", ask_door)
-    monkeypatch.setattr(os_shadow, "report_door", lambda area, ask, outcome, stamps=None: reports.append((ask, outcome)))
+    asks, reports = scripted_door(monkeypatch, refuse_from=2 if later == "refuse" else 99)
 
     async def go():
         assert "keep trying" in await say("turn_on", HEATER)
@@ -567,3 +621,94 @@ def test_the_tier_is_wired_into_the_conversation_half(house, monkeypatch):
                                        extra_ctx={"panel_id": PANEL})
         assert out.tier == "home_keep_trying" and hkt._PENDING == {}
     turn(go)
+
+
+def test_forgetting_a_member_leaves_nothing_waiting_or_untold(house):
+    async def go():
+        await say("turn_on", HEATER)
+        hkt._OWED[("member", MEMBER)] = [("x", 0.0, 0)]
+        hkt._OWED[("member", OTHER)] = [("y", 0.0, 0)]
+        hkt.forget_user(MEMBER)
+        assert hkt._PENDING == {} and list(hkt._OWED) == [("member", OTHER)]
+        house.state[HEATER] = "off"
+        await asyncio.sleep(0.05)
+    turn(go)
+    assert house.sent == [] and lines(house) == []
+
+
+# ── STRUCTURE: every way into the module sits behind a flag read at that very place ───────────────────────────────────────────────
+
+MODULE = "home_keep_trying"
+
+
+def _is_flag(node):
+    """``flag("ZOE_HOME_KEEP_TRYING")`` itself, or an ``and`` with it in."""
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return any(_is_flag(v) for v in node.values)
+    return (isinstance(node, ast.Call) and (getattr(node.func, "id", None) or getattr(node.func, "attr", None)) in ("flag", "_flag")
+            and [getattr(a, "value", None) for a in node.args] == ["ZOE_HOME_KEEP_TRYING"])
+
+
+def _unguarded(tree):
+    """``(loose, wrappers)``: lines that import the module, name it as a string, or use a function that imports it, without the flag
+    read in front; and those functions. A function may import it unguarded: then every USE of the function must be guarded."""
+    up = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+
+    def guarded(node):
+        while node in up:
+            child, node = node, up[node]
+            if isinstance(node, ast.If) and child in node.body and _is_flag(node.test):
+                return True
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And) \
+                    and any(_is_flag(v) for v in node.values[:node.values.index(child)]):
+                return True
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                return False           # a guard around a definition says nothing about when it is called
+        return False
+
+    def home(node):
+        while node in up and not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            node = up[node]
+        return getattr(node, "name", None)
+
+    loose, wrappers = [], set()
+    for n in ast.walk(tree):
+        if (isinstance(n, ast.Import) and any(a.name == MODULE for a in n.names)) or (isinstance(n, ast.ImportFrom) and n.module == MODULE) \
+                or (isinstance(n, ast.Constant) and n.value == MODULE):
+            if not guarded(n):
+                wrappers.add(home(n)) if home(n) else loose.append(n.lineno)
+    for n in ast.walk(tree):
+        if (getattr(n, "id", None) in wrappers or getattr(n, "attr", None) in wrappers) and not guarded(n):
+            loose.append(n.lineno)
+    return loose, wrappers
+
+
+def test_every_way_into_the_module_is_behind_the_flag():
+    root = Path(hkt.__file__).parent
+    uses, wrappers = {}, set()
+    for f in root.rglob("*.py"):
+        rel = f.relative_to(root)
+        if rel.parts[0] in ("tests", ".venv", "venv") or rel.name == MODULE + ".py":
+            continue
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        if MODULE in text:
+            loose, wraps = _unguarded(ast.parse(text))
+            uses[rel.as_posix()] = loose
+            wrappers |= {(rel.as_posix(), w) for w in wraps}
+    assert {f: at for f, at in uses.items() if at} == {}
+    assert {"smart_home_service.py", "home_control.py", "fast_tiers.py", "skybridge_service.py", "memory_service.py"} <= set(uses)
+    assert wrappers == {("smart_home_service.py", "_keep_trying")}          # a new one is used in its own file only, or listed here
+
+
+@pytest.mark.parametrize("bad, source", [
+    (False, "def a():\n    if flag('ZOE_HOME_KEEP_TRYING'):\n        import home_keep_trying\n        home_keep_trying.sending(1)\n"),
+    (False, "def w():\n    import home_keep_trying\ndef a():\n    return (flag('ZOE_HOME_KEEP_TRYING') and w()) or 1\n"),
+    (True, "import home_keep_trying\n"),
+    (True, "def w():\n    if flag('ZOE_HOME_KEEP_TRYING'):\n        pass\n    import home_keep_trying\ndef a():\n    w()\n"),
+    (True, "def w():\n    import home_keep_trying\ndef a():\n    return w() and flag('ZOE_HOME_KEEP_TRYING')\n"),
+    (True, "def w():\n    import home_keep_trying\ndef a():\n    if flag('ZOE_OTHER'):\n        w()\n"),
+    (True, "def w():\n    import home_keep_trying\ndef a():\n    if flag('ZOE_HOME_KEEP_TRYING'):\n        pass\n    else:\n        w()\n"),
+    (True, "def w():\n    importlib.import_module('home_keep_trying')\ndef a():\n    w()\n"),
+])
+def test_the_scan_sees_an_unguarded_way_in(bad, source):
+    assert bool(_unguarded(ast.parse(source))[0]) is bad
