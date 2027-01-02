@@ -926,3 +926,10 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
 
 - **2026-11-16** · Transcript · the manual message endpoint (`POST /sessions/{id}/messages/`) mints its id on the server, so a client that retries the same message after a lost reply writes a second row with the same words. No caller does that today (the chat page saves through the stream). The fix is a client-supplied message id with the insert idempotent on it, as the voice lane now does for a spoken turn · `services/zoe-data/routers/chat.py` · agent
 - **2026-11-16** · Transcript · the LiveKit voice lane saves no transcript row for a turn at all, so its turns are absent from history, counts, exact-words recall and "forget that" · `services/zoe-data/routers/voice_livekit.py` · owner decides whether that lane is kept; if it is, it writes through the same one-row-per-turn path
+
+## Pushes with no user scope (2027-01-02, feature/zoe-test-household-cleanup)
+
+Found while scoping the `lists` push (fixed in the same PR, `list_sharing.push_list_change`).
+
+- **2027-01-02** · Privacy, UI push · the other spoken and brain-tool pushes still have no user scope, so one member's private data can reach another member's client: a note's title (`note_created`), a journal entry's title and mood (`entry_created`), calendar titles, reminder rows, transactions; `people:created` (name, relationship) and `notification_created` (title, message) go to channel `all`, which the wall panels join · `mcp_server._notify_ui` and `intent_router._notify_ui_channel`, read from the code, not observed live · agent: address them by row in `main.internal_broadcast`, as lists are · a two-member socket test per channel shows only the owner receives a private row's push, and a household row's push is unchanged.
+- **2027-01-02** · Safety, test users · a made-up test user's home command is treated as a member's (`panel_principal.may_control_home`) and would reach the real bridge; only labs/zoe-test's own refusal stops it · `home_control.send` · agent, after #3183 lands · `home_control.send` refuses a harness-shaped id, with a test.
