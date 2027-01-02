@@ -37,10 +37,8 @@ prove that one row was written, not its words: nothing here reads content.
 
 ## 2. The fake device hub
 
-Today a made-up user's "turn on the lamp" reaches the REAL bridge: `panel_principal.may_control_home` treats it as a
-member. Only the runner's refusal of `requires_hub_fake` prevents it. The bridge address is one environment variable
-for the whole process (`ZOE_HA_BRIDGE_URL`), copied at import in `zoe_agent` and `routers/ha_control`. There is no
-per-user or per-request override.
+Home-control cases stay refused by the runner (`requires_hub_fake`). The bridge address is one environment variable for the
+whole process (`ZOE_HA_BRIDGE_URL`), with no per-user or per-request override.
 
 **Routing by user inside the live service is not recommended.** Commands share one sender (`home_control.send`), but
 reads do not (`smart_home_service._ha_get`, `home_runnables`, `mcp_server`, `panel_config`, and more), so the choice
@@ -52,9 +50,8 @@ hand with `ZOE_HA_BRIDGE_URL` at a stub on loopback, a scratch PostgreSQL databa
 person can reach it and it has no route to the real house, so nothing decides by user.
 - The stub serves `GET /entities` (with `?domain=`), `/lights`, `/switches`, `/sensors`, `/scenes` and `POST
   /devices/control`, `/scenes/activate`, for a few invented entities held in memory. The verdict is the stub's own state.
-- **The trap:** the brain sidecar calls its tools at ITS `ZOE_DATA_URL`, the live service. A lab process that used the
-  live sidecar would act on the real house through it. The lab needs its own sidecar pointed at the lab process, or must
-  refuse to start with the `flue` backend. Until then it can prove only commands answered without the brain.
+- It needs its own brain sidecar, pointed at the lab process (`ZOE_DATA_URL`), or must refuse to start with the `flue` backend.
+  Until then it can prove only commands answered without the brain.
 - It must refuse to start if the bridge address is not its stub, or the database is not the scratch one.
 
 The same process would also hold shared-list and family-calendar cases, which section 1 never can.
@@ -65,8 +62,8 @@ The same process would also hold shared-list and family-calendar cases, which se
 |---|---|---|
 | templates, claims, counts, the proof, three public cases | `labs/zoe-test` (built) | write cases |
 | follow-up 1: the forget erases the made-up user's household rows | `services/zoe-data` | the first live write case |
-| follow-up 2: a made-up user can never command the real house | `services/zoe-data` | safety, independent of this lab |
-| follow-up 3: a made-up user's list change is not broadcast | `services/zoe-data` | the first live write case |
+| follow-up 2: a further safety limit for made-up test users | tracked privately | safety, independent of this lab |
+| follow-up 3: a made-up user's list change is not sent out as a live update | `services/zoe-data` (#3200) | the first live write case |
 | the lab process and its stub | lab only | home-control cases |
 
 **Follow-up 1.** `POST /api/memories/users/{id}/forget-synthetic`, after `delete_user` and before the users-row step,
@@ -80,11 +77,9 @@ failure leaves the field out. Add the field to `test_zoe_test_reply_contract.py`
 another member's rows are byte-identical afterwards. Today nothing erases these rows (`forget_reach.py` lists lists,
 items, notes and reminders as gaps).
 
-**Follow-up 2.** `home_control.send` raises its refusal when the acting id is harness-shaped
-(`user_filters.FORGET_SYNTHETIC_RE`, which no allowlist can switch off), before the adults-only check, for every sender, whatever any flag says.
+**Follow-up 2.** One further safety limit for made-up test users is tracked privately; to be added in a follow-up PR.
 
-**Follow-up 3.** `intent_router._notify_lists_ui` broadcasts a list change, with the item's words, to every socket on the
-`lists` channel, with no user scope. Skip it for a harness-shaped id, or scope it to the list's owner.
+**Follow-up 3.** A made-up user's list change is not sent out as a live update (built in #3200).
 
 **Opening.** Once follow-ups 1 and 3 are deployed, a one-line PR sets `HOUSEHOLD_WRITES_OPEN = True`. The sealed kinds
 (`list_add`, `reminder_add`, ...) stay refused; scored write cases need a re-pinned set with these kinds.
