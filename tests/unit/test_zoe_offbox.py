@@ -252,6 +252,7 @@ def test_the411_prune_carries_exactly_the_box_retention():
     for tier in ob.RETENTION:
         lines = [ln for ln in text.splitlines() if f"--tag zoe-{tier} " in ln and "restic forget" in ln]
         assert len(lines) == 1, tier
+        assert f"--group-by {ob.FORGET_GROUP_BY} " in lines[0], tier
         flags = re.findall(r"(--keep-[a-z-]+)\s+(\S+)", lines[0])
         assert [x for f in flags for x in f] == ob.forget_flags(tier), tier
 

@@ -45,8 +45,10 @@ Commands (all print no secret; read-only towards the box's data):
     zoe_offbox.py drill [--force]  # monthly restore + checksum + retention check (zoe-backup-verify)
     zoe_offbox.py restore --identity FILE --tier T --target DIR [--snapshot ID]   # OWNER, disaster recovery
 
-Exit: 0 ok, 1 failure (alerted), 2 bad invocation / not configured, 3 refused (quiet hours, low memory, or configured but
-missing keys); ``configured`` alone answers 6 (EXIT_NOT_CONFIGURED) for not configured, so the night flow can SKIP its off-box
+Exit: 0 ok (``backup``: every tier shipped AND verified, ``verify_snapshot``), 1 failure or partial copy (alerted), 2 bad invocation /
+not configured, 3 refused quietly (night window; no alert), 4 refused LOUDLY (missing key or target, unsafe config, low memory;
+alerted). Nothing was copied on 2, 3 or 4, so none of them is a success to any reader (the unit lists no SuccessExitStatus), and
+``last_backup.json`` says ``"ok": false`` for every attempt that did not end 0. ``configured`` alone answers 6 (EXIT_NOT_CONFIGURED) for not configured, so the night flow can SKIP its off-box
 stage on a box without it instead of starting a unit that fails every night (2 stays ambiguous with argparse's bad invocation).
 """
 from __future__ import annotations
@@ -88,6 +90,11 @@ RETENTION: dict[str, dict[str, object]] = {
 }
 HOUSEHOLD_MAX_AGE_DAYS = 35          # the forget-reach bound for anything holding household words: never exceeded
 PRUNE_CADENCE_DAYS = 1               # the411 prunes daily; window + cadence must stay <= HOUSEHOLD_MAX_AGE_DAYS
+
+
+#: restic groups by host AND PATHS by default, and applies the policy per group: a moved stage dir would leave the old path's
+#: group behind for ever. One group per tier instead (host + tag), exactly as the411's prune.sh (test-pinned).
+FORGET_GROUP_BY = "host,tags"
 
 
 def forget_flags(tier: str) -> list[str]:
@@ -502,6 +509,8 @@ class NotConfigured(Exception):
 
 #: ``configured``'s answer for "off-box backup is not set up on this box" (night_window.py OFFBOX_NOT_CONFIGURED_RC; a test pins the two together)
 EXIT_NOT_CONFIGURED = 6
+EXIT_REFUSED_QUIET = 3     # the night window: expected, not alerted
+EXIT_REFUSED_LOUD = 4      # a fault the owner must fix (alerted); the same number as zoe_restore_drill.py's loud refusal
 
 
 class Refused(Exception):
@@ -713,10 +722,12 @@ def preflight(now: datetime, floor_mb: int = MEM_FLOOR_MB) -> None:
 # ── restic ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
-def restic(cfg: Config, *args: str, check: bool = True, timeout: int = 6 * 3600) -> subprocess.CompletedProcess:
-    r = subprocess.run([cfg.restic, *args], env=cfg.env, capture_output=True, text=True, timeout=timeout)
+def restic(cfg: Config, *args: str, check: bool = True, timeout: int = 6 * 3600,
+           text: bool = True) -> subprocess.CompletedProcess:
+    r = subprocess.run([cfg.restic, *args], env=cfg.env, capture_output=True, text=text, timeout=timeout)
     if check and r.returncode != 0:
-        raise RuntimeError(f"restic {args[0]} exited {r.returncode}: {r.stderr.strip()[-400:]}")
+        err = r.stderr if text else r.stderr.decode(errors="replace")
+        raise RuntimeError(f"restic {args[0]} exited {r.returncode}: {err.strip()[-400:]}")
     return r
 
 
@@ -751,6 +762,33 @@ def backup_tier(cfg: Config, tier: str, paths: list[Path]) -> str:
         if msg.get("message_type") == "summary":
             return msg["snapshot_id"]
     raise RuntimeError(f"restic backup ({tier}) printed no summary")
+
+
+def verify_snapshot(cfg: Config, tier: str, sid: str, sizes: dict[str, int], probe: str, probe_sha: str) -> list[str]:
+    """What VERIFIED means for a nightly copy, read back FROM THE TARGET (never from restic's own summary):
+
+    * listing - every file we sent (``sizes``: absolute path -> bytes) is in the snapshot, and
+    * size    - with exactly the size we sent, and
+    * checksum - one file is downloaded and its sha256 equals ours: the tier's ``MANIFEST.sha256`` (which carries the
+      sha256 of every other file), or for the artefacts tier, which has none, its smallest file.
+
+    It does not download the rest: the monthly ``drill`` restores the newest snapshots and compares every checksum.
+    Returns the problems ([] = verified). A target that cannot answer is a problem too, never a pass."""
+    what = f"{tier}: snapshot {sid[:8]} NOT verified"
+    try:
+        got = {}
+        for line in restic(cfg, "ls", "--json", sid).stdout.splitlines():
+            node = json.loads(line)
+            if node.get("type") == "file":
+                got[node["path"]] = node.get("size", 0)
+        bad = [f for f, n in sizes.items() if got.get(f) != n]
+        if bad or not sizes:
+            return [f"{what}: {len(bad)} of {len(sizes)} file(s) missing or the wrong size on the target"]
+        if hashlib.sha256(restic(cfg, "dump", sid, probe, text=False).stdout).hexdigest() != probe_sha:
+            return [f"{what}: the file read back from the target does not match its checksum"]
+    except Exception as exc:  # noqa: BLE001 - one tier's unanswered check must not stop the next tier from shipping
+        return [f"{what}: {type(exc).__name__}: {str(exc)[:200]}"]
+    return []
 
 
 # ── alerting ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -916,7 +954,8 @@ def apply_retention(cfg: Config) -> list[str]:
     """A target the box owns (a local directory): apply RETENTION itself, the same flags the411's prune.sh carries."""
     problems = []
     for tier in RETENTION:
-        r = restic(cfg, "forget", "--tag", f"zoe-{tier}", "--host", HOST_TAG, *forget_flags(tier), "--prune", check=False)
+        r = restic(cfg, "forget", "--tag", f"zoe-{tier}", "--host", HOST_TAG, "--group-by", FORGET_GROUP_BY,
+                   *forget_flags(tier), "--prune", check=False)
         if r.returncode != 0:
             problems.append(f"{tier}: retention (restic forget --prune) failed: exit {r.returncode} - "
                             "old snapshots outlive the 35-day bound until it succeeds")
@@ -964,12 +1003,35 @@ def render_plan(pl: dict[str, dict[str, dict[str, int]]]) -> str:
     return "\n".join(lines)
 
 
+def write_backup_status(p: Paths, now: datetime, status: str, problems: list[str], snaps: Optional[dict] = None) -> None:
+    """``last_backup.json``: the LATEST attempt, whatever became of it. ``ok`` is true only for a fully shipped and
+    verified run; ``last_ok`` is when that last happened. Without this a failed night left the previous night's good
+    record standing, and it read as fine."""
+    path, stamp = p.state_dir / "last_backup.json", now.isoformat(timespec="seconds")
+    try:
+        last_ok = json.loads(path.read_text()).get("last_ok")
+    except (OSError, ValueError, AttributeError):
+        last_ok = None
+    ok = status == "ok"
+    _atomic_write(path, json.dumps({"time": stamp, "ok": ok, "status": status, "last_ok": stamp if ok else last_ok,
+                                    "snapshots": snaps or {}, "problems": problems}, indent=1))
+
+
+def record_no_backup(p: Paths, now: datetime, status: str, why: str) -> None:
+    """The status of an attempt that ended without a good copy. Never raises: the exit code and the alert still stand."""
+    try:
+        write_backup_status(p, now, status, [why])
+    except OSError as exc:
+        print(f"backup status not written: {type(exc).__name__}", file=sys.stderr)
+
+
 def cmd_backup(p: Paths, cfg: Config, now: datetime) -> int:
+    write_backup_status(p, now, "running", [])      # a killed or timed-out run stays "running", ok=false
     salt = _salt(p)
     enc = age_encryptor(cfg.age, cfg.recipients)
     encb = _enc_bytes(cfg)
     problems: list[str] = []
-    result: dict = {"time": now.isoformat(timespec="seconds"), "snapshots": {}}
+    result: dict = {"snapshots": {}}
     try:
         _ship_tiers(p, cfg, now, salt, enc, encb, problems, result)
     finally:
@@ -981,8 +1043,7 @@ def cmd_backup(p: Paths, cfg: Config, now: datetime) -> int:
             except Exception as exc:  # noqa: BLE001 - never mask the tier failure that is already propagating
                 problems.append(f"retention prune failed ({type(exc).__name__})")
                 print(f"retention prune failed: {type(exc).__name__}", file=sys.stderr)
-    result["problems"] = problems
-    _atomic_write(p.state_dir / "last_backup.json", json.dumps(result, indent=1))
+    write_backup_status(p, now, "problems" if problems else "ok", problems, result["snapshots"])
     if problems:
         alert("off-box backup landed with problems: " + "; ".join(problems))
         return 1
@@ -1017,12 +1078,16 @@ def _ship_tiers(p: Paths, cfg: Config, now: datetime, salt, enc, encb, problems:
                                 + ", ".join(sorted(res.unreadable)[:5]))
             canary = write_canary(cfg, p, stage) if tier == "household" else None
             man = manifest_of(stage)
-            (stage / "MANIFEST.sha256").write_text("".join(f"{v}  {k}\n" for k, v in man.items()))
+            listing = stage / "MANIFEST.sha256"
+            listing.write_text("".join(f"{v}  {k}\n" for k, v in man.items()))
+            sizes = {str(stage / k): (stage / k).stat().st_size for k in (*man, listing.name)}
             sid = backup_tier(cfg, tier, [stage])
             _atomic_write(p.state_dir / "manifests" / f"{sid}.json",
                           json.dumps({"tier": tier, "files": man, **({"canary_sha256": canary} if canary else {})}))
+            unverified = verify_snapshot(cfg, tier, sid, sizes, str(listing), sha256_file(listing))
+            problems += unverified
             result["snapshots"][tier] = {"id": sid, "encrypted": res.encrypted, "kept": res.kept,
-                                         "removed": res.removed, "files": len(man)}
+                                         "removed": res.removed, "files": len(man), "verified": not unverified}
             print(f"{tier}: snapshot {sid[:8]} - {len(man)} files ({res.encrypted} re-encrypted, "
                   f"{res.kept} unchanged, {res.removed} removed)")
     arts = artefact_paths(p)
@@ -1035,7 +1100,11 @@ def _ship_tiers(p: Paths, cfg: Config, now: datetime, salt, enc, encb, problems:
                 if f.is_file():
                     man[str(f)] = sha256_file(f)
         _atomic_write(p.state_dir / "manifests" / f"{sid}.json", json.dumps({"tier": "artefacts", "files": man}))
-        result["snapshots"]["artefacts"] = {"id": sid, "files": len(man)}
+        sizes = {f: Path(f).stat().st_size for f in man if not Path(f).is_symlink()}    # restic stores a link as a link
+        probe = min(sizes, key=lambda f: sizes[f], default="")
+        unverified = verify_snapshot(cfg, "artefacts", sid, sizes, probe, man.get(probe, ""))
+        problems += unverified
+        result["snapshots"]["artefacts"] = {"id": sid, "files": len(man), "verified": not unverified}
         print(f"artefacts: snapshot {sid[:8]} - {len(man)} files")
     _prune_local_manifests(p, keep=200)
 
@@ -1296,17 +1365,23 @@ def main(argv: Optional[list[str]] = None) -> int:
         return cmd_drill(p, cfg, now, ns.force)
     except NotConfigured as exc:
         print(f"not configured: {exc}", file=sys.stderr)
+        if ns.cmd == "backup" and (p.config_dir / "offbox.env").is_file():    # half set up; a box never set up writes nothing
+            record_no_backup(p, now, "failed", str(exc))
         return 2
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
+        if ns.cmd == "backup":      # before the alert: nothing that breaks there may leave the old record standing
+            record_no_backup(p, now, "refused", str(exc))
         if ns.cmd in ("backup", "drill") and exc.alert:
             if isinstance(exc, KeyMissing):
                 key_alert_state(p, now, missing=True)
             else:
                 alert(f"{ns.cmd} refused on {socket.gethostname()}: {exc}")
-        return 3
+        return EXIT_REFUSED_LOUD if exc.alert else EXIT_REFUSED_QUIET
     except Exception as exc:  # noqa: BLE001
         print(f"FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if ns.cmd == "backup":
+            record_no_backup(p, now, "failed", f"{type(exc).__name__}: {str(exc)[:300]}")
         alert(f"{ns.cmd} FAILED: {type(exc).__name__}: {str(exc)[:300]}")
         return 1
 

@@ -13,9 +13,9 @@ After=network-online.target zoe-backup.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 %h/assistant/scripts/maintenance/zoe_offbox.py backup
-# exit 3 = refused inside the night window (a Persistent= catch-up after a night boot): not a unit failure.
-# A low-memory refusal is also exit 3 but alerts; the monthly drill catches backups that stop landing.
-SuccessExitStatus=3
+# NO SuccessExitStatus, on purpose: only exit 0 (every tier shipped and verified) is a good night. Every refusal (3 quiet,
+# 4 loud: a missing key, a missing target, low memory) copied nothing, and the night flow records this unit's result as the
+# stage's. (3 used to count as success for a timer's catch-up run after a night boot; this unit has had no timer since 2026-12-01.)
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

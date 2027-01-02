@@ -1,9 +1,10 @@
 """Off-box backup, readiness for the owner's target choice: the target adapters (only a LOCAL-DIRECTORY one is new; no cloud
 SDK, no network), the loud failure when the target or a key is missing, the dry-run plan (counts and sizes, never a name),
-box-side retention for a target the box owns, and the drill canary that proves an ENCRYPTED restore decrypts.
+box-side retention for a target the box owns, the drill canary that proves an ENCRYPTED restore decrypts, and the two #2516
+switch-on defects: a run that made no good copy is a failure to every reader, and retention is one group per tier.
 
 Hermetic: temp trees, a fake ``age`` / ``age-keygen`` (POSIX sh stubs that keep a recipient header, so a file encrypted to
-one key cannot be opened with another), ``restic`` never run (monkeypatched). The keys here are LAB keys made in tmp only.
+one key cannot be opened with another), ``restic`` never run (monkeypatched, or the FAKE_RESTIC stub below). The keys here are LAB keys made in tmp only.
 """
 from __future__ import annotations
 
@@ -188,7 +189,7 @@ def test_a_missing_target_disk_is_an_alerted_failure(box, monkeypatch):
         ob.load_config(p)
     sent: list[str] = []
     _main_env(monkeypatch, p, sent)
-    assert ob.main(["backup", "--ignore-window"]) == 3
+    assert ob.main(["backup", "--ignore-window"]) == 4
     assert sent and "not there" in sent[0]
 
 
@@ -203,7 +204,7 @@ def test_a_missing_key_on_a_configured_box_is_an_alerted_failure(box, monkeypatc
     assert str(p.config_dir) not in str(err.value) and key not in str(err.value)
     sent: list[str] = []
     _main_env(monkeypatch, p, sent)
-    assert ob.main(["drill", "--force", "--ignore-window"]) == 3
+    assert ob.main(["drill", "--force", "--ignore-window"]) == 4
     assert sent and str(p.config_dir) not in sent[0] and key not in sent[0]
     assert sent and "missing" in sent[0]
 
@@ -242,14 +243,14 @@ def test_missing_key_alert_cadence_and_recovery(box, monkeypatch, kind, key, com
     monkeypatch.setattr(ob, "cmd_backup", lambda *a: 0)
     monkeypatch.setattr(ob, "cmd_drill", lambda *a: 0)
     args = [command, "--ignore-window"]
-    assert ob.main(args) == 3
+    assert ob.main(args) == 4
     assert len(sent) == 1
     for days in [0, 1, 2, 3, 4, 5, 6]:
         now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc) + timedelta(days=days)
-        assert ob.main(args) == 3
+        assert ob.main(args) == 4
         assert len(sent) == 1
     now += timedelta(days=1)
-    assert ob.main(args) == 3
+    assert ob.main(args) == 4
     assert len(sent) == 2 and "weekly reminder" in sent[-1]
     key_file.write_text(contents)
     key_file.chmod(0o600)
@@ -259,7 +260,7 @@ def test_missing_key_alert_cadence_and_recovery(box, monkeypatch, kind, key, com
     assert "alert_at" not in state and "alert_since" not in state
     assert ob.main(args) == 0 and len(sent) == 3
     key_file.unlink()
-    assert ob.main(args) == 3 and len(sent) == 4  # new transition, even on the same day
+    assert ob.main(args) == 4 and len(sent) == 4  # new transition, even on the same day
     for text in sent:
         assert str(p.home) not in text and str(key_file) not in text
         assert key not in text and contents.strip() not in text
@@ -273,7 +274,7 @@ def test_missing_key_alert_retries_until_handed_off(box, monkeypatch):
     _main_env(monkeypatch, p, sent)
     monkeypatch.setattr(ob, "alert", lambda text: sent.append(text) or False)
     for _ in range(2):
-        assert ob.main(["backup", "--ignore-window"]) == 3
+        assert ob.main(["backup", "--ignore-window"]) == 4
     assert len(sent) == 2
     assert not (p.state_dir / "key_alert.json").exists()
 
@@ -323,7 +324,7 @@ def test_a_local_target_applies_the_same_retention_as_the411(box, monkeypatch):
     assert ob.apply_retention(cfg) == []
     assert [a[2] for a in calls] == [f"zoe-{t}" for t in ob.RETENTION]
     for a, tier in zip(calls, ob.RETENTION):
-        assert a[0] == "forget" and a[-1] == "--prune" and list(a[5:-1]) == ob.forget_flags(tier)
+        assert a[0] == "forget" and a[-1] == "--prune" and list(a[5:7]) == ["--group-by", "host,tags"] and list(a[7:-1]) == ob.forget_flags(tier)
     R.returncode = 1
     assert len(ob.apply_retention(cfg)) == len(ob.RETENTION)                    # a failed prune is a reported problem
 
@@ -368,3 +369,173 @@ def test_the_drill_key_cannot_open_household_ciphertext(box, tmp_path):
     stage.mkdir()
     (stage / ob.DRILL_CANARY).write_bytes(dst.read_bytes())                      # pretend the household file were the canary
     assert "does not decrypt" in ob.verify_canary(cfg, p, stage, None)[0][0]
+
+
+# ── a night without a good copy is a failure wherever its result is read (#2516 follow-up) ──────────────────────
+
+# Just enough restic: one JSON "repository" in the target directory. `forget` groups by host + PATHS unless told otherwise,
+# as the real one does (restic v0.19.1 cmd_forget.go), and keeps what is inside the longest --keep-within-* window of each
+# group's newest snapshot. `<repo>/fault` breaks the COPY while `backup` still prints its summary and exits 0.
+FAKE_RESTIC = """#!%s
+import json, os, sys
+from datetime import datetime, timedelta
+from pathlib import Path
+repo = Path(os.environ["RESTIC_REPOSITORY"])
+db = repo / "db.json"
+snaps = json.loads(db.read_text()) if db.exists() else []
+fault = (repo / "fault").read_text() if (repo / "fault").exists() else ""
+cmd, args, opts, rest = sys.argv[1], sys.argv[2:], {}, []
+while args:
+    a = args.pop(0)
+    if a in ("--json", "--no-scan", "--prune"):
+        continue
+    if a.startswith("--"):
+        opts[a] = args.pop(0)
+    else:
+        rest.append(a)
+if cmd == "backup":
+    files = {}
+    for root in map(Path, rest):
+        for f in ([root] if root.is_file() else sorted(x for x in root.rglob("*") if x.is_file())):
+            files[str(f)] = f.read_bytes().hex()
+    if fault == "missing":
+        files.pop(sorted(files)[0])
+    if fault == "short":
+        files[sorted(files)[0]] = ""
+    if fault == "corrupt":
+        files = {k: "00" * (len(v) // 2) for k, v in files.items()}
+    sid = "%%064x" %% (len(snaps) + 1)
+    snaps.append({"id": sid, "host": opts["--host"], "tags": [opts["--tag"]], "paths": rest, "files": files,
+                  "time": datetime.now().astimezone().isoformat()})
+    db.write_text(json.dumps(snaps))
+    if fault == "partial":      # the real exit 3: "at least one source file could not be read"
+        sys.exit(3)
+    print(json.dumps({"message_type": "summary", "snapshot_id": sid}))
+elif cmd in ("ls", "dump"):
+    if fault == "unreachable":
+        sys.exit("Fatal: unable to open repository")
+    files = next(s for s in snaps if s["id"] == rest[0])["files"]
+    if cmd == "dump":
+        sys.stdout.buffer.write(bytes.fromhex(files[rest[1]]))
+    else:
+        print(json.dumps({"message_type": "snapshot"}))
+        for k, v in files.items():
+            print(json.dumps({"type": "file", "path": k, "size": len(v) // 2}))
+elif cmd == "forget":
+    days = max([int(v[:-1]) for k, v in opts.items() if k.startswith("--keep-within")] or [10000])
+    groups = {}
+    for s in snaps:
+        if opts["--tag"] in s["tags"]:
+            by = opts.get("--group-by", "host,paths").split(",")
+            groups.setdefault(json.dumps([s[g] for g in by]), []).append(s)
+    for g in groups.values():
+        edge = max(datetime.fromisoformat(s["time"]) for s in g) - timedelta(days=days)
+        snaps = [s for s in snaps if s not in g or datetime.fromisoformat(s["time"]) >= edge]
+    db.write_text(json.dumps(snaps))
+""" % sys.executable
+
+
+@pytest.fixture
+def night(box, monkeypatch):
+    """A configured box with invented sources and the stub repository: ``night()`` is one nightly run's exit code."""
+    p, target, binp = box
+    (binp / "restic").write_text(FAKE_RESTIC)
+    for rel in (".zoe-backups/postgres/zoe-1.dump.gz", ".zoe-backups/mempalace/mempalace-1.tar.gz", ".zoe/data/notes.jsonl",
+                ob.PANEL_WAKE_BACKUP, "models/functiongemma-router/lab.gguf"):
+        f = p.home / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(f"invented {rel}")
+    sent: list[str] = []
+    _main_env(monkeypatch, p, sent)
+    monkeypatch.setenv("ZOE_OFFBOX_CHECKOUT", str(p.checkout))
+    monkeypatch.setenv("ZOE_OFFBOX_ETC_SYSTEMD", str(p.home / "no-etc"))
+    monkeypatch.setenv("ZOE_OFFBOX_CRONTAB_FILE", str(p.home / "no-crontab"))
+    monkeypatch.setenv("ZOE_OFFBOX_SKIP_PG_GLOBALS", "1")
+
+    def run(*args):
+        return ob.main(["backup", *(args or ("--ignore-window",))])
+    run.p, run.target, run.sent = p, target, sent
+    run.status = lambda: json.loads((p.state_dir / "last_backup.json").read_text())
+    return run
+
+
+def _unit_says_success(rc: int) -> bool:
+    """What systemd, and so the night flow's stage, makes of an exit code: 0, or anything SuccessExitStatus= lists."""
+    unit = (REPO / "scripts/setup/systemd/zoe-offbox-backup.service").read_text()
+    listed = [x for ln in unit.splitlines() if ln.startswith("SuccessExitStatus=") for x in ln.split("=", 1)[1].split()]
+    return rc == 0 or str(rc) in listed
+
+
+def test_a_good_night_is_verified_and_recorded_ok(night):
+    assert night() == 0 and not night.sent
+    st = night.status()
+    assert st["ok"] is True and st["status"] == "ok" and st["last_ok"] == st["time"] and st["problems"] == []
+    assert {t: s["verified"] for t, s in st["snapshots"].items()} == dict.fromkeys(ob.RETENTION, True)
+
+
+@pytest.mark.parametrize("key", ["restic.pass", "age-recipients.txt"])
+def test_a_missing_key_is_a_failed_night_for_the_unit_and_the_status_file(night, key):
+    """The recorded defect: exit 3, which the unit listed as success, over the night before's good record."""
+    assert night() == 0
+    good = night.status()
+    (night.p.config_dir / key).unlink()
+    rc = night()
+    assert not _unit_says_success(rc) and rc != ob.EXIT_REFUSED_QUIET
+    st = night.status()
+    assert st["ok"] is False and st["status"] == "refused" and st["snapshots"] == {}
+    assert st["last_ok"] == good["time"]
+    assert night.sent
+
+
+def test_every_refusal_is_a_failed_unit(night, monkeypatch):
+    """Low memory (loud) and the night window (quiet) copied nothing either."""
+    monkeypatch.setattr(ob, "in_quiet_hours", lambda now: False)
+    monkeypatch.setattr(ob, "mem_available_mb", lambda: 10)
+    monkeypatch.setenv("ZOE_OFFBOX_MEM_FLOOR_MB", "1500")
+    assert ob.main(["backup"]) == ob.EXIT_REFUSED_LOUD and len(night.sent) == 1
+    monkeypatch.setattr(ob, "in_quiet_hours", lambda now: True)
+    assert ob.main(["backup"]) == ob.EXIT_REFUSED_QUIET and len(night.sent) == 1
+    assert night.status()["ok"] is False
+    assert not _unit_says_success(ob.EXIT_REFUSED_LOUD) and not _unit_says_success(ob.EXIT_REFUSED_QUIET)
+
+
+@pytest.mark.parametrize("fault,why", [("missing", "missing or the wrong size"), ("short", "missing or the wrong size"),
+                                       ("corrupt", "does not match its checksum"), ("unreachable", "NOT verified")])
+def test_a_copy_the_target_does_not_hold_is_not_a_success(night, fault, why):
+    """restic said "summary" and exited 0 each time; only reading the target back shows the fault."""
+    (night.target / "fault").write_text(fault)
+    rc = night()
+    st = night.status()
+    assert rc == 1 and not _unit_says_success(rc)
+    assert st["ok"] is False and st["last_ok"] is None and night.sent
+    assert len(st["problems"]) == 3 and all(why in x for x in st["problems"])       # every tier still shipped and was checked
+    assert not any(s["verified"] for s in st["snapshots"].values())
+
+
+def test_a_partial_or_killed_run_never_leaves_the_last_good_record_standing(night, monkeypatch):
+    assert night() == 0
+    good = night.status()["time"]
+    (night.target / "fault").write_text("partial")
+    assert night() == 1
+    st = night.status()
+    assert st["ok"] is False and st["status"] == "failed" and st["last_ok"] == good
+
+    def killed(*a, **k):
+        raise SystemExit(143)
+    monkeypatch.setattr(ob, "_ship_tiers", killed)
+    with pytest.raises(SystemExit):
+        night()
+    assert night.status()["ok"] is False and night.status()["status"] == "running"
+
+
+def test_moving_the_stage_directory_does_not_strand_old_snapshots(night):
+    """The other recorded defect: restic's default grouping is per PATH, so snapshots of a former stage directory were
+    never compared with the new ones and outlived the 35-day bound for ever. Each old snapshot has its own former path: two on one path would age each other out
+    even with the default grouping. The one inside the window stays."""
+    now = datetime.now(timezone.utc)
+    (night.target / "db.json").write_text(json.dumps([
+        {"id": f"old{d}", "host": ob.HOST_TAG, "tags": ["zoe-household"], "paths": [f"/former{d}/stage/household"], "files": {},
+         "time": (now - timedelta(days=d)).isoformat()} for d in (60, 3)]))
+    assert night() == 0
+    ids = [s["id"] for s in json.loads((night.target / "db.json").read_text()) if s["tags"] == ["zoe-household"]]
+    assert "old60" not in ids and "old3" in ids and len(ids) == 2
