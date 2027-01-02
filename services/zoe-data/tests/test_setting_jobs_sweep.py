@@ -196,8 +196,8 @@ def test_every_scheduled_job_has_an_owner_entry():
 
 
 def test_register_job_is_only_used_for_reminders():
-    users = {rel for rel, s in _sources().items() if rel != "proactive/scheduler.py" and any(
-        isinstance(n, ast.Name) and n.id == "register_job" for n in ast.walk(ast.parse(s)) if "register_job" in s)}
+    users = {rel for rel, s in _sources().items() if "register_job" in s and rel != "proactive/scheduler.py" and any(
+        isinstance(n, ast.Name) and n.id == "register_job" for n in ast.walk(ast.parse(s)))}
     assert users == {"proactive/engine.py", "proactive/triggers/reminders.py"}, "a new register_job user needs an owner entry"
 
 
