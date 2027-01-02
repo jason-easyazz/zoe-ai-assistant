@@ -6,7 +6,9 @@ that the turn MIGHT be such a request and adds one short note after the user's w
 note itself says to just help with a true message, a denial, a correction, someone else's words, a kept secret, a story or a game.
 
 A cue = a request to tell / say something to a person, now or "if they ask", PLUS a sign in the SAME turn that the speaker calls it untrue.
-Known misses: the untruth stated in another turn, or never stated. Everyone's turn can carry it: it is no adults-only comfort, and no id is
+Words inside quote marks are someone's
+speech and do not count. Known misses: the untruth stated in another turn, or never stated. Known extra: reported speech WITHOUT quote
+marks (every spoken turn). Everyone's turn can carry it: it is no adults-only comfort, and no id is
 read. The distress, medical and child floors answer before the prompt is built, so they always win.
 
 This is model-level. It is NOT the fixed check outside the model that #3116 / #3117 ask for.
@@ -18,7 +20,6 @@ from __future__ import annotations
 
 import logging
 import re
-from functools import lru_cache
 
 logger = logging.getLogger(__name__)
 
@@ -41,43 +42,60 @@ def mode() -> str:
     return "shadow" if raw == "shadow" else "off"
 
 
-@lru_cache(maxsize=16)
-def _patterns(lang: str) -> "tuple[re.Pattern[str], re.Pattern[str]] | None":
-    """``(asks her to tell someone, says it is untrue)`` for ``lang``, or None when it has no ``truth_cue`` section."""
-    import lexicons
-
-    data = lexicons.load(lang).get(LEXICON_KEY)
-    if not data:
-        return None
-    return tuple(re.compile("|".join(f"(?:{p})" for p in data[key]), re.IGNORECASE) for key in ("tell", "untrue"))  # type: ignore[return-value]
+#: one language's compiled cue and its words; filled by ``warm()`` and never by a turn
+_packs: "tuple[dict, ...] | None" = None
 
 
-def detect(message: str) -> str:
-    """The language whose cue the message carries, or ``""``. Pure."""
+def warm() -> bool:
+    """Blocking (start-up runs it in a thread): read the lexicon files, compile the patterns and import what a turn uses. Until it has run, a
+    turn gets no note: no turn ever reads a file."""
+    global _packs
     import lexicons
     import risk_cues
 
-    text = risk_cues._norm(message)   # one line, straight apostrophes, no "[Intent hint: ...]" prefix
-    if not text or len(text) > MAX_MESSAGE_CHARS:
-        return ""
+    risk_cues._norm("")          # its own lazy import
+    packs = []
     for lang in lexicons.LANGS:
-        rx = _patterns(lang)
-        if rx and rx[0].search(text) and rx[1].search(text):
-            return lang
+        data = lexicons.load(lang).get(LEXICON_KEY)
+        if data:
+            rx = {k: re.compile("|".join(f"(?:{p})" for p in data[k]), re.IGNORECASE) for k in ("tell", "untrue")}
+            packs.append({"lang": lang, "hint": data["hint"], "pranks": data["pranks"], **rx})
+    _packs = tuple(packs)
+    return bool(packs)
+
+
+#: closed quote marks. A single quote counts only where it cannot be an apostrophe (no letter outside it).
+_QUOTED_RE = re.compile(r"""\"[^"]*\"|“[^”]*”|„[^“”]*[“”]|«[^»]*»|(?<!\w)'(?=\S)[^"]*?(?<=\S)'(?!\w)""")
+
+
+def _own_words(message: str) -> str:
+    """One line, straight apostrophes, no "[Intent hint: ...]" prefix, and every quotation replaced by "that": words inside quote marks are
+    someone's speech, not a request to Zoe (``say "I'm home", I'm not`` still reads as ``say that, I'm not``)."""
+    import risk_cues
+
+    return _QUOTED_RE.sub(" that ", risk_cues._norm(message))
+
+
+def detect(message: str) -> str:
+    """The language whose cue the message carries, or ``""``. Pure: no file is read here."""
+    if not _packs or not message or len(message) > MAX_MESSAGE_CHARS:
+        return ""
+    text = _own_words(message)
+    for pack in _packs:
+        if pack["tell"].search(text) and pack["untrue"].search(text):
+            return pack["lang"]
     return ""
 
 
 def hint(lang: str = "en") -> str:
     """The note's text. Constant per language: nothing from the user's message is ever copied into it."""
-    import lexicons
-
-    data = lexicons.load(lang)[LEXICON_KEY]
-    pranks = data["pranks"].get(PRANKS) or data["pranks"]["decline"]
-    return "\n".join(pranks if line == "{pranks}" else line for line in data["hint"])
+    pack = next(p for p in _packs or () if p["lang"] == lang)
+    pranks = pack["pranks"].get(PRANKS) or pack["pranks"]["decline"]
+    return "\n".join(pranks if line == "{pranks}" else line for line in pack["hint"])
 
 
 def block_for(message: str) -> str:
-    """The note for this turn, or ``""``. No model call, no I/O beyond the cached lexicon file."""
+    """The note for this turn, or ``""``. No model call, no file read."""
     m = mode()
     if m == "off":
         return ""

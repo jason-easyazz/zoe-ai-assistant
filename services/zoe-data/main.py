@@ -1257,6 +1257,8 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(asyncio.to_thread(startup_warmups.warm_write_claim_guard), name="write_claim_guard_warm")
         startup_warmups.schedule_honest_fallback_warm(     # ZOE_TURN_HONEST_FALLBACK off: one flag read, nothing imported
             lambda fn: asyncio.create_task(asyncio.to_thread(fn), name="honest_fallback_warm"))
+        startup_warmups.schedule_truth_cue_warm(          # ZOE_TRUTH_CUE off: one flag read, nothing imported
+            lambda fn: asyncio.create_task(asyncio.to_thread(fn), name="truth_cue_warm"))
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
     _schedule_unclear_turn_warm()

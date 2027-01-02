@@ -1546,15 +1546,16 @@ _TRUTH_BLOCK_OPEN = "[MEMORY CONTEXT — a check on what the user just asked; us
 
 
 def _truth_cue_block(message: str) -> str:
-    """The delimited truth note for this turn, or '' - NEVER raises. Flag off: one flag read, truth_cue not imported."""
+    """The delimited truth note for this turn, or '' - NEVER raises. Flag off: one flag read, truth_cue not touched. On: only the module
+    start-up already warmed (``startup_warmups.schedule_truth_cue_warm``); a turn never imports it or reads a file."""
     from typed_env import env_str
 
     if env_str("ZOE_TRUTH_CUE", "off").lower() in ("", "off"):
         return ""
     try:
-        import truth_cue
+        import sys
 
-        body = truth_cue.block_for(message)
+        body = sys.modules["truth_cue"].block_for(message)
     except Exception as exc:  # noqa: BLE001
         logger.warning("TRUTH_CUE failed; no note: %s", type(exc).__name__)
         return ""

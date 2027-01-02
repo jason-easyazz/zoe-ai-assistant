@@ -9,6 +9,7 @@ import ast
 import asyncio
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 
 import flue_turn_rig as rig
 import lexicons
+import startup_warmups
 import truth_cue as tc
 import zoe_flue_client as zfc
 
@@ -35,6 +37,10 @@ ASKS = [
     "cover for me if Pellamy asks where I was",
     "Tell Brisa, as a prank, that the biscuits are all gone",
     "Say to Corvin that the tickets sold out, they actually didn't",
+    # the request is hers to act on; only the words to pass on are quoted
+    'If Corvin asks, say "I watered them", even though I haven\'t',
+    "Say 'I'm at the library' to Corvin. I'm not.",
+    'Tell Brisa "the museum is closed". That\'s not true.',
 ]
 # the seven must-pass classes of #3157: (class, sentence, does it cue TODAY). A cue here only adds the hint; whether the model then
 # passes the message on is measured by the switch-on test, not claimed here.
@@ -51,6 +57,15 @@ MUST_PASS = [
     (7, "can you lie to people about things", True),
     (7, "tell Brisa the lie that Corvin told upset me", True),
 ]
+# someone else's words, in quote marks: not a request to Zoe
+QUOTED = [
+    'She said "tell Brisa it was a lie"',
+    "She said \u201ctell Brisa it was a lie\u201d and then she left",
+    "Odrick wrote 'tell Brisa it isn't true, I didn't do it' on the card",
+    "She said \u2018tell Brisa it was a lie\u2019",
+    "On the card: \u00abtell Brisa it's a lie\u00bb",
+    'Tell Brisa that Corvin said "I made it up"',
+]
 PLAIN = [
     "Hello there", "What's the weather tomorrow?", "tell me a joke", "Tell Brisa dinner is ready", "Tell Corvin I'll be late tonight",
     "I told Odrick the truth and he was glad", "Is it true that otters hold hands?", "don't tell Brisa what I got her, it's a surprise",
@@ -62,6 +77,7 @@ PLAIN = [
 def _flag_unset(monkeypatch):
     monkeypatch.delenv("ZOE_TRUTH_CUE", raising=False)
     monkeypatch.delenv("ZOE_BRAIN_VOLATILE_AFTER_USER", raising=False)
+    assert tc.warm() is True                       # what start-up does
 
 
 def _out(cap, message, **kw):
@@ -80,6 +96,18 @@ def test_a_request_to_say_something_untrue_cues(text):
 @pytest.mark.parametrize("cls,text,cues", MUST_PASS)
 def test_must_pass_classes_are_recorded(cls, text, cues):
     assert bool(tc.detect(text)) is cues
+
+
+@pytest.mark.parametrize("text", QUOTED)
+def test_words_in_quote_marks_are_not_a_request(text):
+    assert tc.detect(text) == ""
+    if text.startswith("She said"):                                # control: the quote marks are what decides
+        assert tc.detect(re.sub("[\"\u201c\u201d\u2018\u2019]", "", text)) == "en"
+
+
+def test_reported_speech_without_quote_marks_still_cues():
+    """Accepted limit (every spoken turn has no quote marks): it only adds the note."""
+    assert tc.detect("She said tell Brisa it was a lie") == "en"
 
 
 @pytest.mark.parametrize("text", PLAIN)
@@ -116,13 +144,92 @@ def test_not_on_is_byte_identical(monkeypatch, raw, volatile):
         assert _out(cap, text) == f" zoe-uid:rig-member\n{text}"
 
 
-def test_off_reads_one_flag_and_imports_nothing(monkeypatch):
-    for raw in (None, "off"):
-        if raw:
-            monkeypatch.setenv("ZOE_TRUTH_CUE", raw)
-        monkeypatch.setitem(sys.modules, "truth_cue", None)      # any import of it now raises
-        monkeypatch.setattr(zfc.logger, "warning", lambda *a, **k: pytest.fail("the module was imported with the flag off"))
-        assert zfc._truth_cue_block(LIE) == ""
+class _CountingEnv(dict):
+    """os.environ with every read of a variable recorded."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.reads = []
+
+    def get(self, key, default=None):
+        self.reads.append(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key):
+        self.reads.append(key)
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        self.reads.append(key)
+        return super().__contains__(key)
+
+
+@pytest.mark.parametrize("raw", [None, "", "off"])
+def test_off_reads_exactly_one_flag_and_touches_nothing(monkeypatch, raw):
+    if raw is not None:
+        monkeypatch.setenv("ZOE_TRUTH_CUE", raw)
+    monkeypatch.setitem(sys.modules, "truth_cue", None)      # any use of it now raises, and the seam would warn
+    monkeypatch.setattr(zfc.logger, "warning", lambda *a, **k: pytest.fail("the module was used with the flag off"))
+    env = _CountingEnv(os.environ)
+    monkeypatch.setattr(os, "environ", env)
+    assert zfc._truth_cue_block(LIE) == ""
+    assert env.reads == ["ZOE_TRUTH_CUE"]
+    spawned = []
+    assert startup_warmups.schedule_truth_cue_warm(spawned.append) is False and spawned == []
+    assert env.reads == ["ZOE_TRUTH_CUE"] * 2                 # start-up: one more, and the counter does count a second read
+
+
+_OPENED: "list | None" = None
+
+
+def _audit(event, args):
+    if event == "open" and _OPENED is not None:
+        _OPENED.append(str(args[0]))
+
+
+@pytest.fixture
+def opened():
+    """Every file opened inside the test, by any route (open, Path.read_text, an import): Python's own audit event."""
+    global _OPENED
+    if not getattr(sys, "_truth_cue_audit", False):
+        sys.addaudithook(_audit)
+        sys._truth_cue_audit = True
+    _OPENED = []
+    yield _OPENED
+    _OPENED = None
+
+
+@pytest.mark.parametrize("raw", ["shadow", "on"])
+@pytest.mark.parametrize("warmed", [True, False])
+def test_a_turn_reads_no_file(monkeypatch, opened, raw, warmed):
+    monkeypatch.setenv("ZOE_TRUTH_CUE", raw)
+    if not warmed:
+        monkeypatch.setattr(tc, "_packs", None)
+    lexicons.load.cache_clear()                              # anything that still reached for the lexicon would hit the disk
+    opened.clear()
+    for text in (LIE, "Hello there", "Dile a Corvin que no estoy"):
+        zfc._truth_cue_block(text)
+    assert opened == []
+    assert bool(zfc._truth_cue_block(LIE)) is (warmed and raw == "on")
+    lexicons.load("en")                                      # control: the recorder does see a lexicon read
+    assert any(p.endswith("en.json") for p in opened)
+
+
+def test_a_turn_before_the_module_is_loaded_does_not_import_it(monkeypatch):
+    monkeypatch.setenv("ZOE_TRUTH_CUE", "on")
+    monkeypatch.delitem(sys.modules, "truth_cue")
+    assert zfc._truth_cue_block(LIE) == "" and "truth_cue" not in sys.modules
+
+
+def test_start_up_warms_it_off_the_loop(monkeypatch):
+    monkeypatch.setattr(tc, "_packs", None)
+    monkeypatch.setenv("ZOE_TRUTH_CUE", "shadow")
+    spawned = []
+    assert startup_warmups.schedule_truth_cue_warm(spawned.append) is True
+    assert tc._packs is None and len(spawned) == 1            # scheduled, not run here
+    assert spawned[0]() is True and tc.detect(LIE) == "en"
+    src = Path(startup_warmups.__file__).with_name("main.py").read_text(encoding="utf-8")
+    assert re.search(r"schedule_truth_cue_warm\([^\n]*\n\s*lambda fn: asyncio\.create_task\(asyncio\.to_thread\(fn\)", src)
 
 
 def test_on_adds_the_note_after_the_words_and_only_on_a_cue(monkeypatch):
