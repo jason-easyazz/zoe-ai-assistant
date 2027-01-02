@@ -530,10 +530,11 @@ def test_a_partial_or_killed_run_never_leaves_the_last_good_record_standing(nigh
 
 def test_moving_the_stage_directory_does_not_strand_old_snapshots(night):
     """The other recorded defect: restic's default grouping is per PATH, so snapshots of a former stage directory were
-    never compared with the new ones and outlived the 35-day bound for ever. One inside the window stays."""
+    never compared with the new ones and outlived the 35-day bound for ever. Each old snapshot has its own former path: two on one path would age each other out
+    even with the default grouping. The one inside the window stays."""
     now = datetime.now(timezone.utc)
     (night.target / "db.json").write_text(json.dumps([
-        {"id": f"old{d}", "host": ob.HOST_TAG, "tags": ["zoe-household"], "paths": ["/former/stage/household"], "files": {},
+        {"id": f"old{d}", "host": ob.HOST_TAG, "tags": ["zoe-household"], "paths": [f"/former{d}/stage/household"], "files": {},
          "time": (now - timedelta(days=d)).isoformat()} for d in (60, 3)]))
     assert night() == 0
     ids = [s["id"] for s in json.loads((night.target / "db.json").read_text()) if s["tags"] == ["zoe-household"]]
