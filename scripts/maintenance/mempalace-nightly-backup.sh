@@ -69,19 +69,20 @@ part="$out.partial"
 snap="$(mktemp -d)"
 trap 'rm -rf "$snap" "$part"' EXIT
 base="$(basename "$MEMPALACE_DIR")"
-python3 - "$CHROMA_DB" "$snap/chroma.sqlite3" <<'PY'
-import sqlite3, sys
-src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2])
-with dst: src.backup(dst)
-dst.close(); src.close()
-PY
-
 # tar exits 1 when a file changed or vanished while it was read. The --warning options hide tar's text for that, NOT the
 # exit code, so this step used to end the script with no reason at all. Another job is writing: wait and try again. Any other
 # non-zero exit is a real error and is not retried.
 TRIES=3
 WAIT_S=30
 for ((try = 1; ; try++)); do
+  # A fresh snapshot for EACH try: after a wait, the first try's snapshot would be older than the index files tar reads now.
+  rm -f "$snap/chroma.sqlite3"
+  python3 - "$CHROMA_DB" "$snap/chroma.sqlite3" <<'PY'
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2])
+with dst: src.backup(dst)
+dst.close(); src.close()
+PY
   rc=0
   tar -czf "$part" --warning=no-file-changed \
     -C "$(dirname "$MEMPALACE_DIR")" \

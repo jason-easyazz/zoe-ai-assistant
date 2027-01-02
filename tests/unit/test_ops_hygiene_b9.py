@@ -466,6 +466,19 @@ def test_mempalace_exit_one_is_retried_and_only_the_good_try_is_published(tmp_pa
     assert tarfile.is_tarfile(tmp_path / "bk" / "mempalace" / files[0])
 
 
+def test_mempalace_each_try_takes_a_fresh_database_snapshot(tmp_path):
+    """A row written during the failed first try is in the archive the second try publishes."""
+    add = f"import sqlite3; c = sqlite3.connect('{tmp_path}/palace/chroma.sqlite3'); c.execute('insert into t values (7)'); c.commit()"
+    fake = f'if [ "$n" = 1 ]; then "{sys.executable}" -c "{add}"; exit 1; fi\nexec "{REAL_TAR}" "$@"'
+    r, files, _, _ = _palace_backup(tmp_path, tar=fake)
+    assert r.returncode == 0, r.stderr
+    with tarfile.open(tmp_path / "bk" / "mempalace" / files[0]) as t:
+        (tmp_path / "restored.sqlite3").write_bytes(t.extractfile("palace/chroma.sqlite3").read())
+    con = sqlite3.connect(tmp_path / "restored.sqlite3")
+    assert con.execute("select x from t").fetchall() == [(7,)]
+    con.close()
+
+
 @pytest.mark.parametrize("code,tries", [(1, 3), (2, 1), (137, 1)])
 def test_mempalace_tar_that_never_succeeds_says_why_and_touches_nothing(tmp_path, code, tries):
     r, files, tars, sleeps = _palace_backup(tmp_path, tar=f'echo torn > "$2"; exit {code}')

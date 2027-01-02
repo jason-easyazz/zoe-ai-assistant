@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 ENV = "ZOE_CHECK_PAGE"
 CHECK_TIMEOUT_S = 2.5
-BACKUP_MAX_AGE_S = 36 * 3600.0          # the backup runs every night; a day and a half without one means a night was missed
+BACKUP_MAX_AGE_S = 26 * 3600.0          # nightly, so a healthy copy is never older than ~24 h plus the run; 26 h warns by ~04:30 after one failed run
 NIGHT_MAX_AGE_S = 48 * 3600.0           # the night window runs every night; two days without a report means it is not running
 BACKUP_DATABASES = ("zoe", "multica")   # postgres-nightly-backup.sh's default ZOE_POSTGRES_DATABASES; one dump per database per night
 DISK_MIN_FREE_FRACTION = 0.10

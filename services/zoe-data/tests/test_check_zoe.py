@@ -256,6 +256,23 @@ def test_backup_needs_the_memory_store_archive_too(monkeypatch, tmp_path):
     assert cz._backup_key(now) == "ok"
 
 
+@pytest.mark.parametrize("stale", ["postgres/zoe", "postgres/multica", "mempalace/mempalace"])
+def test_one_failed_night_shows_by_morning(monkeypatch, tmp_path, stale):
+    """25 h is a healthy box just before tonight's run has finished; 27 h means a run was missed. Same limit for every part."""
+    monkeypatch.setenv("ZOE_BACKUP_DIR", str(tmp_path))
+    now = time.time()
+    files = {"postgres/zoe": ".dump.gz", "postgres/multica": ".dump.gz", "mempalace/mempalace": ".tar.gz"}
+    for name, ext in files.items():
+        p = tmp_path / f"{name}-20261101-023000{ext}"
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes(b"x")
+        files[name] = p
+    os.utime(files[stale], (now - 25 * 3600, now - 25 * 3600))
+    assert cz._backup_key(now) == "ok"
+    os.utime(files[stale], (now - 27 * 3600, now - 27 * 3600))
+    assert cz._backup_key(now) == "old"
+
+
 def test_night_jobs_reads_the_newest_real_night(monkeypatch, tmp_path):
     monkeypatch.setenv("NIGHT_REPORT_DIR", str(tmp_path))
     now = time.time()
