@@ -359,15 +359,14 @@ async def forget_my_memory(
     memory_id: str,
     request: Request,
     user: dict = Depends(get_current_user),
-    db=Depends(get_db),
 ):
     """Forget ONE of the signed-in member's own memories (the Memories screen's "Forget this", after its confirm step).
 
     Same identity wall as ``GET /mine``. A row that is absent, someone else's or already forgotten answers the same 404 (no
-    oracle on other members' rows). Reject + twins + physical erase + verbatim words, as the voice "forget it".
+    oracle on other members' rows). Reject + twins + physical erase + verbatim words, as the voice "forget it". No role is asked: a
+    person can always forget their own things (a note a grown-up added stays locked for a child, ``curated_locked``).
     """
     uid = _member_or_refuse(request, user)
-    await require_feature_access(db, user, feature="memories", action="review")
     import memory_space
 
     try:
@@ -403,10 +402,10 @@ async def my_memory_actions(request: Request, user: dict = Depends(get_current_u
         await require_feature_access(db, user, feature="memories", action="review")
         can_review = True
     except HTTPException:
-        can_review = False   # forget + correct are review actions; never advertise what the write routes would 403
+        can_review = False   # a correction is a review action (never advertise what its route would 403); a forget asks no role
     import correction_apply
 
-    return JSONResponse(content={"forget": can_review, "correct": can_review and bool(correction_apply.enabled())},
+    return JSONResponse(content={"forget": True, "correct": can_review and bool(correction_apply.enabled())},
                         headers={"Cache-Control": "no-store"})
 
 

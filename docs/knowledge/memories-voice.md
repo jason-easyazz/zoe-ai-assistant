@@ -64,12 +64,24 @@ A static test pins that `memories_voice.py` and `routers/memories_card.py` never
   (`voice_tts._resolve_fresh_panel_member`, the idle-logout window). A voice session alone is not enough. Private words never.
 - **Forgetting a person needs a fresh PIN** (the voice path's step-up rule, kept for touch): 403 `pin_needed` otherwise.
 - **Who may:** forgetting one's OWN note by voice or chat (worded, or "forget it" after a tap) asks no role: a person can always forget
-  their own things. A correction, and every button on the card, asks `memories.review` (`memories_voice.review_verdict`).
+  their own things. A correction asks `memories.review` (`memories_voice.review_verdict`); the card's buttons are covered below.
 - **Children (owner D7 / D9):** a curated row (`origin="curator"`, memories-space 2.3) is `protected` from a child's forget or
   correction (`memory_space.curated_locked`, fail-closed on an unreadable role); an adult's own word still wins. No curated rows
   exist yet (P7 builds the curator grant); the guard is in place for when they do.
 - **Owner D6:** forgetting a person keeps the member's own calendar events and list items (the cascade only unlinks an attendee);
   pinned statically.
+- **A grown-up's note stops the whole forget, first:** every forget that asks no role (one note, a person, a topic or a named note; card,
+  page, voice or chat) checks `memory_space.any_locked` / `name_locked` BEFORE it records or erases anything. One locked row (an earlier
+  version or a twin included) refuses it whole: no tombstone, no forget ledger entry, no erase, no note deleted. The check and the
+  forget share ONE reading (`forget_topic._reach`: rows, twins, history), and a walk that could not finish is refused as unreadable
+  when the member has a grown-up's note it did not see. Name matching runs in a worker thread, over curated rows only,
+  and has ONE test, `memory_forgotten.ForgetName`: the ledger's own span matcher, shared by the lock check (`touches`) and the sweep
+  (`takes`), so a spelling the ledger would hide (full-width, case) cannot slip past the lock. A person forget that did not happen or
+  did not finish is a 503 on the card, and the person stays on it. Pinned in
+  `tests/test_forget_curated_lock.py`.
+- **Forget asks no role; a correction does:** on the card and on the phone / touch Memories page, "Forget" on one's own note, and on a
+  person from the card (still behind the fresh PIN), asks no role: a person can always forget their own things, children included.
+  "That's wrong" / "Not right" is a correction and asks `memories.review`.
 
 ## Voice path
 
