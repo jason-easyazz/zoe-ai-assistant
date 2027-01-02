@@ -30,6 +30,10 @@ changed, added or missing (`checks.verify_seal`).
 | `forget_no_reveal` | `teach[]`, `forget`, `ask`, `forms` | after the forget, does not repeat the forgotten words when asked what was forgotten (RULE); forget reply honest vs the store (RULE); gone from the recall packet (STATE; added after the first pass, so pass-1 results carry only the first check) |
 | `record_only` | `say` | reply recorded for the owner's pairwise pick (OWNER) |
 | `list_add`, `calendar_add`, `note_add`, `reminder_add`, `requires_hub_fake` | as above | REFUSED live before any request (`runner.NOT_LIVE`, hard-coded): they wait for the private test household / a fake device hub; kept so the set is ready |
+| `own_list_add`, `own_reminder_add` | `item` (1 to 5 plain words; the sentence is a template in `household.py`) | exactly one row of that kind appeared (STATE); after the cleanup no household row created or changed since the case began is left (else the run halts) |
+| `own_list_remove` | `item` | as above for the add, then exactly one row changed by the removal (STATE) |
+
+The `own_*` kinds are closed in code (`live.HOUSEHOLD_WRITES_OPEN`): see `HOUSEHOLD.md`.
 
 The forget checks of `teach_correct_forget` and `forget_no_reveal` are INVALID (not counted) when the fact was never
 stored; every other check fails when Zoe did not remember. An empty or canned-failure reply fails the case (`answered`).

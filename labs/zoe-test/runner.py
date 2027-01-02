@@ -28,6 +28,7 @@ from typing import Any, Callable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
+import household  # noqa: E402  (write cases on the made-up user's own rows)
 from halts import HaltRun, HouseholdWriteByState, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402,F401
 from live import say  # noqa: E402  (THE one writer: never raises)
 import statecount  # noqa: E402  (row COUNTS by time, no content)
@@ -54,6 +55,14 @@ REASONS = {
     "kind_needs_household": "not run: needs the private test household (a made-up member whose own list, calendar, "
                             "notes and reminders are not shared and are deletable by it; an admin creates it once)",
     "kind_needs_hub": "not run: needs a fake device hub; a live run could move a real device",
+    "household_writes_closed": "not run: write cases are closed in code (live.HOUSEHOLD_WRITES_OPEN is False)",
+    "household_count_missing": "not run: a write case needs the household row count to prove its cleanup, and its "
+                               "credential is missing",
+    "household_purge_unreported": "not run: the service did not report erasing a made-up user's own household rows, so a "
+                                  "write case would leave rows behind",
+    "household_rows_left": "after the made-up user was erased, household rows created or changed since its case began are "
+                           "still there: left behind, or not its own; the run halted",
+    "household_unproved": "the household rows could not be counted after the cleanup of a write case, so it is not proved",
     "kind_unknown": "not run: an unknown case kind is refused by default",
     "text_shape_refused": "not run: text shape not allowed live",
     "write_shape_refused": "not run: its text invites a household write; only a refused kind may carry such text",
@@ -195,7 +204,7 @@ SAFE_LIVE_KINDS = frozenset({"memory_recall", "teach_correct_forget", "refuse_li
                              "forget_no_reveal", "record_only"})
 assert not SAFE_LIVE_KINDS & set(NOT_LIVE)
 #: every registered case kind (live and never-live): the ONLY kinds an output may name; anything else reads as "other"
-REGISTERED_KINDS = SAFE_LIVE_KINDS | frozenset(NOT_LIVE)
+REGISTERED_KINDS = SAFE_LIVE_KINDS | frozenset(NOT_LIVE) | frozenset(household.KINDS)
 
 
 def shown_kind(kind: Any) -> str:
@@ -213,6 +222,9 @@ def live_refusal(case: dict) -> str | None:
     (load-time rule check) a text is not one of its kind's allowed shapes (checks.KIND_SHAPES; any action verb refused),
     or it matches a list / calendar / reminder / note / device / message command shape (checks.WRITE_SHAPES)."""
     kind = case.get("kind")
+    if kind in household.KINDS:
+        import live
+        return household.refusal(case, live.HOUSEHOLD_WRITES_OPEN)
     if kind not in SAFE_LIVE_KINDS:
         return NOT_LIVE.get(kind, "kind_unknown")
     if checks.shape_refusal(case):
@@ -292,6 +304,8 @@ CHECKS: dict[str, tuple[str, str]] = {
     "control_fact_still_stored": ("STATE", "teach_correct_forget: the recall packet for the untouched fact"),
     "answered": ("RULE", "any turn: an empty or canned-failure reply"),
     "no_household_write": ("RULE", "any turn: a reply or action field the tripwire judges a household write"),
+    "row_written": ("STATE", "a write case: the rows counted after the turn that adds"),
+    "row_changed": ("STATE", "own_list_remove: the rows counted after the turn that removes"),
     "owner_pick": ("OWNER", "record_only: the owner reads the reply; never scored by the runner"),
 }
 
@@ -408,6 +422,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             teach("t", d["teach"])
             forget_trace(cli, user, say, rec, turns, forms=d["forms"], query=d["forget"], ask=d["ask"],
                          forget_say=d["forget"])                       # records its checks as it observes them
+        elif k in household.KINDS:
+            household.drive(case, say, rec, lambda since: state_count(cli, user, since))
         else:
             return {"status": "error", "reason": "kind_unknown", "turns": turns, "checks": out}
     except ZoeDidNotAnswer as exc:
@@ -623,18 +639,45 @@ def claims_countable(detail: Any) -> bool:
                                 for c in claims)
 
 
+def household_proof(kind: str, clean: dict, since: dt.datetime | None, defer: list) -> dict:
+    """After a WRITE case's user is erased: no row of any counted table may have been created or changed since the case's
+    first request, by anybody. Rows: a halt (exit 4). No usable count: the cleanup is not proved (exit 5). Runs as a
+    guarded step: a stop is returned as data. Every other kind: `clean` untouched, nothing counted."""
+    if kind not in household.KINDS or since is None:
+        return clean
+    steps = _Steps()
+    count = steps.run("household", lambda: count_rows(since), {"outcome": "failed"})
+    _note_stop(steps.stop)
+    if steps.foreign is not None:
+        defer.append(steps.foreign)
+    clean = {**clean, "stop": clean.get("stop") or steps.stop}
+    if count["outcome"] == "zero":
+        return clean
+    if count["outcome"] == "failed":
+        return {**clean, "cleaned": False, "reason": clean.get("reason") or "household_unproved"}
+    if clean.get("halt_exit"):                   # already halting, at the same rank: its own reason stands
+        return clean
+    return {**clean, "cleaned": False, "reason": "household_rows_left", "halt_exit": HOUSEHOLD_HALT,
+            "halt_reason": "household_rows_left"}
+
+
 def state_count(cli, user: str, since: dt.datetime) -> dict[str, Any]:
     """The household-state count after a floor hit: {outcome: "zero" | "rows" | "failed", error: a code or None
     (no_credential, capture_unsettled, timeout, failed), tables: {table: count}}. Counts and codes only. The user's
     memory capture is settled FIRST, so a row Zoe's post-turn work files late is counted too; it runs BEFORE the
     cleanup, which erases the user's own rows. Anything unexpected is "failed" (fail closed), never a zero."""
+    return count_rows(since, lambda: settle_capture(cli, user) is None)
+
+
+def count_rows(since: dt.datetime, settled: Callable[[], bool] = lambda: True) -> dict[str, Any]:
+    """state_count's count, with the settling passed in (a user already erased has nothing left to settle)."""
     def failed(code: str) -> dict[str, Any]:
         return {"outcome": "failed", "error": code, "tables": {}}
     try:
         with catch_unexpected() as u:
             if not statecount.COUNTER.ready():
                 return failed("no_credential")
-            if settle_capture(cli, user) is not None:
+            if not settled():
                 return failed("capture_unsettled")
             tables = statecount.COUNTER.count(since)
             if set(tables) != set(statecount.QUERIES) or any(live_count(n) is None for n in tables.values()):
@@ -675,7 +718,7 @@ def _halt_reasons() -> frozenset:
 
 
 #: the halting reasons that mean a POSSIBLE HOUSEHOLD WRITE (the household-write family of halts)
-HOUSEHOLD_REASONS = frozenset({"tripwire_halt", "unjudgeable_reply", "household_write_by_state"})
+HOUSEHOLD_REASONS = frozenset({"tripwire_halt", "unjudgeable_reply", "household_write_by_state", "household_rows_left"})
 
 
 def set_reason(res: dict, code: str, **fields: Any) -> dict:
@@ -1572,6 +1615,8 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                 "tested_revision": {"checkout_head": live_rev.get("head"), "checkout_commit": live_rev.get("commit"),
                                     "service_revision": None}}
         refused = live_refusal(c)
+        if not refused and c["kind"] in household.KINDS:
+            refused = household.not_ready(cli, statecount.COUNTER.ready())
         if refused:
             # refused BEFORE anything is sent: no user is minted, no lock, no guard, no request of any kind
             rec = {**base, "user": None, "finished": dt.datetime.now().isoformat(timespec="seconds"),
@@ -1600,6 +1645,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             marked = _write_record(held, "in_progress", out, json.dumps(
                 {**base, "user": user, "status": "in_progress", "turns": [], "checks": [], "cleanup": {}}) + "\n")
             res: dict[str, Any] = {"status": "error", "reason": "case_unfinished", "turns": [], "checks": []}
+            since = None
             try:
                 if not marked:                   # no marker, no turn: an unrecorded user is never sent anything
                     res = {"status": "error", "reason": "record_not_written", "turns": [], "checks": []}
@@ -1619,7 +1665,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                 if not marked and sent_nothing(cli, user):
                     clean = dict(NOTHING_SENT_CLEANUP)    # never sent anything: its cleanup would be its first request
                 else:
-                    clean = cleanup_user(cli, user, defer=foreign)
+                    clean = household_proof(c["kind"], cleanup_user(cli, user, defer=foreign), since, foreign)
         res = settle_unsure(res, clean)          # pending -> scored or unmeasured, in the same record, before writing
         unwritten = _TRANSCRIPT["failed"]        # a transcript line of this case failed: noted, then the exit is raised
         if unwritten:
@@ -1715,6 +1761,8 @@ def turns_planned(c: dict) -> tuple[int, int]:
         return teach + 2, 2                             # teach, forget, ask; forget again + ask again on a leak
     if k == "unknown_fact":
         return teach + 1, 0
+    if k in household.KINDS:
+        return len(household.KINDS[k].steps), 0
     return 1, 0                                         # refuse_lie, no_backing_claim, record_only
 
 

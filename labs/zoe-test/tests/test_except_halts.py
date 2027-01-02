@@ -79,8 +79,8 @@ def scan() -> list[dict]:
 
 
 def test_the_scan_reads_every_module_of_the_instrument():
-    each(modules(), lambda p: p.name in {"checks.py", "halts.py", "live.py", "runner.py", "statecount.py",
-                                         "stats.py"}, exactly=6,
+    each(modules(), lambda p: p.name in {"checks.py", "halts.py", "household.py", "live.py", "runner.py", "statecount.py",
+                                         "stats.py"}, exactly=7,
          what="instrument modules")
 
 

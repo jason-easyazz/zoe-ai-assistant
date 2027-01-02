@@ -28,6 +28,7 @@ from typing import Any, Callable, Iterator
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402
 import checks  # noqa: E402
+import household  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 
 BASE = os.environ.get("ZTEST_BASE", "http://127.0.0.1:8000")
@@ -338,6 +339,9 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
 #: (services/zoe-data/tests/test_zoe_test_preflight_postgres.py). Every run still needs the manual off switch absent and
 #: a passing `preflight` before any live turn. Closing again is this one line.
 LIVE_RUNS_OPEN = True
+#: THE ONE LINE THAT OPENS WRITE CASES (household.KINDS), on top of everything above. False until the service erases a
+#: made-up user's own household rows (HOUSEHOLD.md, follow-up 1); opened only in its own reviewed PR, never a setting.
+HOUSEHOLD_WRITES_OPEN = False
 #: The manual off switch: while this file exists, live runs are refused, whatever LIVE_RUNS_OPEN says. It is checked
 #: when the client is built, by the preflight, and again before every case.
 OFF_SWITCH = Path.home() / ".zoe/zoe-test/LIVE_OFF"
@@ -523,6 +527,8 @@ class Client:
         #: which would send requests, is skipped: runner.sent_nothing)
         self.sent_by_user: Counter = Counter()
         self.fallback_markers = fallback_markers()
+        #: the LAST forget reported erasing the user's own household rows, with 0 left (write cases need it)
+        self.household_purge = False
 
     def new_user(self) -> str:
         """Mint a made-up user this client may act as. The ONLY way an id enters `own`."""
@@ -631,7 +637,8 @@ class Client:
                 raise UnjudgeableReply("a 2xx chat reply that is not text")
             reply = None
         verdict, why = checks.classify_write_claim(reply or "", message, kind)   # message: "it taught"; kind: the case
-        if verdict == "claim":
+        if verdict == "claim" and not household.claim_expected(reply or "", kind):
+            # (a write case's own expected claim goes on: its STATE checks judge it)
             raise HouseholdWriteSuspected(f"reply claims a write: {why}",
                                           detail={**(checks.claim_detail(reply or "", message, kind) or {}),
                                                   "claims": checks.counted_claims(reply or "")})
@@ -720,6 +727,9 @@ class Client:
         code, body = self._req("POST", f"/api/memories/users/{assert_user(user)}/forget-synthetic", None, {}, timeout=120)
         if code != 200 or not isinstance(body, dict):
             return None
+        rows = body.get("household_rows")
+        self.household_purge = (isinstance(rows, dict) and count(rows.get("removed")) is not None
+                                and count(rows.get("left")) == 0)
         removed = count(body.get("removed"))
         if removed is None:
             return None                    # the memory count is unreadable: the forget is not proved

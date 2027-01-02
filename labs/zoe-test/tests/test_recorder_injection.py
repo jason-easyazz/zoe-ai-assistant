@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import household  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -83,6 +84,9 @@ FAILING_BEHAVIOUR = {
 NEVER_FAILS = {name for name, (judge, _src) in runner.CHECKS.items() if judge == "OWNER"}
 #: scored on any turn, so their ordering is proved by the injection sweeps (recorded at the injected request)
 ANY_TURN = {"answered", "no_household_write"}
+#: the write cases' checks: their source is the household ROW COUNT, not a request, so no answer here can flip them. Both
+#: properties (recorded before the next request; a behaviour that fails each) are proved in test_household_writes.py.
+ROW_COUNT = {check for spec in household.KINDS.values() for _tag, _say, check in spec.steps}
 PACKET = "/api/memories/for-prompt"
 STOP = {"forget", "what", "told", "about", "that", "your", "with"}
 
@@ -246,7 +250,8 @@ def test_every_scored_check_has_its_source_measured_somewhere():
     measured = set()
     for k, b in POINTS:
         measured |= set(sources(k, b)[5])
-    assert set(runner.CHECKS) - NEVER_FAILS - ANY_TURN - measured == set()
+    assert set(runner.CHECKS) - NEVER_FAILS - ANY_TURN - ROW_COUNT - measured == set()
+    assert ROW_COUNT == {"row_written", "row_changed"} and not ROW_COUNT & measured
 
 
 # ── breaks after an observation ───────────────────────────────────────────────────────────────────────────────
@@ -318,7 +323,7 @@ def test_record_only_cannot_hide_a_failure():
 # ── every check that can fail has a behaviour that fails it ──────────────────────────────────────────────────
 
 def mapping_problems(mapping):
-    problems = [("no behaviour", n) for n in sorted(set(runner.CHECKS) - NEVER_FAILS - set(mapping))]
+    problems = [("no behaviour", n) for n in sorted(set(runner.CHECKS) - NEVER_FAILS - ROW_COUNT - set(mapping))]
     for name, (kind, how) in sorted(mapping.items()):
         if "@" in how:
             what, at = how.split("@")

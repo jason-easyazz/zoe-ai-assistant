@@ -126,6 +126,12 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case
   and the voice-harness lock per turn. `run --plan` prints these, reads each one once now (read-only) and says whether a run started now would be refused, would wait (and on what) or would start; it sends and creates nothing.
 
+- **Write cases (`household.py`, design in `HOUSEHOLD.md`).** The kinds of `household.KINDS` write rows the made-up user
+  OWNS and no others: the case gives only an item, the sentence is a fixed template. They run only when
+  `live.HOUSEHOLD_WRITES_OPEN` is True (False until the service erases those rows), the count credential is present and
+  the preflight's forget reported `household_rows` with 0 left. After the cleanup `runner.household_proof` counts every
+  household row created or changed since the case began, by anybody: any row halts (4), no usable count is 5.
+
 ## Forbidden
 
 - The evaluated system (zoe-data, the brain, any night or self-improvement loop, the self-improver, struggle proposals)
@@ -134,7 +140,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - Cases are never household words: invented people, places and facts only; no real names, utterances or device ids.
 - No sealed case content in any public artefact (repository, PR, issue, comment, log).
 - Never write to anything household-visible: no shared list, the family calendar, notes, reminders, timers, alarms,
-  devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
+  devices, audio or messages. The ONE exception is a write case (above), on the made-up user's own private rows. Never
+  give a write case free text, a shared list or the calendar, and never skip or soften its proof.
+- Never open `live.HOUSEHOLD_WRITES_OPEN` except in its own reviewed PR, after HOUSEHOLD.md follow-ups 1 and 3 are deployed.
+- Never let a case command a device through the live service, whoever it acts as (HOUSEHOLD.md section 2).
 - Never change the live gate (`live.LIVE_RUNS_OPEN`) except in its own reviewed PR; never make it a setting; never
   let a lab test reach the real box (`tests/conftest.py`); never bypass the off switch or `runner.preflight`, and never let a preflight error pass.
 - Never call a route that is not in `live.ROUTES`, never act as an id the client did not mint, and never delete a
