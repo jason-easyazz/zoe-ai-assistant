@@ -397,6 +397,118 @@ def test_a_server_whose_cache_never_answers_is_not_called_flushed(house, monkeyp
     assert len(h.server.posts) < 20
 
 
+@pytest.mark.parametrize("preemptible", [True, False])
+def test_a_turn_that_starts_under_a_running_flush_request_is_not_delayed(house, monkeypatch, preemptible):
+    """The request is STILL RUNNING on the one slot when the turn starts. Control: not preemptible = the turn waits behind it."""
+    if not preemptible:
+        async def _plain(call):
+            return await call()
+        monkeypatch.setattr(g, "run_until_turn", _plain)
+    h = house()
+    tick()
+    forget()
+
+    async def go():
+        slot, running, finish = asyncio.Lock(), asyncio.Event(), asyncio.Event()
+        quick = h.server.http
+
+        async def _http(verb, path, timeout_s, **kw):
+            if path == "/completion" and len(h.server.posts) > 40:
+                async with slot:
+                    running.set()
+                    await finish.wait()
+            return await quick(verb, path, timeout_s, **kw)
+
+        monkeypatch.setattr(k, "_brain_http", _http)
+        flush = asyncio.create_task(k.tick())
+        await asyncio.wait_for(running.wait(), 30)
+        token = g.turn_started()
+        try:
+            await asyncio.wait_for(slot.acquire(), 0.5)
+            waited = False
+        except asyncio.TimeoutError:
+            waited = True
+        finish.set()
+        label = await flush
+        g.turn_finished(token=token)
+        return waited, label
+
+    waited, label = asyncio.run(go())
+    assert waited is (not preemptible) and label == "flush:yield"
+    assert k._roster["flush"] is True and k._roster["flush_at"] == 0.0   # owed, and no backoff: a person stopped it
+
+
+def test_a_flush_is_bounded_in_time_and_requests_and_backs_off_when_it_hits_the_bound(house, monkeypatch):
+    h = house(Server(cap_mib=64 * 1024))
+    tick()
+    forget()
+    before = len(h.server.posts)
+    assert tick() == "flush:failed"
+    assert len(h.server.posts) - before == k.FLUSH_MARKS + 1 + (k.FLUSH_MARKS - 1) * (k.FLUSH_STEP + 1) == 236
+    assert k._roster["flush_at"] == h.clk["t"] + 600
+    http = h.server.http
+
+    async def _slow(*a, **kw):
+        h.clk["t"] += 1.0
+        return await http(*a, **kw)
+
+    monkeypatch.setattr(k, "_brain_http", _slow)
+    h.clk["t"] += 601
+    before, t0 = len(h.server.posts), h.clk["t"]
+    assert tick() == "flush:failed"
+    assert len(h.server.posts) - before <= k.FLUSH_MAX_S and h.clk["t"] - t0 <= k.FLUSH_MAX_S + 1
+    assert k._roster["flush"] is True and k._roster["flush_at"] == h.clk["t"] + 1200   # never counted as done; twice as long
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_warm_then_flag_off_then_forget_sends_no_flush(house, monkeypatch, flag_on):
+    """Rolled back after a warm: a forget sends the one slot erase main sends and nothing else; the flush waits for the flag. Control: flag on."""
+    h = house()
+    tick()
+    if not flag_on:
+        monkeypatch.delenv(k.ROSTER_ENV)
+    h.server.posts.clear()
+    forget()
+    for _ in range(5):
+        h.clk["t"] += 700
+        tick()
+    assert h.server.posts.count("/slots/0") == 1
+    assert ("/completion" in h.server.posts) is flag_on
+    assert k._roster["flush"] is (not flag_on)
+    monkeypatch.setenv(k.ROSTER_ENV, "1")
+    tick()
+    assert not h.server.holds("adult_b.1.0")
+
+
+def test_with_the_flag_off_no_entry_point_of_the_new_code_reaches_the_brain(house, monkeypatch):
+    """Tick, forget (direct and through the forget hook), a turn across it, start-up and the resume of a flush a flag-on run still owed."""
+    import forget_redact
+
+    monkeypatch.delenv(k.ROSTER_ENV)
+    h = house()
+    k.reset()
+
+    async def every_entry_point():
+        await k.tick()
+        token = g.turn_started()
+        k.request_purge("adult_a")
+        await forget_redact.on_forget("adult_a", "x")
+        g.turn_finished(token=token)
+        await asyncio.gather(*list(k._erase_tasks))
+        await k.tick()
+
+    asyncio.run(every_entry_point())
+    assert h.server.posts == []
+    k._write_marker(k.FLUSH_OWED)          # left by a flag-on run ...
+    k.reset(), g.reset()                   # ... and zoe-data restarted
+    k.load_tombs_if_state()
+    assert k._roster["flush"] is True      # known, and still:
+    for _ in range(5):
+        h.clk["t"] += 700
+        tick()
+    assert h.server.posts == [] and h.warms == []
+
+
 def test_with_the_flag_off_neither_the_keeper_nor_a_forget_sends_anything(house, monkeypatch):
     monkeypatch.delenv(k.ROSTER_ENV)
     h = house()

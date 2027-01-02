@@ -119,9 +119,10 @@ Two faults in `ZOE_PREFIX_PREWARM_MEMBERS`, found by reading the pinned source a
   `<bos><|turn>system\nYou are Zoe` + one foreign token = 7/8 = 0.875: above another envelope's entry (<= ~0.81 measured), below the member's own (~0.99).
   It is also sent before a pass. In the model all 4 members and the guest survive in ~240 MiB. If two envelopes ever share more than 87.5%, the fault returns.
 - **The erase after a forget is refused.** Without `--slot-save-path` every slot action answers 501, and the keeper retried for ever. A refusal now counts as
-  handled, and every forget is followed by a flush of the whole host cache: marks go in, then ~500-token fillers until a mark is gone (eviction is oldest
-  first, so everything older is gone too). About 40 fillers / 18k tokens / 27 s of idle brain at `--cache-ram 512`, in steps under a second; a person stops it
-  and it starts again later; it survives a zoe-data restart; everyone is then warmed again. `--slot-save-path` is NOT needed and would not be enough:
+  handled, and every forget is followed by a flush of the whole host cache: marks go in, then ~256-token fillers until a mark is gone (eviction is oldest
+  first, so everything older is gone too). About 18k tokens / 27 s of idle brain at `--cache-ram 512`. It runs only when idle and with the roster flag on; a turn
+  that starts under a running request drops it (llama-server notices within a second, a filler lasts ~0.4 s) and the flush starts again at the next idle tick.
+  Bounds: 236 requests and 90 s a try; past either it is failed, never counted as done, still owed, and tried again after 10, 20, 40 ... up to 320 minutes. It survives a zoe-data restart; everyone is then warmed again. `--slot-save-path` is NOT needed and would not be enough:
   its erase clears the slot only. With the roster flag on again after a restart an owed flush resumes; with it off it waits for the flag.
 
 The full-state build (`scripts/setup/llama-patches/`) makes an entry ~2.7x larger: only 2 of 4 members resume at `--cache-ram 512`, all at 768.

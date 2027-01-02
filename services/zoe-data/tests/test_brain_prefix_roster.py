@@ -100,9 +100,11 @@ def _tick():
 
 
 def _flush_then(st):
-    """The marker outlives the slot erase: it goes only with the next idle tick's flush of the host cache (2027-01-02)."""
-    assert k._roster["flush"] is True and ("flush",) not in st["calls"]
+    """The marker outlives the slot erase: it goes only with the flush of the host cache, which a tick runs with the flag ON only."""
+    assert k.roster_enabled() is False and k._roster["flush"] is True
     _tick()
+    assert ("flush",) not in st["calls"] and k.roster_marked() is not False
+    asyncio.run(k._flush_tick())   # what a tick runs once the flag is on again
     assert ("flush",) in st["calls"] and k._roster["flush"] is False
 
 

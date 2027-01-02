@@ -157,7 +157,7 @@ async def tick() -> str:
         if _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock); a plain in-process read, so a pending erase survives the roster flag being turned off
             if not await _erase_pending():
                 return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
-        if _roster["flush"]:   # ... and the host cache is emptied before anything is warmed again (a plain in-process read: only a forget that found prefix state sets it)
+        if roster and _roster["flush"]:   # ... and the host cache is emptied before anything is warmed again. Flag off: nothing is sent; the flush stays owed (marker file)
             label = await _flush_tick()
             if label:
                 return label
@@ -302,7 +302,7 @@ SPILL_PROMPT = "<|turn>system\nYou are Zoe spill"
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "flush": False, "flush_at": 0.0, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False,
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "flush": False, "flush_at": 0.0, "flush_fails": 0, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False,
             "pass_done": set()}
 
 
@@ -708,13 +708,15 @@ async def _erase_slot() -> bool:
 
 
 async def _ask_brain(prompt: str) -> "Optional[int]":
-    """One raw prompt, one token out: how many of its tokens llama-server reused (``timings.cache_n``). None on any failure."""
+    """One raw prompt, one token out: how many of its tokens llama-server reused (``timings.cache_n``). None on any failure, and when a
+    household turn started meanwhile (the request is dropped at once; ``_person_waiting`` is then true)."""
     try:
         brain_slot_guard.turn_started(keeper=True)
         try:
             with _declare("brain_prefix_keeper._spill"):
-                r = await _brain_http("post", "/completion", SPILL_TIMEOUT_S,
-                                      json={"prompt": prompt, "n_predict": 1, "temperature": 0.0, "cache_prompt": True})
+                r = await brain_slot_guard.run_until_turn(lambda: _brain_http(
+                    "post", "/completion", SPILL_TIMEOUT_S,
+                    json={"prompt": prompt, "n_predict": 1, "temperature": 0.0, "cache_prompt": True}))
             return int(r.json()["timings"]["cache_n"]) if r.status_code < 300 else None
         finally:
             brain_slot_guard.turn_finished(keeper=True)
@@ -734,10 +736,14 @@ async def _shield() -> bool:
 
 # The flush: entries leave the host cache only oldest-first under the size cap, so new prompts push the old ones out. Marks go in first; once
 # a mark is gone, everything older (the forgotten prompt included) is gone too, whatever the cap is. A filler of <= 512 tokens costs the most
-# cache per prefilled token (30,464 B/token, ~14 MiB): ~37 of them, ~18k tokens, ~27 s at the live 670 tok/s, in steps of under a second.
+# cache per prefilled token (30,464 B/token): ~18k tokens, ~27 s at the live 670 tok/s for --cache-ram 512. Small fillers (~256 tokens, ~0.4 s)
+# because llama-server notices a dropped request only once a second: a turn that starts under one waits for the rest of it at most.
+# BOUNDS: at most 236 requests and FLUSH_MAX_S seconds (+ one request) a try. Past either it is 'failed': never counted as done, still owed,
+# tried again after 10 minutes, then 20, 40 ... up to ~5 h. A try a person stopped starts again at the next idle tick.
 FLUSH_MARKS = 14
-FLUSH_STEP = 8            # fillers between two looks: 13 looks x 8 fillers = ~1.4 GiB, above any --cache-ram this box can afford
-FLUSH_FILLER_WORDS = 480
+FLUSH_STEP = 16           # fillers between two looks: 13 looks x 16 fillers = ~1.5 GiB, above any --cache-ram this box can afford
+FLUSH_FILLER_WORDS = 240
+FLUSH_MAX_S = 90.0
 MARK_BYTES = 24           # random, as hex: ~40 tokens. A prompt that shares 25% of a mark by chance takes it out of the cache, and a mark lost
                           # that way would read as proof: with 8 bytes the model showed a false "done" in 8% of flushes
 MARK_HIT_TOKENS = 12      # a mark that is gone reuses <bos> and at most a few chance tokens
@@ -758,10 +764,15 @@ async def _flush_cache() -> str:
                 yield os.urandom(8).hex() + " " + " ".join(random.choices(_FILLER, k=FLUSH_FILLER_WORDS)), ""
             yield m + " seen", "look"
 
+    started = _clock()
     for prompt, kind in prompts():
         if _person_waiting():
             return "yield"
+        if _clock() - started >= FLUSH_MAX_S:
+            return "failed"
         reused = await _ask_brain(prompt)
+        if reused is None and _person_waiting():
+            return "yield"   # dropped for a turn that began under it
         if reused is None or (kind == "control" and reused < MARK_HIT_TOKENS):
             return "failed"
         if kind == "look" and reused < MARK_HIT_TOKENS:
@@ -788,13 +799,15 @@ async def _flush_tick() -> str:
     r["due_all"] = r["due_all"] or "after_forget"   # even a part flush evicted members' entries: everyone is owed again
     r["pass_done"].clear()
     if outcome == "done" and r["purge_seq"] == seq:
-        r["flush"] = False
+        r["flush"], r["flush_fails"] = False, 0
         await asyncio.to_thread(_clear_marker)
         logger.info("PREFIX_KEEPER host cache flushed after a forget")
         return ""
     if outcome == "failed":
-        r["flush_at"] = _clock() + ROSTER_MEMBER_GAP_S
-        logger.warning("PREFIX_KEEPER host cache flush after a forget FAILED; still owed, retried in %d s", int(ROSTER_MEMBER_GAP_S))
+        wait_s = ROSTER_MEMBER_GAP_S * 2 ** min(r["flush_fails"], 5)
+        r["flush_fails"] += 1
+        r["flush_at"] = _clock() + wait_s
+        logger.warning("PREFIX_KEEPER host cache flush after a forget FAILED; still owed, retried in %d s", int(wait_s))
     return f"flush:{outcome}"
 
 
@@ -895,7 +908,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
         return r["gen"].get(u, 0) != gen0.get(u, 0)
 
     if not _person_waiting() and not await _shield():   # unshielded, the first warm could take another member's entry: wait instead
-        r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
+        if not _person_waiting():   # dropped for a person who just spoke: no backoff
+            r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
         return ""
     for m in list(todo):
         if _person_waiting():
@@ -925,7 +939,7 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
         spilled = await _spill()   # even after a failed warm: the slot must not keep a half state another member's warm overwrites
         if outcome == "warmed":
             if not spilled:   # never saved to the host cache: the member stays pending, and no other warm overwrites the slot meanwhile
-                outcomes[-1] = "spill_failed"
+                outcomes[-1] = "spill_skipped" if _person_waiting() else "spill_failed"
                 break
             if key0 is not None:
                 r["keys"][m] = key0

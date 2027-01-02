@@ -366,6 +366,24 @@ async def background_slot(label: str = "", hold_since: "Optional[float]" = None)
             _flush = False
 
 
+async def run_until_turn(call: "Callable[[], Awaitable[T]]") -> "T":
+    """Run ONE request now (no wait, no retry: the caller judged the brain idle) and drop it the moment a household turn starts: the
+    request is cancelled, so the turn does not queue behind it, and ``BrainSlotPreempted`` is raised."""
+    preempt = asyncio.get_running_loop().create_future()
+    _holders.add(preempt)   # no await since the caller's own idle check: a turn cannot slip in between
+    task = asyncio.ensure_future(call())
+    try:
+        await asyncio.wait({task, preempt}, return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            return task.result()
+        raise BrainSlotPreempted("household turn started")
+    finally:
+        _holders.discard(preempt)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+
+
 async def run_background(label: str, call: "Callable[[], Awaitable[T]]") -> "T":
     """Run ONE background call to the brain's llama-server through the gate, preemptible by a household turn.
 
