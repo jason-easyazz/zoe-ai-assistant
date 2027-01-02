@@ -4,6 +4,7 @@
 #   scripts/night/night_window.sh --dry-run        the arithmetic for every lever combination, which fits TODAY, the plan; changes nothing
 #   scripts/night/night_window.sh                  the window (the timer runs it at 02:00, the pre-sleep phase first, Zoe sleeps ~02:20; hard cap 95 min; over by 03:55)
 #   scripts/night/night_window.sh --trial          12B-only measurement: K1-K5 on the 12B and on the 4B at 32k, then restore
+#   scripts/night/night_window.sh --rehearse-after the stages after the wake, awake, by hand (stops no household service)
 #   scripts/night/night_window.sh --restore-only   put everything back (idempotent)
 #
 # It stops zoe-data, the router, Kokoro and the 4B brain for the length of the window and ALWAYS wakes them again, brain first. Read
@@ -24,7 +25,7 @@ restore() {
   fi
 }
 case " $* " in
-  *" --restore-only "*|*" --dry-run "*|*" --summary "*|*" --stop-own-stages "*) ;;          # these never need the net (a dry run, a summary and the stage stop net stop/start no household service; restore-only IS the net)
+  *" --restore-only "*|*" --dry-run "*|*" --summary "*|*" --stop-own-stages "*|*" --rehearse-after "*) ;;          # these never need the net (an after-wake rehearsal stops nothing, so it must never run a restore either; a dry run, a summary and the stage stop net stop/start no household service; restore-only IS the net)
   *) trap restore EXIT; trap 'exit 130' INT; trap 'exit 143' TERM ;;
 esac
 
