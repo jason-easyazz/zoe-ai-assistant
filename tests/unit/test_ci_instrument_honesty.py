@@ -21,7 +21,10 @@ The REQUIRED context name `validate` must survive all of this: see
 from __future__ import annotations
 
 import copy
+import fnmatch
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -216,7 +219,7 @@ def test_self_hosted_nightly_is_not_a_required_context():
 LANE_PREFIX = "Lane — "
 AGGREGATOR = "validate"
 # The informational jobs in validate.yml: not part of the required gate, so not needed by the aggregator.
-NOT_GATE = {"zoe-data-py312", "deps-resolvable", "secret-scan"}
+NOT_GATE = {"zoe-data-py312-shard", "zoe-data-py312", "deps-resolvable", "secret-scan"}
 # shard job -> the lane it splits and the aggregator's `--lane` label for it
 SHARD_JOBS = {"zoe-data-shard": "zoe-data", "unit-shard": "tests/unit"}
 EXPECTED_LANES = {
@@ -234,6 +237,39 @@ SPLIT_RE = re.compile(r"--shard-count (\d+) --shard-index \$\{\{ matrix\.group \
 
 def gate_jobs(spec: dict) -> dict:
     return {j: cfg for j, cfg in spec["jobs"].items() if j not in NOT_GATE and j != AGGREGATOR}
+
+
+def shard_violations(jname: str, job: dict, lane: str, agg_run: str) -> list[str]:
+    """One split lane: its matrix covers its count, its aggregator expects that count, and it writes a ledger."""
+    out: list[str] = []
+    strat = job.get("strategy") or {}
+    groups = (strat.get("matrix") or {}).get("group")
+    if strat.get("fail-fast") is not False:
+        out.append(f"{jname}: fail-fast must be false, or one red shard cancels the others and hides their results")
+    run = "\n".join(ln for s in job["steps"] for ln in _code_lines(s))
+    m = SPLIT_RE.search(run)
+    if not m:
+        out.append(f"{jname}: no --shard-count/--shard-index invocation with the matrix group")
+        return out
+    n = int(m.group(1))
+    if groups != list(range(1, n + 1)):
+        out.append(f"{jname}: matrix groups {groups} do not cover --shard-count {n} exactly (a group would never run)")
+    if f"({{{{ matrix.group }}}}/{n})" not in str(job.get("name", "")).replace("${{ matrix.group }}", "{{ matrix.group }}"):
+        out.append(f"{jname}: the job name does not say /{n}")
+    exp = re.search(rf"--lane {re.escape(lane)} .*?--expect-shards (\d+)", agg_run, re.S)
+    if not exp or int(exp.group(1)) != n:
+        out.append(f"{jname}: the aggregator's --expect-shards for {lane} does not equal --shard-count {n}")
+    if "-p pytest_shard_ledger" not in run:
+        out.append(f"{jname}: the shard does not write its ledger")
+    lane_env = next((s.get("env") or {} for s in job["steps"] if str(s.get("name", "")).startswith(LANE_PREFIX)), {})
+    if "PYTEST_SHARD_LEDGER" not in lane_env:
+        out.append(f"{jname}: PYTEST_SHARD_LEDGER is not set, so the ledger plugin is inert")
+    up = [s for s in job["steps"] if "upload-artifact" in str(s.get("uses", ""))]
+    if not up or "always()" not in str(up[0].get("if", "")):
+        out.append(f"{jname}: the ledger upload is not `if: always()`")
+    if "--durations=50" not in run:
+        out.append(f"{jname}: the shard no longer prints its slowest tests")
+    return out
 
 
 def validate_violations(spec: dict) -> list[str]:
@@ -292,37 +328,10 @@ def validate_violations(spec: dict) -> list[str]:
             out.append(f"{name}: runs only if an earlier lane passed")
 
     for jname, lane in SHARD_JOBS.items():
-        job = gate.get(jname)
-        if job is None:
+        if jname not in gate:
             out.append(f"shard job {jname} is missing")
             continue
-        strat = job.get("strategy") or {}
-        groups = (strat.get("matrix") or {}).get("group")
-        if strat.get("fail-fast") is not False:
-            out.append(f"{jname}: fail-fast must be false, or one red shard cancels the others and hides their results")
-        run = "\n".join(ln for s in job["steps"] for ln in _code_lines(s))
-        m = SPLIT_RE.search(run)
-        if not m:
-            out.append(f"{jname}: no --shard-count/--shard-index invocation with the matrix group")
-            continue
-        n = int(m.group(1))
-        if groups != list(range(1, n + 1)):
-            out.append(f"{jname}: matrix groups {groups} do not cover --shard-count {n} exactly (a group would never run)")
-        if f"({{{{ matrix.group }}}}/{n})" not in str(job.get("name", "")).replace("${{ matrix.group }}", "{{ matrix.group }}"):
-            out.append(f"{jname}: the job name does not say /{n}")
-        exp = re.search(rf"--lane {re.escape(lane)} .*?--expect-shards (\d+)", agg_run, re.S)
-        if not exp or int(exp.group(1)) != n:
-            out.append(f"{jname}: the aggregator's --expect-shards for {lane} does not equal --shard-count {n}")
-        if "-p pytest_shard_ledger" not in run:
-            out.append(f"{jname}: the shard does not write its ledger")
-        lane_env = next((s.get("env") or {} for s in job["steps"] if str(s.get("name", "")).startswith(LANE_PREFIX)), {})
-        if "PYTEST_SHARD_LEDGER" not in lane_env:
-            out.append(f"{jname}: PYTEST_SHARD_LEDGER is not set, so the ledger plugin is inert")
-        up = [s for s in job["steps"] if "upload-artifact" in str(s.get("uses", ""))]
-        if not up or "always()" not in str(up[0].get("if", "")):
-            out.append(f"{jname}: the ledger upload is not `if: always()`")
-        if "--durations=50" not in run:
-            out.append(f"{jname}: the shard no longer prints its slowest tests")
+        out.extend(shard_violations(jname, gate[jname], lane, agg_run))
 
     for jname, job in gate.items():
         if jname in OWN_RUNTIME_JOBS:
@@ -449,56 +458,122 @@ def test_validate_check_can_fail():
     assert any("continue-on-error" in v for v in validate_violations(spec))
 
 
-def _norm(step: dict) -> list[str]:
-    return _code_lines(step)
+PY312, PY312_SHARD = "zoe-data-py312", "zoe-data-py312-shard"
 
 
-_SHARD_ONLY = (" -p pytest_shard_ledger",
-               " --shard-count 4 --shard-index ${{ matrix.group }} --shard-weights=tools/ci/shard_weights.json")
+def _named(job: dict, prefix: str) -> dict:
+    return next(s for s in job["steps"] if str(s.get("name", "")).startswith(prefix))
 
 
-def test_python_312_job_exists_beside_the_required_job_and_matches_its_install():
-    spec = _load("validate.yml")
+def py312_violations(spec: dict) -> list[str]:
+    """The informational 3.12 lane: the required lane's shards on another interpreter, one verdict, its own ledgers."""
     jobs = spec["jobs"]
-    assert "validate" in jobs and "zoe-data-py312" in jobs
-    assert jobs["zoe-data-py312"].get("name", "zoe-data-py312") not in ("validate", "secret-scan")
+    agg, shard = jobs[PY312], jobs[PY312_SHARD]
+    agg_run = "\n".join(ln for s in agg["steps"] for ln in _code_lines(s))
+    out = shard_violations(PY312_SHARD, shard, PY312, agg_run)
+    if agg.get("name", PY312) != PY312 or "strategy" in agg:
+        out.append("the lane's one conclusion is renamed")
+    if str(agg.get("if", "")).replace(" ", "") != "${{always()}}" or set(agg["needs"]) != {"changes", PY312_SHARD}:
+        out.append("the verdict job can be skipped or does not wait for the shards")
+    verdict = agg["steps"][-1]
+    if "always()" not in str(verdict.get("if", "")) or "needs.zoe-data-py312-shard.result" not in str(verdict.get("env")):
+        out.append("the verdict does not read the shards' result")
+    for jname, job in ((PY312, agg), (PY312_SHARD, shard)):
+        if job.get("continue-on-error") or any(s.get("continue-on-error") for s in job["steps"]):
+            out.append(f"{jname}: continue-on-error")
+        deps = next(s for s in job["steps"] if s.get("uses") == "./.github/actions/ci-deps")
+        if str(deps["with"]["python-version"]) != "3.12":
+            out.append(f"{jname}: not on Python 3.12")
+        if deps["with"].get("manifest") != "services/zoe-data/requirements-py312.txt":
+            out.append(f"{jname}: does not install the live manifest, so a bump there is never tested")
+        # database-free (the ci_safe contract): no Postgres service, no migrations, no password literal
+        if "services" in job or any("Alembic" in str(s.get("name", "")) for s in job["steps"]):
+            out.append(f"{jname}: gained a database")
+    # the same commands and env as the required lane, ledger path and the version print aside
+    for mine, theirs, what in ((_named(shard, LANE_PREFIX), _named(jobs["zoe-data-shard"], LANE_PREFIX), "lane"),
+                               (_named(agg, "Collect — "), _named(jobs["collect"], "Collect — zoe-data"), "collect")):
+        if [ln for ln in _code_lines(mine) if "--version" not in ln] != _code_lines(theirs):
+            out.append(f"the {what} command differs from the required lane's")
+        a, b = dict(mine["env"]), dict(theirs["env"])
+        if a.pop("PYTEST_SHARD_LEDGER") == b.pop("PYTEST_SHARD_LEDGER") or a != b:
+            out.append(f"the {what} env differs from the required lane's (or shares its ledger file)")
+    # `validate` merges every artifact its pattern matches; a 3.12 ledger in there would corrupt the required proof
+    def pattern(job):
+        return next(s["with"]["pattern"] for s in job["steps"] if "download-artifact" in str(s.get("uses", "")))
 
-    # ONE install for every lane job (the composite action), so the interpreters are the only difference.
-    py312 = next(s for s in jobs["zoe-data-py312"]["steps"] if s.get("uses") == "./.github/actions/ci-deps")
-    assert str(py312["with"]["python-version"]) == "3.12"
+    def artifact(job):
+        return next(s["with"]["name"] for s in job["steps"] if "upload-artifact" in str(s.get("uses", "")))
+
+    if fnmatch.fnmatchcase(artifact(shard), pattern(jobs["validate"])):
+        out.append("`validate` would download the 3.12 ledgers")
+    if not fnmatch.fnmatchcase(artifact(shard), pattern(agg)):
+        out.append("the verdict job does not download the 3.12 ledgers")
+    return out
+
+
+def test_python_312_lane_is_the_required_lane_on_another_interpreter():
+    spec = _load("validate.yml")
+    assert py312_violations(spec) == []
     action = yaml.safe_load((REPO / ".github" / "actions" / "ci-deps" / "action.yml").read_text(encoding="utf-8"))
     names = [s.get("name") for s in action["runs"]["steps"]]
     assert "Install slim CI deps" in names and "Install lane deps (pytest, numpy, LiveKit wheels)" in names
+    steps = {s.get("name"): s for s in action["runs"]["steps"]}
+    assert '-r "$MANIFEST"' in steps["Install the live manifest"]["run"]
+    assert steps["Install the live manifest"]["if"] == "${{ inputs.manifest != '' }}"
+    for slim in ("Install slim CI deps", "Install lane deps (pytest, numpy, LiveKit wheels)"):
+        assert steps[slim]["if"] == "${{ inputs.manifest == '' }}", "the slim pins would overwrite the manifest's"
+    assert "starlette" in steps["Print the resolved key versions"]["run"]
+    # the REQUIRED lanes keep the slim list
+    for jname, job in gate_jobs(spec).items():
+        assert not any("manifest" in (s.get("with") or {}) for s in job["steps"]), jname
+    # it must not take four runners at once from the required shards (the account's parallel-job limit)
+    assert spec["jobs"][PY312_SHARD]["strategy"]["max-parallel"] == 2
 
-    # The same lane command as the required zoe-data shards, minus the split; the 3.12 job is database-free (the
-    # ci_safe contract), so it carries no Postgres service, no migrations and no password fallback literal.
-    assert "services" not in jobs["zoe-data-py312"]
-    assert "services" not in jobs["zoe-data-shard"]
-    assert not any("Alembic" in str(s.get("name", "")) for s in jobs["zoe-data-py312"]["steps"])
-    lane312 = next(s for s in jobs["zoe-data-py312"]["steps"] if str(s.get("name", "")).startswith(LANE_PREFIX))
-    shard = next(s for s in jobs["zoe-data-shard"]["steps"] if str(s.get("name", "")).startswith(LANE_PREFIX))
 
-    def unsplit(step: dict) -> list[str]:
-        lines = [ln for ln in _norm(step) if "--version" not in ln]
-        out = []
-        for ln in lines:
-            for frag in _SHARD_ONLY:
-                ln = ln.replace(frag, "")
-            out.append(ln)
-        return out
+def test_python_312_check_can_fail():
+    good = _load("validate.yml")
 
-    assert all(frag.strip() in " ".join(_norm(shard)) for frag in _SHARD_ONLY), "the shard lost its split/ledger args"
-    assert unsplit(lane312) == unsplit(shard)
-    shard_env = dict(shard["env"])
-    shard_env.pop("PYTEST_SHARD_LEDGER")
-    shard_env["PYTHONPATH"] = shard_env["PYTHONPATH"].replace(":${{ github.workspace }}/tools/ci", "")
-    assert lane312["env"] == shard_env
+    def broken(edit) -> list[str]:
+        spec = copy.deepcopy(good)
+        edit(spec["jobs"][PY312_SHARD], spec["jobs"][PY312])
+        return py312_violations(spec)
+
+    def swap(job, prefix, old, new):
+        step = _named(job, prefix)
+        assert old in step["run"]
+        step["run"] = step["run"].replace(old, new)
+
+    upload = next(i for i, s in enumerate(good["jobs"][PY312_SHARD]["steps"]) if "upload-artifact" in str(s.get("uses", "")))
+    cases = {
+        "do not cover --shard-count": lambda sh, ag: sh["strategy"]["matrix"].update(group=[1, 2, 3]),
+        "--expect-shards": lambda sh, ag: swap(ag, "Every collected", "--expect-shards 4", "--expect-shards 3"),
+        "lane command differs": lambda sh, ag: swap(sh, LANE_PREFIX, "-m ci_safe", "-m 'ci_safe and not slow'"),
+        "collect command differs": lambda sh, ag: swap(ag, "Collect — ", "-m ci_safe", "-m 'ci_safe and not slow'"),
+        "`validate` would download": lambda sh, ag: sh["steps"][upload]["with"].update(name="shard-ledger-py312-1"),
+        "can be skipped": lambda sh, ag: ag.pop("if"),
+        "does not install the live manifest": lambda sh, ag: next(
+            s for s in sh["steps"] if s.get("id") == "deps")["with"].pop("manifest"),
+        "renamed": lambda sh, ag: ag.update(name="py312"),
+        "does not read the shards' result": lambda sh, ag: ag["steps"].pop(),
+        "continue-on-error": lambda sh, ag: sh.update({"continue-on-error": True}),
+    }
+    for want, edit in cases.items():
+        assert any(want in v for v in broken(edit)), want
+
+
+@pytest.mark.parametrize("changes,shards,rc", [("success", "success", 0), ("success", "failure", 1), ("success", "cancelled", 1),
+                                               ("success", "skipped", 1), ("failure", "skipped", 1), ("", "", 1)])
+def test_python_312_verdict_is_green_only_when_the_shards_succeeded(changes, shards, rc):
+    """BEHAVIOURAL: the job's real verdict script, run as GitHub runs it (`bash -e`)."""
+    step = _load("validate.yml")["jobs"][PY312]["steps"][-1]
+    done = subprocess.run(["bash", "-e", "-c", step["run"]], env={**os.environ, "CHANGES": changes, "SHARDS": shards}, capture_output=True)
+    assert done.returncode == rc
 
 
 def test_python_312_job_runs_on_every_pull_request():
     """No `paths:`/job-level `if:` — an informational check is only worth heeding if it is
     reliably present (same rule as voice-gate)."""
     spec = _load("validate.yml")
-    assert "if" not in spec["jobs"]["zoe-data-py312"]
+    assert "if" not in spec["jobs"][PY312_SHARD]
     on = spec.get("on", spec.get(True, {}))
     assert "paths" not in (on.get("pull_request") or {}), on

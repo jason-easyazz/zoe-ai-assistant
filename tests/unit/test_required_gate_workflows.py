@@ -447,7 +447,8 @@ def test_every_validate_workflow_job_has_a_job_timeout_above_its_step_sum():
 
 # Exact budgets. Re-cut 2026-11-10 when the gate was sharded: a zoe-data shard (1/4 of a lane that took
 # 18-26 min serially) and a tests/unit shard (1/2 of 10-13 min) are each expected at ~6-8 min, so 25 min per
-# shard step is >= 3x; the py312 lane stays unsharded at 40 (~1.6x its 23-25 min). Loosening one is a
+# shard step is >= 3x; the py312 lane has the same four shards and the same budget (2027-01-02: unsharded it had grown to
+# 35-41 min against a 40 min step and timed out on most runs). Loosening one is a
 # deliberate edit to this table (floor: >= 2x p90, so a slow runner never turns a healthy lane red;
 # ceiling: well under GitHub's 6 h default).
 _STEP_BUDGET_MIN = {
@@ -460,12 +461,13 @@ _STEP_BUDGET_MIN = {
     ("checks", "Panel action queue rules on CI PostgreSQL"): 5,
     ("collect", "Collect — zoe-data (ci_safe), full selection"): 5,
     ("collect", "Collect — tests/unit (ci_safe), full selection"): 5,
-    ("zoe-data-py312", "Lane — zoe-data (ci_safe) on Python 3.12"): 40,
+    ("zoe-data-py312-shard", "Lane — zoe-data (ci_safe) on Python 3.12 shard"): 25,
+    ("zoe-data-py312", "Collect — zoe-data (ci_safe) on Python 3.12, full selection"): 5,
 }
 _JOB_BUDGET_MIN = {"changes": 5, "checks": 30, "zoe-auth": 15, "zoe-data-shard": 35, "unit-shard": 35, "collect": 15, "validate": 10,
-                   "zoe-data-py312": 70, "deps-resolvable": 15, "secret-scan": 10}
+                   "zoe-data-py312-shard": 35, "zoe-data-py312": 15, "deps-resolvable": 15, "secret-scan": 10}
 # Jobs whose pytest steps only COLLECT (--collect-only) never run a test, so they need no per-test hang dump.
-_COLLECT_ONLY = {"collect"}
+_COLLECT_ONLY = {"collect", "zoe-data-py312"}
 
 
 _PER_TEST_HANG_S = 300   # no ci_safe test legitimately runs 5 minutes
@@ -492,7 +494,7 @@ def test_lane_timeout_budgets_are_pinned_exactly():
 # The lanes run as parallel jobs and the REQUIRED context is an aggregator job named `validate`. The classic
 # ways an aggregator turns a red shard green — or never reports — are each pinned here.
 
-_INFORMATIONAL = {"zoe-data-py312", "deps-resolvable", "secret-scan"}
+_INFORMATIONAL = {"zoe-data-py312-shard", "zoe-data-py312", "deps-resolvable", "secret-scan"}
 _GATE_NEEDS = ("changes", "checks", "zoe-auth", "zoe-data-shard", "unit-shard", "collect")
 
 
