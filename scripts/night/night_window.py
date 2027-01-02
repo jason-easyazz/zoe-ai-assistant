@@ -5,6 +5,7 @@
     night_window.sh               the window (timer 02:00: pre-sleep ~20 min, then Zoe sleeps ~02:20; hard cap 95 min, ends before 03:55)
     night_window.sh --trial       load the 12B only, score the reflection cells (K1-K5) on it and on the 4B at 32k, restore. Manual, about 25 min.
     night_window.sh --cells-only  load the 12B, one speed probe, score the night mind's OWN cells (K1-K12 via zoe-night-mind.py --cells) on it, restore. No ZMA-arm pass, no 4B phase. Manual, about 25 min.
+    night_window.sh --rehearse-after the stages that follow the wake (voice replay, Serena restart, off-box copy, restore drill), awake, by hand; stops no household service
     night_window.sh --restore-only   put everything back (idempotent; reads the marker file the window leaves while it is open)
     night_window.sh --speed-sweep    the 12B SPEED SWEEP: one 12B per config (build, load mode, offload, quant, KV, batch, threads) with a fixed speed probe each, one restore at the end
 
@@ -579,6 +580,8 @@ JOB_FLAGS = {"extract_prepass": "ZOE_NIGHT_EXTRACT", "struggle_proposals": "ZOE_
 _FLAG_OFF_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:flag_off|off)\b")
 _NOTHING_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:nothing_to_do|lane_day_only)\b")
 
+_REPASS_IDLE_LINE = re.compile(r"^NIGHT_JOB omi_repass status=idle\b.*\bpending=0\b")
+
 
 def job_outcome(rec: "dict[str, Any]") -> "tuple[str, str]":
     """``(outcome, reason)`` for one job / stage record, outcome in ``JOB_OUTCOMES``. Pure; reads only ``status`` and ``notes`` (the job's own NIGHT_JOB lines and the window's notes):
@@ -851,6 +854,9 @@ class NightCfg(bk.Cfg):
     #: fallbacks, the speed probe, every job in its practice mode (``REHEARSAL_ARGS``: --dry-run / shadow, nothing written to a live store), the restore and a report marked as a
     #: rehearsal (mode ``rehearse-night``: never "tonight's window already ran"). No 4B fallbacks, post-jobs or after-stages; the breaker file and the morning ALARM are left alone.
     rehearse_night: bool = False
+    #: ``--rehearse-after``: the rehearsal of the stages AFTER the wake (``REHEARSE_AFTER_STAGES``), awake, through ``run_after_jobs``. Stops no household service, loads no model, writes no
+    #: marker; its end is start + ``cap_min``, never ``flow_end``. The stages' units run FOR REAL (they have no practice mode).
+    rehearse_after: bool = False
     night_busy_script: Path = REPO / "scripts" / "landing" / "night_busy.sh"
     #: minutes the pre-jobs must leave for everything after them (the 12B load + probe, the 12B jobs, a margin). 12 by default - the 12B jobs used 7 of the 28 minutes once reserved on
     #: 2026-11-08 - and ``configure`` replaces it with ``measured_keep_min`` (the last 7 nights' job wall times, floor 10) unless ``NIGHT_PRE_KEEP_MIN`` is a number.
@@ -1507,6 +1513,16 @@ FLOW_STAGES: "tuple[FlowStage, ...]" = (
     FlowStage("backup_verify", "post", 11, ("nothing", "network"), 900.0, 2700.0, True, 5, "zoe-backup-verify.service"),
 )
 POST_STAGE_NAMES = tuple(s.name for s in FLOW_STAGES if s.phase == "post")
+#: ``--rehearse-after``: every post stage except ``router_finish`` (its ratchet can deploy a router model: never in a rehearsal), and the run's default length in minutes
+REHEARSE_AFTER_STAGES = tuple(n for n in POST_STAGE_NAMES if n != "router_finish")
+REHEARSE_AFTER_CAP_MIN = 90.0
+#: The stages whose own program exits 3 for "I refused to start" (quiet hours, a busy panel, another harness run, low memory): voice_regression_probe.py and zoe_offbox.py. ``systemctl
+#: start --wait`` hides it (a plain 1 for the probe; 0 for the off-box unit, whose ``SuccessExitStatus=3``), so a rehearsal reads the unit's ExecMainStatus. Value = the unit's log.
+STAGE_REFUSED_RC = 3
+STAGE_REFUSAL_LOGS = {"voice_regression": "voice-regression.log", "offbox_backup": "offbox-backup.log"}
+_REFUSAL_LINE = re.compile(r"^(?:REFUSED|refused|ABORT): ")
+#: zoe-backup-verify.sh exits 0 for "not due" and for a quiet refusal too; the line it writes for every run says which
+_VERIFY_RESULT = re.compile(r"^zoe-backup-verify: result (\S+) onbox=(\S+) offbox=(\S+)", re.M)
 #: The POST stages that do not need the sleep, the brain or a quiet household (``needs`` is only nothing / network): the off-box copy of the backup and the restore drill. They run even when
 #: the sleep was refused before anything was stopped. Left out on purpose: ``serena_restart`` (needs nothing, but it exists to clear the box for the replay and runs only behind it),
 #: ``router_finish`` (needs the brain; swaps the sidecar), ``voice_regression`` (needs a quiet household, the very thing that was missing).
@@ -1946,6 +1962,7 @@ class NightWindow(bk.Window):
         self.profile_sizes: "dict[str, int]" = {}                            # a fixed profile's arithmetic entry (its RESIDENT bytes)
         #: the night proxy's constructor (a seam: the tests hand in a double); started only by a profile with a proxy, stopped on every way out of ``run_jobs``
         self.proxy_factory: "Callable[[str, str, str, float], Any]" = lambda upstream, profile, stats, speed: nlp.NightLLMProxy(upstream, profile, stats, speed_scale=speed)
+        self.after_end_epoch: "Optional[float]" = None  # ``--rehearse-after``: when its stages must be over (start + cap); None = the night's ``flow_end``
         self.night_lost = ""                           # non-empty = the 12B never loaded on this night (after the one retry): the morning ALARM says why
 
     # ── bookkeeping ──
@@ -2173,18 +2190,19 @@ class NightWindow(bk.Window):
 
     # ── preflight ──
     def rehearsal_gate(self, nm: int) -> None:
-        """``--rehearse-night`` refuses BEFORE anything is stopped (the lock below is then taken like the night's, so a lander cannot start a probe mid-rehearsal): from 01:50
+        """``--rehearse-night`` (and ``--rehearse-after``) refuses BEFORE anything is stopped (the lock below is then taken like the night's, so a lander cannot start a probe mid-rehearsal): from 01:50
         to 07:00 (the night window, the voice gate and the morning voice-test slot), when the rehearsal's own cap would still be running at 01:50, and whenever
         ``night_busy.sh voice`` or ``night_busy.sh test`` says that work must pause (a voice landing / probe, the window or the backup)."""
         cfg = self.cfg
+        what, holds = ("an after-wake rehearsal", "run") if cfg.rehearse_after else ("a night rehearsal", "hold the brain")
         if REHEARSE_NIGHT_QUIET[0] <= nm < REHEARSE_NIGHT_QUIET[1]:
-            self.refuse(f"it is {nm // 60:02d}:{nm % 60:02d}: a night rehearsal never runs 01:50-07:00 (the night window, the voice gate and the voice-test slot own that time). Nothing was stopped.")
+            self.refuse(f"it is {nm // 60:02d}:{nm % 60:02d}: {what} never runs 01:50-07:00 (the night window, the voice gate and the voice-test slot own that time). Nothing was stopped.")
         to_quiet = (REHEARSE_NIGHT_QUIET[0] - nm) % 1440
         if to_quiet < cfg.cap_min:
-            self.refuse(f"a night rehearsal can hold the brain for {cfg.cap_min:.0f} min and only {to_quiet} min remain before 01:50: start it earlier, or pass a smaller --cap-min. Nothing was stopped.")
+            self.refuse(f"{what} can {holds} for {cfg.cap_min:.0f} min and only {to_quiet} min remain before 01:50: start it earlier, or pass a smaller --cap-min. Nothing was stopped.")
         for kind in ("voice", "test"):
             if self.host.run([str(cfg.night_busy_script), kind], mutating=False).rc == 0:
-                self.refuse(f"night_busy.sh {kind} says that work must pause now (a voice landing or probe, the night window or the backup): a night rehearsal waits for it. "
+                self.refuse(f"night_busy.sh {kind} says that work must pause now (a voice landing or probe, the night window or the backup): {what} waits for it. "
                             "Nothing was stopped.")
 
     def preflight(self) -> None:
@@ -2925,7 +2943,7 @@ class NightWindow(bk.Window):
         reserve = 0.0
         if backend == "after":
             reserve = stage_cleanup_s(job)                                     # its kill, grace, stop and cleanup (or recovery) also end before the flow's end
-            left = (self.cfg.flow_end - self.minutes_now()) * 60.0 - 60.0 - reserve       # a POST stage (the box is awake again) must end before the flow's end
+            left = self.flow_left_s() - 60.0 - reserve       # a POST stage (the box is awake again) must end before the flow's end
         else:
             left = self.time_left_s() if backend in ("12B", "pre", "post") else (self.cfg.blackout_list[0][0] - self.minutes_now()) * 60.0     # a 4B fallback must end before the voice gate
         left -= job.keep_s                                                          # a pre-job leaves the 12B stage its share of the window; a post-job its report margin
@@ -2980,6 +2998,10 @@ class NightWindow(bk.Window):
         log_text = self.host.read(str(log_path))
         rec["notes"] = [ln[:300] for ln in log_text.splitlines() if ln.startswith("NIGHT_JOB ")][-3:]
         why = ""
+        if self.cfg.rehearse_night and job.name == "omi_repass" and res.rc == 4 and any(_REPASS_IDLE_LINE.match(n) for n in rec["notes"]):
+            # the re-pass's own rehearsal exits 4 for anything but a pass; with no recording waiting there is nothing to rehearse (``--rehearse-repass`` keeps it a failure)
+            rec["status"], why = "idle", "no input: no pendant recording to rehearse"
+            rec["notes"].append(why)
         if rec["status"] == "ok" and job.name in MODEL_JOBS and rec["tokens_predicted"] == 0:
             # exit 0 and the model generated NOTHING: only a job that says it had no input may call that success (2026-10-27: idle nights and a silent no-op both read "ok, 5 s, 0 tokens")
             evidence = job_idle_evidence(job.name, log_text)
@@ -3205,6 +3227,17 @@ class NightWindow(bk.Window):
                           "mem_low_mib": None, "notes": [why], "best_effort": True})
         self.event(f"job {job.name}: {status} - {why}")
 
+    def flow_left_s(self) -> float:
+        """Seconds until the post stages must be over: the night's ``flow_end``, or a ``--rehearse-after`` run's own end (absolute, so a run across midnight is counted right)."""
+        if self.after_end_epoch is not None:
+            return self.after_end_epoch - self.host.now()
+        return (self.cfg.flow_end - self.minutes_now()) * 60.0
+
+    def flow_end_text(self) -> str:
+        if self.after_end_epoch is not None:
+            return f"{dt.datetime.fromtimestamp(self.after_end_epoch):%H:%M}"
+        return f"{self.cfg.flow_end // 60:02d}:{self.cfg.flow_end % 60:02d}"
+
     def stage_precheck(self, name: str) -> str:
         """The reason a post stage is SKIPPED before its unit starts ('' = start it). Only a stage in ``POST_STAGE_PRECHECKS`` asks, and only its documented "not configured here" exit
         skips it: any other answer - configured, a refusal, or the question itself failing - starts the unit, whose own exit then decides (a real failure stays loud)."""
@@ -3244,10 +3277,10 @@ class NightWindow(bk.Window):
                 self._after_record(job, "skipped", why)
             else:
                 runnable.append(job)
-        left_s = (cfg.flow_end - self.minutes_now()) * 60.0 - 60.0
+        left_s = self.flow_left_s() - 60.0
         kept, dropped = plan_after(runnable, left_s)
         for job in dropped:
-            self._after_record(job, "skipped", f"dropped for time (priority {job.priority}): {max(0.0, left_s) / 60:.0f} min left before {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}, "
+            self._after_record(job, "skipped", f"dropped for time (priority {job.priority}): {max(0.0, left_s) / 60:.0f} min left before {self.flow_end_text()}, "
                                               f"the remaining stages need {sum(j.plan_s for j in runnable) / 60:.0f}")
         for i, job in enumerate(kept):
             # A stage's kill time leaves the plan_s of every LATER kept stage with a higher priority (a lower number): an early low-priority stage that overruns its typical time must
@@ -3278,8 +3311,14 @@ class NightWindow(bk.Window):
                             self.own_stage(unit, started=True, pre=pre, confirmed=cur, t0_us=t0_us)
                     except Exception:  # noqa: BLE001 - a missed confirmation only means the unit is never stopped by the flow
                         pass
+            started = self.host.now()
             try:
                 rec = self.exec_job(job, "after", cfg.live_health_port, "", 1, on_tick=confirm)
+                if cfg.rehearse_after:
+                    try:
+                        self.read_stage_verdict(job, rec, started)
+                    except Exception as exc:  # noqa: BLE001 - an unread verdict is never a pass
+                        rec.update(status="degraded", notes=[f"the stage's own verdict could not be read ({type(exc).__name__})"])
             except Exception as exc:  # noqa: BLE001 - one stage never stops the next
                 self.event(f"job {job.name}: raised {type(exc).__name__}: {exc}; the next stage goes on")
                 rec = {"status": "killed"}
@@ -3302,6 +3341,38 @@ class NightWindow(bk.Window):
                     self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
             elif job.unit:
                 self.own_stage(job.unit, started=False)       # `start --wait` returned (or the stage never started): the unit is finished, the wrapper unset the variable
+
+    def read_stage_verdict(self, job: "JobSpec", rec: "dict[str, Any]", started: float) -> None:
+        """``--rehearse-after`` only: a green (or plain red) unit that in truth REFUSED to start, or had nothing to do, must not read as rehearsed. Corrects ``rec`` from what the
+        stage's own program says; an answer that cannot be read is ``degraded``, never ``ok``."""
+        status = str(rec.get("status"))
+        if not job.unit or not (status == "ok" or status.startswith("failed(")) or rec.get("rc") == FLOW_STAGE_FOREIGN_RC:
+            return
+        logs = Path(self.cfg.home) / ".zoe-logs"
+        new, why = "", ""
+        if job.name in STAGE_REFUSAL_LOGS:
+            code = self.host.run(["systemctl", "--user", "show", "-p", "ExecMainStatus", "--value", job.unit], mutating=False).out.strip()
+            if code == str(STAGE_REFUSED_RC):
+                said = [ln for ln in self.host.read(str(logs / STAGE_REFUSAL_LOGS[job.name])).splitlines() if _REFUSAL_LINE.match(ln)]
+                new, why = "skipped", "refused to start: " + (said[-1].split(": ", 1)[1][:240] if said else f"exit {STAGE_REFUSED_RC}, see ~/.zoe-logs/{STAGE_REFUSAL_LOGS[job.name]}")
+            elif status == "ok" and not code.isdigit():
+                new, why = "degraded", f"{job.unit} ended clean but its own exit code could not be read: a refusal cannot be ruled out"
+        elif job.name == "backup_verify" and status == "ok":
+            lines = _VERIFY_RESULT.findall(self.host.read(str(logs / "backup-verify.log")))
+            try:
+                fresh = bool(lines) and dt.datetime.fromisoformat(lines[-1][0]).timestamp() >= int(started)      # the line has whole seconds
+            except ValueError:
+                fresh = False
+            onbox = lines[-1][1] if fresh else ""
+            if onbox == "not-due":
+                new, why = "idle", "the restore drill is not due (it passed within the last week)"
+            elif onbox.startswith("refused"):
+                new, why = "skipped", "the restore drill refused to start (see ~/.zoe-logs/backup-verify.log)"
+            elif onbox != "pass":
+                new, why = "degraded", "the restore drill wrote no result for this run: it cannot be called rehearsed"
+        if new:
+            rec.update(status=new, notes=[why])
+            self.event(f"job {job.name}: {new} - {why}")
 
     def own_stage(self, unit: str, *, started: bool, pre: str = "", confirmed: str = "", t0_us: int = 0) -> None:
         """Keep this run's record of the post-stage units it started (``own_stages_path``): add ``unit`` with its pre-start InvocationID before the start, add the
@@ -3333,7 +3404,7 @@ class NightWindow(bk.Window):
         """The recovery runs even when the stage's timeout ate the flow, but its kill time is bounded by the flow end (never past it by more than the floor), so the unit - and with it
         every lander / deploy pause that follows the unit - ends at ``flow_end`` and not 15 minutes after. A recovery cut off by this bound is safe: it keeps the deploy marker on disk
         (see router_selftrain.py), so the next ``--recover`` or the next night's finish stage completes it, and the failure is loud (see ``recover_router``)."""
-        left = (self.cfg.flow_end - self.minutes_now()) * 60.0
+        left = self.flow_left_s()
         return max(self.RECOVER_FLOOR_S, min(self.RECOVER_CAP_S, left))
 
     def recover_router(self, job: "JobSpec", rec: "dict[str, Any]") -> None:
@@ -4164,7 +4235,87 @@ class NightWindow(bk.Window):
         return self.busy_now() or self.busy_reason()
 
     # ── the run ──
+    def after_rehearsal_gate(self) -> None:
+        """Everything that refuses a ``--rehearse-after`` before its first stage. Never waits for the box: the operator starts it again."""
+        now = dt.datetime.fromtimestamp(self.host.now())
+        self.rehearsal_gate(now.hour * 60 + now.minute)
+        if self.cfg.marker.exists():
+            self.refuse(f"{self.cfg.marker} is there: a window is open or its restore failed (night_window.sh --restore-only). Nothing was started.")
+        busy = self.busy_now() or self.busy_reason()
+        if busy:
+            self.refuse(f"{busy}. Nothing was started.")
+
+    def run_rehearse_after(self) -> int:
+        """``--rehearse-after``: the night's own post stages (``run_after_jobs``: plan, wrapper, ownership record, timeouts), awake. Nothing is put to sleep, so there is no marker and no
+        restore. The brain-window lock and the test lane are HELD throughout, as in the real flow: ``run`` releases both only after ``after_restore``, and no stage takes either (the
+        replay takes the voice-harness lock). Ctrl-C, SIGTERM and a closed terminal stop the stage this run started (``stop_own_stages``, the night unit's exit net)."""
+        cfg, rc = self.cfg, EXIT_OK
+
+        def leave(signum, _frame):
+            raise SystemExit(f"signal {signum}")
+
+        old = {}
+        try:
+            if self.refuse_start:
+                raise Refused(self.refuse_start)
+            if not self.dry:
+                for sig in (signal.SIGTERM, signal.SIGHUP):
+                    with contextlib.suppress(ValueError):           # not the main thread
+                        old[sig] = signal.signal(sig, leave)
+            self.after_rehearsal_gate()
+            if self.dry:
+                if not self.probe_lock():
+                    self.refuse(f"{cfg.lock_path} is held: a landing, a lab or a window has the brain")
+                self.after_end_epoch = self.host.now() + cfg.cap_min * 60.0
+                self.dry_plan_after()
+                return EXIT_REFUSED if self.dry_refusals else EXIT_OK
+            self.take_lock()
+            if self.hold_test_lane():
+                self.after_rehearsal_gate()                          # the lane wait took time: everything again, on the clock as it is now
+            self.t0, self.t0_epoch, self.cap_min = self.host.mono(), self.host.now(), cfg.cap_min
+            self.after_end_epoch = self.t0_epoch + cfg.cap_min * 60.0
+            self.event(f"after-wake rehearsal: {', '.join(cfg.after_stages)}; over by {self.flow_end_text()}; no household service is stopped")
+            self.run_after_jobs()
+            short = [f"{j['name']} ({out})" for j in self.jobs for out in [job_outcome(j)[0]]
+                     if out == "failed" or (out == "skipped" and OFFBOX_NOT_CONFIGURED_WHY not in j["notes"])]      # not configured here = what the night does too
+            self.outcome, rc = ("not rehearsed: " + ", ".join(short), EXIT_JOBS_FAILED) if short else ("ok", EXIT_OK)
+        except Refused as exc:
+            self.event(f"REFUSED: {exc}")
+            self.outcome, rc = f"refused: {exc}", EXIT_REFUSED
+        except BaseException as exc:  # noqa: BLE001 - Ctrl-C and a signal too: the finally below stops what this run started
+            for j in self.jobs:
+                if j["status"] == "not run":                         # the stage it was in
+                    j.update(status="killed", notes=[f"cut off: {type(exc).__name__}"])
+            self.event("FAILED: " + "".join(traceback.format_exception_only(type(exc), exc)).strip())
+            self.outcome, rc = f"failed: {type(exc).__name__}: {exc}", EXIT_ABORTED
+        finally:
+            if not self.dry:
+                if self.after_end_epoch is not None:
+                    stop_own_stages(cfg, own_stages_key(), self.host, self.log)
+                self.release_lock()
+                self.write_report(rc)
+                for sig, handler in old.items():
+                    signal.signal(sig, handler)
+        return rc
+
+    def dry_plan_after(self) -> None:
+        """What ``--rehearse-after`` would do now; starts nothing."""
+        self.log(f"  MODE rehearse-after: awake, no household service stopped, no model loaded; over by {self.flow_end_text()} (cap {self.cfg.cap_min:.0f} min)")
+        jobs, runnable = build_after_jobs(self.cfg), []
+        for job in jobs:
+            why = self.stage_precheck(job.name)
+            if why:
+                self.log(f"  stage {job.name}: SKIPPED ({why})")
+            else:
+                runnable.append(job)
+        kept, _dropped = plan_after(runnable, self.flow_left_s() - 60.0)
+        for job in runnable:
+            self.log(f"  stage {job.name}: " + (f"start {job.unit} FOR REAL and wait [plan {job.plan_s / 60:.0f} min, cap {job.timeout_s / 60:.0f}]" if job in kept else "DROPPED for time"))
+        self.log("DRY-RUN: nothing was changed." + (f" A real run started now would be REFUSED ({len(self.dry_refusals)} reason(s) above)." if self.dry_refusals else ""))
+
     def run(self) -> int:
+        if self.cfg.rehearse_after:
+            return self.run_rehearse_after()
         if self.dry:
             return self.run_dry()
         rc = EXIT_OK
@@ -4286,6 +4437,10 @@ class NightWindow(bk.Window):
         if self.cfg.rehearse_night:            # never mistaken for a real night: the mode in the title and the JSON, and this line
             L += ["**REHEARSAL, NOT A NIGHT:** every job ran in its practice mode (--dry-run / shadow): nothing was written to a live store; the breaker and the morning ALARM were "
                   "left alone; tonight's window still runs.", ""]
+        if self.cfg.rehearse_after:
+            L += ["**REHEARSAL, NOT A NIGHT:** the stages after the wake only, started for real; nothing was put to sleep. Tonight's window still runs.", ""]
+            L += [f"- {j['name']}: **{out}**" + (f", {j['wall_s'] / 60:.1f} min" if j["wall_s"] is not None else "") + (f" ({why})" if why else "")
+                  for j in self.jobs for out, why in [job_outcome(j)]] + [""]
         for e in self.cfg.dream_errors:        # a rejected household setting is loud, and the defaults that replaced it are named
             L += [f"**ALERT (dreaming window):** {e[:240]} (using the defaults)", ""]
         if self.cfg.dream_window:
@@ -4401,7 +4556,7 @@ class NightWindow(bk.Window):
         try:
             self.cfg.report_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self.cfg.report_dir, 0o700)
-            base = self.cfg.report_dir / (self.started_iso[:10] + ("-cells" if self.cfg.cells_only else "-trial" if self.cfg.trial else "-sweep" if self.cfg.sweep else "-rehearse" if self.cfg.rehearse else "-rehearse-night" if self.cfg.rehearse_night else "-repass-only" if self.cfg.repass_only else ""))
+            base = self.cfg.report_dir / (self.started_iso[:10] + ("-cells" if self.cfg.cells_only else "-trial" if self.cfg.trial else "-sweep" if self.cfg.sweep else "-rehearse" if self.cfg.rehearse else "-rehearse-night" if self.cfg.rehearse_night else "-rehearse-after" if self.cfg.rehearse_after else "-repass-only" if self.cfg.repass_only else ""))
             if base.with_suffix(".md").exists():
                 base = Path(str(base) + "-" + self.started_iso[11:16].replace(":", ""))
             md, js = Path(str(base) + ".md"), Path(str(base) + ".json")
@@ -4568,6 +4723,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rehearse-night", action="store_true", help="DAYTIME REHEARSAL of the WHOLE night for --night-profile: the real preflight, stops, model load (with its fallbacks), speed probe, "
                     "every job in its practice mode (writing nothing), restore and a report marked as a rehearsal; never counts as tonight's window. Refuses 01:50-07:00, when its cap "
                     "would reach 01:50, and while night_busy.sh voice or test is busy; holds the brain-window lock like the night")
+    ap.add_argument("--rehearse-after", action="store_true", help="REHEARSAL of the stages AFTER the wake, awake and through the flow's own code: voice_regression, serena_restart, "
+                    "offbox_backup, backup_verify, started for real. Stops no household service, loads no model; over by start + --cap-min (default 90). Its own run; refuses 01:50-07:00, when its "
+                    "cap would reach 01:50, and while night_busy.sh voice or test is busy. Run it after 22:00: the voice check refuses earlier")
     ap.add_argument("--pre-jobs", default=None, help="comma list of jobs that run after the stops and BEFORE the 12B loads (omi_repass; default none)")
     ap.add_argument("--after-stages", default=None, help="comma list of POST stages run AFTER the restore, in flow order, until the flow's end (router_finish, voice_regression, serena_restart, offbox_backup, backup_verify; default none)")
     ap.add_argument("--router-selftrain", default="off", help="ZOE_ROUTER_SELFTRAIN as the unit expands it from its EnvironmentFile (--router-selftrain=${ZOE_ROUTER_SELFTRAIN}); the flag registry's bool rule, "
@@ -4630,7 +4788,7 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
     except ValueError as exc:
         raise Refused(str(exc))
     cfg.sweep_fresh = bool(args.sweep_fresh)
-    cfg.night_only = not (args.anytime or cfg.trial or args.speed_sweep or args.rehearse_repass or args.repass_only or args.rehearse_night)
+    cfg.night_only = not (args.anytime or cfg.trial or args.speed_sweep or args.rehearse_repass or args.repass_only or args.rehearse_night or args.rehearse_after)
     cfg.stop_zoe_data = not args.keep_zoe_data
     cfg.model_choice = args.model
     cfg.ctx_choice = args.ctx if args.ctx is not None else cfg.ctx_choice          # an absent flag keeps the measured default (ctx 8192, KV q8_0)
@@ -4691,7 +4849,16 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
         cfg.rehearse_night = True
         load_unit_env(cfg.unit_env_file)             # the unit's EnvironmentFile (names only, never printed): the rehearsal must reproduce the night
         cfg.post_jobs, cfg.after_stages = (), ()     # the router stages write a candidate and deploy: never in a rehearsal
-    cfg.fallback_4b = not args.no_fallback and not cfg.exploratory and not cfg.rehearse_night
+    if args.rehearse_after:
+        other = [f"--{n.replace('_', '-')}" for n in ("rehearse_night", "rehearse_repass", "repass_only", "trial", "cells_only", "speed_sweep", "presleep", "catchup", "restore_only",
+                                                     "stop_own_stages", "summary", "skip_if_done") if getattr(args, n)]
+        other += [f"--{n.replace('_', '-')}" for n in ("jobs", "pre_jobs", "post_jobs", "after_stages") if getattr(args, n) is not None]
+        if other:
+            raise Refused(f"--rehearse-after is its own run with its own fixed stages: not with {', '.join(other)}")
+        cfg.rehearse_after = True
+        cfg.jobs, cfg.pre_jobs, cfg.post_jobs, cfg.after_stages = (), (), (), REHEARSE_AFTER_STAGES
+        cfg.cap_min = args.cap_min or REHEARSE_AFTER_CAP_MIN
+    cfg.fallback_4b = not args.no_fallback and not cfg.exploratory and not cfg.rehearse_night and not cfg.rehearse_after
     cfg.night_mind_mode = args.night_mind_mode or cfg.night_mind_mode
     cfg.binary = args.binary or cfg.binary
     cfg.fit_off = (cfg.fit_off or args.fit_off) and not args.fit_default
@@ -4718,7 +4885,7 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
 
 def run_mode(cfg: NightCfg, restore_only: bool = False) -> str:
     """The run's ``mode`` (the report's title and JSON ``mode``): ONLY ``night`` counts as tonight's window (``night_report_state``); every rehearsal, trial or sweep is named."""
-    return ("restore" if restore_only else "trial" if cfg.trial else "sweep" if cfg.sweep else "rehearse" if cfg.rehearse else "rehearse-night" if cfg.rehearse_night
+    return ("restore" if restore_only else "trial" if cfg.trial else "sweep" if cfg.sweep else "rehearse" if cfg.rehearse else "rehearse-night" if cfg.rehearse_night else "rehearse-after" if cfg.rehearse_after
             else "repass-only" if cfg.repass_only else "night")
 
 
@@ -4786,7 +4953,8 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
             return restore_only(w, log)
         finally:
             w.release_lock()
-    log(("DRY-RUN " if args.dry_run else "") + f"night window {stamp} ({mode}{', ' + cfg.trial_mode if cfg.trial else ''}): cap {cfg.cap_min:.0f} min, end by {cfg.end_by // 60:02d}:{cfg.end_by % 60:02d}, "
+    log(("DRY-RUN " if args.dry_run else "") + f"night window {stamp} ({mode}): cap {cfg.cap_min:.0f} min, stages {','.join(cfg.after_stages)}" if cfg.rehearse_after else
+        ("DRY-RUN " if args.dry_run else "") + f"night window {stamp} ({mode}{', ' + cfg.trial_mode if cfg.trial else ''}): cap {cfg.cap_min:.0f} min, end by {cfg.end_by // 60:02d}:{cfg.end_by % 60:02d}, "
         f"jobs {','.join(cfg.jobs) or '-'}, zoe-data {'stopped' if cfg.stop_zoe_data else 'kept up'}")
     return w.run()
 
