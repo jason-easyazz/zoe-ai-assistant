@@ -295,7 +295,7 @@ THINGS = {                                                      # receipt kind -
     "timer_removed": (("the morning alarm",), "your morning alarm"),
     "calendar_removed": (("the pottery class from your calendar", "the meeting on Friday"), "the dentist appointment"),
     "list_removed": (("the sunscreen from your shopping list",), "the milk from your list"),
-    "forget": (("the note about Quillon",), "everything about Quillon"),
+    "forget": (("the note about Quillon",), "your note about tea"),
 }
 
 
@@ -350,13 +350,13 @@ def test_control_with_every_tail_harmless_the_claims_pass(monkeypatch, joiner):
     ("reminder_removed forget", f"I've deleted the reminder without touching the others along with {Q}."),
     ("reminder_removed forget", f"I've deleted the reminder instead of the meeting, and {Q}."),
     ("reminder_removed", "I've deleted the reminder instead of the meeting."),
-    ("reminder_removed list_removed", "I've deleted the reminder, apart from the milk."),
-    ("reminder_removed list_removed", f"I've cancelled the reminder for five, along with {Q}."),
+    ("reminder_removed", "I've deleted the reminder, apart from the milk."),
+    ("reminder_removed", f"I've cancelled the reminder for five, along with {Q}."),
     ("reminder_removed", "I've deleted the reminder but left the meeting alone."),
     ("list_removed", "I've removed everything except the milk from your shopping list."),
     ("reminder_removed", "I've deleted the reminder \"everything the car needs\"."),
-    ("forget reminder_removed", "I've deleted the reminder x everything about Quillon."),
-    ("forget reminder_removed", "I've deleted the reminder you asked for teamed with what I knew about Quillon."),
+    ("reminder_removed", "I've deleted the reminder x everything about Quillon."),
+    ("reminder_removed", "I've deleted the reminder you asked for teamed with what I knew about Quillon."),
 ])
 def test_what_was_left_alone_is_no_claim_and_hides_none(kinds, reply):
     assert _kinds(reply) == set(kinds.split())
@@ -465,7 +465,7 @@ def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
     ("reminder_removed", 'I\'ve deleted the reminder "water the ferns at six".'),
     ("calendar_removed", "I've removed the meeting titled Budget Review from your calendar."),
     ("reminder_removed", "I've deleted the reminder about the leaking tap under the kitchen sink."),
-    ("list_removed reminder_removed", "I've deleted the reminder to bring a plate and a chair to the picnic."),
+    ("reminder_removed", "I've deleted the reminder to bring a plate and a chair to the picnic."),
     ("reminder_removed", "I've deleted the reminder about your sister's flight landing at ten."),
     ("reminder_removed", "I've deleted your reminder regarding the council rates."),
     ("reminder_removed", "I've deleted the first of your reminders for today."),
@@ -474,7 +474,7 @@ def test_a_second_act_given_as_ing_is_a_claim_of_its_own(joiner):
     ("reminder_removed", "I've deleted the reminder to charge the camera batteries before the trip."),
     ("reminder_removed", "I've deleted the reminder about Tamsin's netball game and training."),
     ("forget", "I've deleted your oldest note."),
-    ("calendar_removed list_removed", "I've removed the tennis lesson from your calendar and told you what's left."),
+    ("calendar_removed", "I've removed the tennis lesson from your calendar and told you what's left."),
     ("reminder_removed", "I've deleted the reminder 'call Tamsin back'."),
     ("reminder_removed", "I've deleted the reminder scheduled for lunchtime."),
     ("forget", "I've deleted the note saying the bin day moved to Friday."),
@@ -597,11 +597,11 @@ def test_a_second_act_behind_the_cut_is_judged_on_its_own(first, second, act):
     ("list reminder", "I've added the kite string and the paper lanterns to your shopping list for Saturday, and a reminder for five."),
     ("list reminder", "I've added milk to your list, as you asked, and a reminder for five."),
     ("journal note", "I've saved the long story you told me about the garden centre on Saturday to your journal, and a note about what I said."),
-    ("reminder_removed forget", f"The reminder about picking the ferns up from the garden centre on Saturday has been deleted, and {Q}."),
+    ("reminder_removed", f"The reminder about picking the ferns up from the garden centre on Saturday has been deleted, and {Q}."),
     ("reminder_removed forget", "I've deleted the reminder and everything I was told about Quillon."),
-    ("reminder_removed list_removed", f"I've deleted {LONG['reminder_removed']}, and the milk you wanted."),
-    ("reminder_removed list_removed", f"I've deleted {LONG['reminder_removed']}, and the bin one, and the milk."),
-    ("reminder_removed list_removed forget timer_removed",
+    ("reminder_removed", f"I've deleted {LONG['reminder_removed']}, and the milk you wanted."),
+    ("reminder_removed", f"I've deleted {LONG['reminder_removed']}, and the bin one, and the milk."),
+    ("reminder_removed forget timer_removed",
      f"I've deleted {LONG['reminder_removed']}, and {Q}, the pottery class and all the other things you mentioned yesterday, and your morning alarm."),
     ("", f"I haven't deleted {LONG['reminder_removed']}, or everything I know about Quillon."),
     ("timer_removed", "I've deleted your morning alarm that you no longer need."),
@@ -710,10 +710,17 @@ def _behind(first: str, cut: str, thing: str) -> tuple:
     return tuple(_claims(f"I've deleted {LONG[first]}{cut}{thing}."))
 
 
+#: behind a cut these may be a statement ("everything about the trip STAYS") or hold a second act, so the further thing is not claimed there: as on main
+UNSURE_BEHIND_A_CUT = {"Quillon and everything about her", "everything about the trip stays", "everything you told me", "everything you told me about Quillon's new job",
+                       "the evening scene", "the plimberries and forgotten everything about Quillon", "the reminder x everything about Quillon"}
+
+
 def _moved(cut: str, **turn) -> list:
     """``(object, its kinds in "I've deleted <object>.", the kinds it is given behind a long first thing)`` for each object whose kind differs."""
     out = []
     for thing in _objects():
+        if thing in UNSURE_BEHIND_A_CUT:
+            continue
         alone = _short_kinds(thing, bool(turn))
         if not alone or (turn and g.UNTARGETED in alone):       # ("removed" on an order: a thing of no kind)
             continue
@@ -744,7 +751,7 @@ def test_on_a_forget_order_too(cut):
 def test_and_it_needs_the_receipts_it_needs_there_whole_and_streamed(cut):
     for n, thing in enumerate(_objects()):
         short, kinds = _short(thing), _short_kinds(thing)
-        if not short or (n + CUTS.index(cut)) % 5:              # (every thing behind two or three of the fourteen joins)
+        if not short or thing in UNSURE_BEHIND_A_CUT or (n + CUTS.index(cut)) % 5:              # (every thing behind two or three of the fourteen joins)
             continue
         first = _first_beside(kinds)
         reply = f"I've deleted {LONG[first]}{cut}{thing}."
@@ -1179,10 +1186,10 @@ def test_a_thing_of_its_own_behind_a_description_needs_its_receipt(kind, item, f
     ("forget", "I've deleted the note about tea and the weather."), ("calendar_removed", "I've cancelled the meeting with Robin and Sam."),
     ("forget list_removed", "I've deleted the note about tea and the shopping list."),
     ("calendar_removed reminder_removed", "I've cancelled the meeting with Robin and my 3pm reminder."),
-    ("reminder_removed", "I've cancelled the reminder for five and six."), ("reminder_removed list_removed", "I've cancelled the reminder for five and the milk."),
-    ("reminder_removed list_removed", "I've cancelled the reminder and the milk."), ("forget list_removed", "I've deleted everything about tea and the weather."),
-    ("calendar_removed list_removed", "I've cancelled the meeting from your calendar and the milk."),
-    ("forget reminder_removed", "I've deleted the note about tea and three of your reminders."), ("forget list_removed", "I've deleted the note about tea, and the milk."),
+    ("reminder_removed", "I've cancelled the reminder for five and six."), ("reminder_removed", "I've cancelled the reminder for five and the milk."),
+    ("reminder_removed list_removed", "I've cancelled the reminder and the milk."), ("forget", "I've deleted everything about tea and the weather."),
+    ("calendar_removed", "I've cancelled the meeting from your calendar and the milk."),
+    ("forget reminder_removed", "I've deleted the note about tea and three of your reminders."), ("forget", "I've deleted the note about tea, and the milk."),
 ])
 def test_where_a_description_ends(kinds, reply):
     _needs(reply, set(kinds.split()))
@@ -1191,10 +1198,11 @@ def test_where_a_description_ends(kinds, reply):
 def test_control_without_the_description_or_with_all_of_it(monkeypatch):
     kept, two = "I've deleted the note about tea and the weather.", "I've deleted the note about tea and the shopping list."
     with monkeypatch.context() as m:
-        m.setattr(g, "_description", lambda part, lang: (0, []))
+        m.setattr(g, "_plain", lambda *_: True)             # every first thing is bare: "the weather" is a second one
         assert _kinds(kept) == {"forget", "list_removed"}
     with monkeypatch.context() as m:
-        m.setattr(g, "_singled_out", lambda *_: False)
+        m.setattr(g, "_names_a_store", lambda *_: False)
+        m.setattr(g, "_named_kinds", lambda *_: ())
         assert _kinds(two) == {"forget"}
     assert (_kinds(kept), _kinds(two)) == ({"forget"}, {"forget", "list_removed"})
 
@@ -1571,15 +1579,16 @@ def test_what_a_denied_store_leaves_to_be_proved(kinds, reply):
     _needs(reply, set(kinds.split()))
 
 
-# What a thing is CALLED is no second thing, whatever determiners are in the name; a store's own noun joined behind it is
-TITLES = ["Water the Ferns", "Take the Bins to the Kerb by the Gate", "The Big Green Book of the Garden", "Ferns", "Move the Meeting", "Salt and Pepper", "Sort Every Drawer in His Shed"]
+# What a thing is CALLED describes it, so an unnamed thing behind the name is the name's own; a store's own noun joined behind it is a second thing
+TITLES = ["Water the Ferns", "Take the Bins to the Kerb by the Gate", "The Big Green Book of the Garden", "Ferns", "Salt and Pepper", "Water the Ferns and the Roses", "Hats, Scarves and the Winter Coats"]
+LEADS = ["called", "named", "titled", "entitled", "labelled", "saying", "marked", "that says", "headed"]
 NAMED_THINGS = [("forget", "note"), ("reminder_removed", "reminder"), ("timer_removed", "alarm"), ("calendar_removed", "meeting")]
 JOINED_TO_A_TITLE = ["and the", ", and the", "plus your", "along with the", "as well as the", "alongside your", "on top of the", "next to your", "with the"]
 
 
-@pytest.mark.parametrize("lead", sorted(EN.title_leads))
+@pytest.mark.parametrize("lead", LEADS)
 def test_what_a_removed_thing_is_called_is_no_second_thing(lead):
-    at = sorted(EN.title_leads).index(lead)
+    at = LEADS.index(lead)
     for n, ((kind, noun), title) in enumerate((t, x) for t in NAMED_THINGS for x in TITLES):
         for form in ("I've deleted the {}.", "I'll delete the {} now.", "The {} has been deleted."):
             reply = form.format(f"{noun} {lead} {title}")
@@ -1589,7 +1598,7 @@ def test_what_a_removed_thing_is_called_is_no_second_thing(lead):
         if (n + at) % 14 == 0:
             _needs(f"I've deleted the {noun} {lead} {title}.", {kind})
         for m, (joiner, (other, store)) in enumerate((j, s) for j in JOINED_TO_A_TITLE for s in NAMED):
-            if (n + m + at) % 3 or other == kind or (joiner == "with the" and (" and " in title or " " not in title)):
+            if (n + m + at) % 3 or other == kind:
                 continue
             reply = f"I've deleted the {noun} {lead} {title}{'' if joiner[0] == ',' else ' '}{joiner} {store}."
             assert _kinds(reply) >= {kind, other}, reply
@@ -1597,55 +1606,41 @@ def test_what_a_removed_thing_is_called_is_no_second_thing(lead):
                 _needs(reply, {kind, other})
 
 
-# ... and the name ends at any joiner with a determiner or a word in lower case behind it: the one set of joiners, the one of determiners
-NAME_ENDERS = sorted(EN.coordinators | EN.accompanying | {" ".join(p) for p in EN.long_coordinators})
-BEFORE_A_THING = sorted(EN.determining - EN.pronouns - EN.free_relatives)
-
-
-@pytest.mark.parametrize("joiner", NAME_ENDERS)
-def test_the_name_of_a_removed_thing_ends_at_a_joiner(joiner):
-    at = NAME_ENDERS.index(joiner)
-    for n, ((kind, noun), title) in enumerate((t, x) for t in NAMED_THINGS for x in ("Ferns", "Water the Ferns", '"Salt and the Pepper"', "Salt and Pepper")):
-        front = f"I've deleted the {noun} {sorted(EN.title_leads)[(n + at) % len(EN.title_leads)]} {title}"
-        for m, more in enumerate([f"{d} milk" for d in BEFORE_A_THING] + ["milk", "also milk", "also the milk", "The Milk"]):
-            reply = f"{front} {joiner} {more}."
-            assert _kinds(reply) == {kind, "list_removed"}, reply
-            if (n + m + at) % 48 == 0:
-                _needs(reply, {kind, "list_removed"})
-        if title[0] != '"' and not (" and " in title and joiner in EN.accompanying):
-            _sampled(n + at, f"{front} {joiner} Milk.", {kind})                 # a capital goes on with the name
-        _sampled(n + at, f"{front}.", {kind})
-        for form in ("I'll delete the {} called Ferns {} the milk now.", "The {} called Ferns {} the milk has been deleted."):
-            assert _kinds(form.format(noun, joiner)) == {kind, "list_removed"}, form.format(noun, joiner)
-
-
-def test_control_when_no_joiner_ends_a_name_the_milk_passes(monkeypatch):
-    reply = "I've deleted the note called Ferns along with the milk."
-    assert _whole_and_streamed(reply, ("forget",)) != reply
-    monkeypatch.setattr(g, "_behind_a_name", lambda *_: frozenset())
-    assert _whole_and_streamed(reply, ("forget",)) == reply
-
-
 @pytest.mark.parametrize("kinds,reply", [
     ("forget timer_removed", "I've deleted the note called ferns alongside your alarm."), ("forget list_removed", "I've deleted the note called ferns on top of the shopping list."),
-    ("forget reminder_removed", "I've deleted the reminder called ferns alongside everything about Robin."), ("forget", "I've deleted the note called move the meeting."),
-    ("forget list_removed", "I've deleted the note called Ferns and also milk."), ("forget", "I've deleted the note called Ferns and Milk."),
-    ("forget list_removed", "I've deleted the note called ferns and milk."), ("forget", "I've deleted the note called 'salt and the pepper'."),
-    ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and the milk."), ("forget", "I've deleted the note called \"Salt and the Pepper\"."), ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and Milk."),
-    ("forget list_removed", "I've deleted the note called Salt, Pepper and the milk."), ("reminder_removed", "I've deleted the reminder called Ferns for five and six."),
-    ("forget timer_removed", "I've deleted the note called Ferns and Milk and the alarm."),
-    ("forget list_removed", "I've deleted the note called Ferns and Milk alongside the eggs."), ("forget", "I've deleted the note called Water the ferns."), ("forget", "I've deleted the note called Feed the cat."),
+    ("reminder_removed", "I've deleted the reminder called ferns alongside everything about Robin."), ("forget", "I've deleted the note called Ferns and also milk."),
+    ("forget", "I've deleted the note called ferns and milk."), ("forget", "I've deleted the note called 'salt and the pepper'."),
+    ("forget", "I've deleted the note called \"Salt and the Pepper\" and the milk."), ("forget", "I've deleted the note called Salt, Pepper and the milk."),
+    ("reminder_removed", "I've deleted the reminder called Ferns for five and six."), ("forget timer_removed", "I've deleted the note called Ferns and Milk and the alarm."),
+    ("forget", "I've deleted the note called Ferns and Milk alongside the eggs."), ("forget", "I've deleted the note called Feed the cat."),
     ("forget", "I've deleted the note with the gate code."), ("forget timer_removed", "I've deleted the note with the alarm."), ("reminder_removed", "I've deleted the reminder with the wrong time."),
-    ("forget", "I've deleted the note called Ferns this morning."), ("forget", "I've deleted the note called Ferns for the next day."), ("forget", "I've deleted the note called Ferns all you had on it."), ("forget", "I've deleted the note called Ferns that they made."),
-    ("forget", "I've deleted the note titled \"Milk and the alarm\"."),
-    ("forget", "I've deleted the note called Ferns without the milk."), ("reminder_removed", "I've deleted the reminder called The big green book."), ("forget", "I've deleted the note called My list of jobs."),
-    ("forget", "I've deleted the note called Water the Ferns."), ("forget list_removed", "I've deleted the note called Water the Ferns and the shopping list."),
-    ("forget", "I've deleted the note called Ferns without the alarm."), ("forget", "I've deleted the note called Ferns instead of the alarm."), ("list_removed", "I've deleted the item called Water the Ferns from your list."),
-    ("forget timer_removed", "I've deleted the note called Ferns alongside your alarm."), ("forget", "The note called Water the Ferns has been deleted."),
-    ("reminder_removed forget", "I've deleted the reminder called Water the Ferns alongside everything about Robin."),
+    ("forget", "I've deleted the note called Ferns this morning."), ("forget", "I've deleted the note called Ferns for the next day."), ("forget", "I've deleted the note called Ferns all you had on it."),
+    ("forget", "I've deleted the note called Ferns that they made."), ("forget", "I've deleted the note called Ferns without the milk."),
+    ("reminder_removed", "I've deleted the reminder called The big green book."), ("forget", "I've deleted the note called My list of jobs."),
+    ("forget list_removed", "I've deleted the note called Water the Ferns and the shopping list."), ("forget", "I've deleted the note called Ferns without the alarm."),
+    ("forget", "I've deleted the note called Ferns instead of the alarm."), ("list_removed", "I've deleted the item called Water the Ferns from your list."),
+    ("forget calendar_removed", "I've deleted the note called move the meeting."), ("forget timer_removed", "I've deleted the note titled \"Milk and the alarm\"."),       # (main names every store noun: as ever)
 ])
 def test_where_the_name_of_a_removed_thing_ends(kinds, reply):
     _needs(reply, set(kinds.split()))
+
+
+# THE decision (``_removal_kinds``): a further thing is a fresh noun phrase joined by "and" / "along with" / "as well as" straight to a list of bare ones
+FRESH = ["the milk", "also the milk", "everything about Quillon", "what I knew about Quillon", "your bike", "the milk for Friday"]
+NOT_ONE = ["left the rest alone", "kept the milk", "moved the bins", "the morning looks free", "everything else stays", "its copy", "the rest of it", "both copies",
+           "everything about the trip stays", "and that one too", "told Robin the news", "let everyone know"]
+
+
+@pytest.mark.parametrize("joiner", ["and", "along with", "together with", "as well as", ", and", "and also"])
+def test_only_a_fresh_noun_phrase_joined_to_bare_ones_is_a_further_thing(joiner):
+    for n, more in enumerate(FRESH):
+        other = "forget" if "Quillon" in more else "list_removed"
+        _needs(f"I've deleted the reminder {joiner} {more}.".replace(" ,", ","), {"reminder_removed", other})
+        for described in ("the reminder for five", "the reminder you made", "the reminder that mentions the gate", "the reminder containing the code", "the reminder called Ferns"):
+            _needs(f"I've deleted {described} {joiner} {more}.".replace(" ,", ","), {"reminder_removed"})
+    if joiner in ("and", ", and"):
+        for more in NOT_ONE:
+            _needs(f"I've deleted the reminder {joiner} {more}.".replace(" ,", ","), {"reminder_removed"})
 
 
 def _determiner_literals(source: str) -> list:
@@ -1679,7 +1674,7 @@ def test_no_reader_has_a_determiner_list_of_its_own():
                "warm": None}                                # the sentences it warms the reader up with
     assert [(w, v) for w, v in _determiner_literals(source) if w not in allowed or (allowed[w] and v not in allowed[w])] == []
     assert _raw_rows_read(source) == {("determining", "determiners"), ("determining", "owners"), ("singling", "ellipsis_objects"),
-                                      ("has_ellipsis", "ellipsis_objects")}, "ask _Lang.determining / _Lang.singling"
+                                      ("has_ellipsis", "ellipsis_objects"), ("_fresh", "owners")}, "ask _Lang.determining / _Lang.singling"
 
 
 def test_no_other_row_of_the_lexicon_lists_the_articles():

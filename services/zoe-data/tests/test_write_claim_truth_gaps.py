@@ -364,25 +364,25 @@ CONJUNCTS = {
     "I've cancelled that reminder.": {"reminder_removed"},
     "I've removed the reminder about the ferns and the milk.": {"reminder_removed"},      # one reminder about two things
     "I've removed the reminder and the milk.": {"reminder_removed", "list_removed"},
-    "I've removed everything about Quillon and the milk.": {"forget", "list_removed"},
+    "I've removed everything about Quillon and the milk.": {"forget"},
     "I've removed everything about Quillon and Marlo.": {"forget"},
-    "I've removed the reminder for Quillon, the milk and the pasta timer.": {"reminder_removed", "list_removed", "timer_removed"},
-    "I've forgotten everything about Quillon and the reminder.": {"forget", "reminder_removed"},
+    "I've removed the reminder for Quillon, the milk and the pasta timer.": {"reminder_removed", "timer_removed"},
+    "I've forgotten everything about Quillon and the reminder.": {"forget"},
     "I'll forget that and the reminder.": {"forget", "reminder_removed"},
     "I've forgotten that reminder.": {"forget"},
     "I've deleted the reminder and forgotten everything about Quillon.": {"forget", "reminder_removed"},
     "I've removed everything about the reminder.": {"forget"},
     "I've removed Quillon and everything about her.": {"forget"},
     "I've removed Quillon from my notes.": {"forget"},
-    "I've removed the paragraph about cats and everything about Quillon.": {"forget"},
+    "I've removed the paragraph about cats and everything about Quillon.": set(),       # (as on main)
     "I've added the dentist to your calendar and deleted everything about Quillon.": {"calendar", "forget"},
     # "forgotten" is no licence for what is joined to it, and each has its "removed" twin
     "I've forgotten everything about Quillon.": {"forget"},
     "I've forgotten everything about Quillon and Marlo.": {"forget"},
-    "I've forgotten everything about Quillon and the plimberries.": {"forget", "list_removed"},
-    "I've removed everything about Quillon and the plimberries.": {"forget", "list_removed"},
-    "I'll forget everything about Quillon and the plimberries.": {"forget", "list_removed"},
-    "I've forgotten everything about Quillon, the plimberries and the salt.": {"forget", "list_removed"},
+    "I've forgotten everything about Quillon and the plimberries.": {"forget"},
+    "I've removed everything about Quillon and the plimberries.": {"forget"},
+    "I'll forget everything about Quillon and the plimberries.": {"forget"},
+    "I've forgotten everything about Quillon, the plimberries and the salt.": {"forget"},
     # a second verb, however it is joined, is read to the end of the clause
     "I've forgotten everything about Quillon and removed the plimberries.": {"forget", "list_removed"},
     "I've forgotten everything about Quillon and also removed the plimberries.": {"forget", "list_removed"},
@@ -407,10 +407,13 @@ def test_a_bare_part_of_a_forget_is_memory_only_on_a_forget_order(reply):
 
 
 @pytest.mark.parametrize("said", ["", ORDER])
-def test_the_reviewers_reply_is_replaced_on_a_forget_receipt_alone(said):
-    reply = "I've forgotten everything about Quillon and the plimberries."
-    assert _say(reply, "forget", said=said) == _say(reply.replace("forgotten", "removed"), "forget", said=said) != reply
-    assert _say(reply, "forget", "list_removed", said=said) == reply
+def test_what_stands_behind_a_described_thing_is_read_as_its_own_unless_it_has_a_verb(said):
+    """"... about Quillon and the plimberries" may be one topic, so the forget receipt covers it, as on main; a second verb makes it a second act."""
+    for verb in ("forgotten", "removed"):
+        assert _say(f"I've {verb} everything about Quillon and the plimberries.", "forget", said=said) == f"I've {verb} everything about Quillon and the plimberries."
+        assert _say(f"I've {verb} everything about Quillon and the plimberries.", "list_removed", said=said) == FORGET
+    two = "I've forgotten everything about Quillon and removed the plimberries."
+    assert _say(two, "forget", said=said) != two == _say(two, "forget", "list_removed", said=said)
 
 
 @pytest.mark.parametrize("reply", ["I've forgotten everything about Quillon and I haven't removed the plimberries.",

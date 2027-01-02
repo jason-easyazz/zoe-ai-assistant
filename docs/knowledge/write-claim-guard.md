@@ -261,12 +261,15 @@ removed.
 * **A store the statement denies is not written to** (`_denied_places`). "I've added milk to your list, NOT YOUR CALENDAR" needs the list
   receipt only. The denials are the rows `negations` and `joined_denials`; one ends with its own store, so "not to your list BUT TO YOUR
   DIARY" needs the diary's.
-* **What a removed thing is called belongs to it** (row `title_leads`, `_unaccounted`). "I've deleted the note CALLED Water the Ferns" is one
-  removal. The name ends (`_behind_a_name`) at any
-  joiner (`coordinators`, `long_coordinators`, `accompanying`) with a determiner or a word in lower case behind it ("... along with THE
-  MILK", "... and MILK": a list removal too), or with anything behind it when the name is in quotes; and at a store's noun with a determiner
-  of its own ("... next to your alarm"). "Salt and PEPPER" goes on with it, and so does a name with no joiner in it: "Feed THE CAT", "Ferns
-  alongside THE MILK" (the forget receipt alone, as before this guard read names).
+* **Which further things a removal names is decided at ONE place** (`_removal_kinds`), and the default is NONE: one object, one receipt kind, as
+  before this guard read objects. A further thing counts when its words name a store ("... and YOUR ALARM": every store noun always counted),
+  or when it is a fresh noun phrase (`_fresh`) joined by "and" / "along with" / "as well as" straight to a list in which nothing is described
+  (`_plain`): "the reminder AND THE MILK". It does not count behind a description ("the note THAT CONTAINS / CONTAINING / CALLED / ABOUT ...
+  and the milk"), as the object of another verb ("and LEFT the rest alone"), when it points back ("and ITS copy", "the rest OF IT"), or when the
+  word behind its noun may be a verb (`_stops`: "and the morning LOOKS free"). So "the reminder for five and the milk" passes on the reminder's
+  receipt alone, as on main: an unproved second thing is let through rather than a true reply replaced.
+  `tests/test_removal_replies_as_on_main.py` holds the guard to this: a removal reply main keeps is kept, whole and streamed, unless it is on
+  the short `INTENDED` list with its reason. Extend that list only for a real truth gap.
 * **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not
@@ -279,16 +282,12 @@ removed.
   came out of ("... on your calendar" -> that store, "... from the draft" -> none); "song" / "scene" standing alone -> that kind; then
   Zoe's memory. A quantifier or noun of knowing tied to a topic, or a clause of knowing ("all the information about <name>", "all I
   know", "what I was told"), is a `forget` on any turn. A bare thing ("the milk", "<name>") or a pronoun claims nothing in ordinary
-  talk ("I've wiped the table") and is `removed` on a forget order. EVERY conjunct needs its own receipt. An "and" inside
-  an item's own description (`describing`: about, with, for, from, of, on, regarding) stays in it (`_description`): "the note about tea and the weather",
-  "the meeting with <name> and <name>" are ONE thing. The next thing begins where a part names its own kind with a determiner ("... about tea
-  and the shopping list", "... with <name> and my 3pm reminder", "... and this alarm"; `_Lang.determining` is THE set of determiners, `singling` adds the
-  counting words for a noun already known to name a kind), its own container, or goes on from a time with something else ("for five and the
-  milk"). "Everything about <name>" is no item: "... and the milk" is a second thing there, and so it is behind a comma or "along with". Beside a store claim a bare thing is a list item,
+  talk ("I've wiped the table") and is `removed` on a forget order. Every further
+  thing (the point above) needs its own receipt. Beside a store claim a bare thing is a list item,
   so the other's receipt cannot vouch for it (a name beside a forget is part of the forget). The forget order is the only thing the
   classifier takes from the person's words; the container is read from the reply. No verb skips a conjunct. "Forgotten" names the
-  store (`forget`) only of its own first object and of a part that names none; a thing joined to it is read as after "removed", so
-  "I've forgotten everything about <name> and the milk" needs a list removal too. Where no part is marked as memory ("I've forgotten
+  store (`forget`) only of its own first object and of a part that names none, so "I've forgotten everything about <name> and the milk" needs the
+  forget receipt alone. Where no part is marked as memory ("I've forgotten
   that and the milk") the bare part is memory on a forget order and a list item without one. Another verb ("and deleted", "and also
   deleted", "and I've deleted") is another statement, see the next point; the kinds one statement removes stand beside the other's
   bare things. "I've forgotten the details
@@ -296,23 +295,19 @@ removed.
   forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
   Zoe cannot confirm one, never that nothing was forgotten. About an earlier
   turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
-* **What stands behind a removed thing is judged by an ALLOW-list, so a joining word nobody listed fails safe.** `_unaccounted` walks
-  the words behind the head noun and accepts only what belongs to it: its own phrases ("about the ferns", "for five", "from your list",
-  "to water the ferns", "you set"; `attaching`), a time, an ending that adds nothing (`harmless_endings`), its title in quotes or
-  behind a colon. Whatever is left over is one more thing with its own receipt ("the reminder ALONG WITH / ALONGSIDE / ON TOP OF
-  everything about <name>"), and a second claim verb is one more act ("along with DELETING ...", `_another_act`). To let a true reply
-  through, add a harmless ending; never add a joiner. "Without ..." / "except ..." (`exceptions`) name what was NOT removed. The price
-  is a few true replies replaced: "the meeting in the front room with the builder", "the reminder to ring the school along with the others".
+* **A store named behind a removed thing is found whatever word joins it** (`_unaccounted`): "the reminder ALONG WITH / ALONGSIDE / ON TOP OF your
+  alarm" needs both receipts, and no joiner has to be listed. What the first thing is about, for, or to do is its own ("the reminder FOR THE
+  MEETING"; `attaching`, `object_ends`). A second claim verb is one more act ("along with DELETING ...", `_another_act`). "Without ..." /
+  "except ..." (`exceptions`) name what was NOT removed.
 * **A cut ends no claim, and where a thing stands cannot change its kind.** Where a long sentence is cut into units, or an aside stands
   between ("..., as you asked, and ..."), the claim verb goes on with what follows (`carry_over`, `_goes_on`): the verb is put in front of
-  it and the same reader (`_removal_kinds`) reads "I've deleted <thing>", so the second thing has exactly the kind and the receipt it has in
+  it and the same reader (`_removal_kinds`) reads "I've deleted <thing>", so a thing that counts has exactly the kind and the receipt it has in
   that short sentence. There is no second reading by position; a property test holds this for every thing in the test files. Only
   a statement of its own ends the claim (`_own_statement`): a subject in front ("and I've added ...", "and you're all set") or a predicate
   ("and the meeting is still there"). A pronoun, relative clause or hedge INSIDE the thing ("everything I know about <name>", "the note
-  you made", "the alarm you no longer need") is part of it. A thing with no joining word in front must also be accounted for to its end
-  (", the meeting stays" is a statement). The kinds the units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is
-  judged as beside them. A unit that goes on from a claim is held and read whole however late its words come (`_may_claim`). A verb this
-  guard does not know behind such a thing ("and the note you made says six") cannot be told from the thing, and fails safe.
+  you made", "the alarm you no longer need") is part of it. The thing must open with a noun phrase and end with it
+  (`_stops`): ", the meeting stays" and ", and the alarm still rings" are statements. The kinds the units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is
+  judged as beside them. A unit that goes on from a claim is held and read whole however late its words come (`_may_claim`).
 * **One receipt per claim.** "I've added it" names no kind; it stays a claim of its own beside others and they are COUNTED
   (`Claim.unnamed`), also over a cut (`_Mood.unnamed`, `said`). `_own_receipts` gives each named kind a receipt first, one of its own while there are
   enough, and wants one more real write for each unnamed claim; a queued capture or a device switch is none. "Saved it" (a verb and
