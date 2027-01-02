@@ -8,6 +8,8 @@ Negative controls (run on a copy when this was written; each turns the named tes
   * add ``os.environ.get("ZOE_NEW_URL", "http://127.0.0.1:11434")`` to a zoe-data module -> test_no_new_hard_coded_brain_address
   * ``_check_port(11434)`` back in ``main.py``              -> test_the_runtime_probe_looks_at_the_brain_this_copy_uses
   * ignore ``allow_live`` / ``live_ports`` in ``lab_brain_url`` -> test_the_live_brain_is_refused_unless_asked_for_by_name
+  * ``urlsplit(...).port`` for ``_url_port``, or ``OLLAMA_HOST`` left out of ``live_brain_ports`` -> test_every_live_setting_protects_its_port
+  * build the plan inside ``_serve`` again (drop it from ``up``) -> test_a_refused_stack_creates_nothing
 """
 from __future__ import annotations
 
@@ -94,26 +96,47 @@ def test_the_live_brain_is_refused_unless_asked_for_by_name():
             assert hs.lab_brain_url(f"http://{host}:{port}", live_ports=moved, allow_live=True) == f"http://127.0.0.1:{port}"
 
 
-def _up(monkeypatch, tmp_path, **kw):
-    """``up`` with docker, the disk state and the spawns faked; returns (the spawned environments, the final state)."""
+@pytest.mark.parametrize("value,port", [("http://127.0.0.1:12000/v1", 12000), ("http://localhost", 80), ("http://localhost/v1", 80),
+                                        ("https://localhost/v1", 443), ("127.0.0.1:12000", 12000)])
+@pytest.mark.parametrize("name", ["GEMMA_SERVER_URL", "LLAMA_SERVER_URL", "ZOE_LLAMA_URL", "OLLAMA_HOST", "ZOE_BRAIN_BASE_URL"])
+def test_every_live_setting_protects_its_port(name, value, port):
+    live, flue = ({}, {name: value}) if name == "ZOE_BRAIN_BASE_URL" else ({name: value}, {})
+    ports = hs.live_brain_ports(live, flue)
+    assert ports == {11434, port}
+    with pytest.raises(hs.Refused, match=hs.ALLOW_LIVE_BRAIN_VAR):
+        hs.lab_brain_url(f"http://127.0.0.1:{port}", live_ports=ports)
+
+
+def test_a_leftover_address_with_an_implicit_port_is_seen():
+    for value in ("http://localhost", "http://127.0.0.1/v1", "x,http://localhost/v1"):
+        with pytest.raises(hs.Refused, match="ZOE_ODD"):
+            hs.assert_off_live_brain({"ZOE_ODD": value}, LAB, {11434, 80})
+    hs.assert_off_live_brain({"A": "http://localhost:81", "B": "https://localhost", "C": "http://example.com"}, LAB, {11434, 80})
+
+
+def _up(monkeypatch, tmp_path, *, live=LIVE_ENV, build=True, calls=None, **kw):
+    """``up`` with docker, the disk state and the spawns faked; returns (the spawned environments, the final state). ``calls``
+    collects every step that creates something."""
     spawned: dict = {}
+    calls = [] if calls is None else calls
     (tmp_path / "labs" / "flue-zoe-brain-2x" / "dist").mkdir(parents=True)
-    (tmp_path / "labs" / "flue-zoe-brain-2x" / "dist" / "server.mjs").write_text("")
+    (tmp_path / "labs" / "flue-zoe-brain-2x" / "dist" / ("server.mjs" if build else "other")).write_text("")
     svc = tmp_path / "services" / "zoe-data"
     svc.mkdir(parents=True)
     monkeypatch.setattr(hs, "REPO", tmp_path)
     monkeypatch.setattr(hs, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(hs, "_typed_env", lambda te=hs._typed_env(): te)
     monkeypatch.setattr(hs.shutil, "which", lambda name, path=None: f"/usr/bin/{name}")
-    monkeypatch.setattr(hs, "service_env", lambda *_a, **_k: dict(LIVE_ENV))
+    monkeypatch.setattr(hs, "service_env", lambda *_a, **_k: dict(live))
     monkeypatch.setattr(hs, "live_image", lambda: "sha256:x")
     monkeypatch.setattr(hs, "mem_available_mb", lambda: 99999)
-    monkeypatch.setattr(hs, "_run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(hs, "_run", lambda cmd, **k: (calls.append(cmd[:3]), subprocess.CompletedProcess(cmd, 0, "", ""))[1])
     monkeypatch.setattr(hs, "apply_auth_ddl", lambda *_: None)
     monkeypatch.setattr(hs, "_wait", lambda *_: None)
     monkeypatch.setattr(hs, "measure", lambda *_: {})
 
     def spawn(cmd, *, env, cwd, log):
+        calls.append(log.stem)
         spawned[log.stem] = env
         return {"pid": 0, "start": None, "cmd": []}
     monkeypatch.setattr(hs, "_spawn", spawn)
@@ -136,15 +159,26 @@ def test_unset_changes_neither_process_nor_the_record(monkeypatch, tmp_path):
     assert spawned["zoe-data"]["GEMMA_SERVER_URL"] == LIVE_ENV["GEMMA_SERVER_URL"] and "brain_url" not in state
 
 
-@pytest.mark.parametrize("kw,match", [(dict(serve=True, brain_url="http://127.0.0.1:11434"), "LIVE brain"),
-                                      (dict(serve=False, brain_url=LAB), "--serve")])
-def test_a_refused_address_starts_nothing(monkeypatch, tmp_path, kw, match):
-    started: list = []
-    real = hs._write_state
-    monkeypatch.setattr(hs, "_write_state", lambda st: (started.append(1), real(st)))
+@pytest.mark.parametrize("kw,match", [
+    (dict(serve=True, brain_url="http://127.0.0.1:11434"), "LIVE brain"),
+    (dict(serve=True, brain_url="http://127.0.0.1:80", live={"OLLAMA_HOST": "http://localhost"}), "LIVE brain"),
+    (dict(serve=False, brain_url=LAB), "--serve"),
+    (dict(serve=True, brain_url=LAB, live={"ZOE_ODD": "127.0.0.1:11434"}), "ZOE_ODD"),      # only the child-environment check sees this
+    (dict(serve=True, brain_url=LAB, build=False), "sidecar build"),
+])
+def test_a_refused_stack_creates_nothing(monkeypatch, tmp_path, kw, match):
+    """No directory, state file, network, container, migration or process: every check runs before the first of them."""
+    calls: list = []
     with pytest.raises(hs.Refused, match=match):
-        _up(monkeypatch, tmp_path, **kw)
-    assert started == []
+        _up(monkeypatch, tmp_path, calls=calls, **kw)
+    assert calls == [] and not (tmp_path / "state").exists()
+
+
+def test_the_creation_record_is_not_empty_for_a_good_stack(monkeypatch, tmp_path):
+    """The control for the test above: the same fakes do record a stack that is allowed."""
+    calls: list = []
+    _up(monkeypatch, tmp_path, calls=calls, serve=True, brain_url=LAB)
+    assert ["docker", "network", "create"] in calls and calls[-2:] == ["flue", "zoe-data"] and (tmp_path / "state").exists()
 
 
 def test_the_live_port_is_used_when_asked_for_by_name(monkeypatch, tmp_path):

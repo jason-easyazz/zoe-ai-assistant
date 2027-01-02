@@ -100,8 +100,8 @@ the WHOLE pair thinks with that server instead: `harness_scratch.brain_addresses
 the live brain). The scratch zoe-data also gets the setting itself, so its port probe and self-report look at the lab port.
 
 - Loopback with an explicit port only. A live brain port (11434, or whatever the live settings name) is refused unless
-  `ZOE_HARNESS_ALLOW_LIVE_BRAIN=1` / `--allow-live-brain`. A refusal comes before anything starts; a child environment that would
-  still name the live brain refuses the stack.
+  `ZOE_HARNESS_ALLOW_LIVE_BRAIN=1` / `--allow-live-brain`. Every check, including that no child environment
+  still names the live brain, runs before a directory, container, network or process is created.
 - It starts no model. Serving one, and the window it needs, is separate work (#3121). The router sidecar stays shared.
 - A harness's own judge is not part of the copy: `samantha_bar` grades with `ZOE_BAR_BRAIN_URL` (default: the live brain).
 - `tests/unit/test_lab_brain_address.py` fails when a brain address appears in zoe-data, the sidecar or the Pi provider that this

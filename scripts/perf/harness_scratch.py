@@ -117,16 +117,24 @@ def brain_addresses(base: str) -> dict:
     }
 
 
+def _url_port(value: str) -> Optional[int]:
+    """The port an address reaches: the explicit one, else the scheme's own (http 80, https 443); a bare ``host[:port]`` is http."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        parts = urlsplit(value if "://" in value else "http://" + value)
+        return parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return None
+
+
 def live_brain_ports(live_env: dict, flue_live_env: dict) -> set:
-    """The ports the live brain answers on: the known one, plus whatever the live settings name (a moved brain is still refused)."""
-    ports = {LIVE_BRAIN_PORT}
-    for env, names in ((live_env, ("GEMMA_SERVER_URL", "LLAMA_SERVER_URL", "ZOE_LLAMA_URL")), (flue_live_env, ("ZOE_BRAIN_BASE_URL",))):
-        for name in names:
-            try:
-                ports.add(urlsplit(env.get(name) or "").port)
-            except ValueError:
-                continue
-    return ports - {None}
+    """The ports the live brain answers on: the known one, plus whatever any live setting that ``brain_addresses`` moves names (a
+    moved brain is still refused, an implicit 80 or 443 included)."""
+    moved = brain_addresses("")
+    ports = {_url_port(env.get(name)) for env, names in ((live_env, moved["zoe_data"]), (flue_live_env, moved["flue"])) for name in names}
+    return (ports | {LIVE_BRAIN_PORT}) - {None}
 
 
 def lab_brain_url(raw: str, *, live_ports: set, allow_live: bool = False) -> str:
@@ -150,7 +158,10 @@ def assert_off_live_brain(env: dict, brain_url: Optional[str], live_ports: set) 
     if not brain_url or urlsplit(brain_url).port in live_ports:          # unset, or the live brain was asked for by name
         return
     pat = re.compile(r":0*(?:" + "|".join(str(p) for p in sorted(live_ports)) + r")(?!\d)")
-    left = sorted(name for name, value in env.items() if pat.search(str(value)))
+    # a loopback URL with no port names one too (http://localhost is port 80)
+    bare = re.compile(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?=[/?#\s,]|$)", re.I)
+    left = sorted(name for name, value in env.items()
+                  if pat.search(str(value)) or any(_url_port(m) in live_ports for m in bare.findall(str(value))))
     if left:
         raise Refused(f"a lab brain is set but these still point at the live one: {', '.join(left)}")
 
@@ -606,9 +617,15 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         brain_url = lab_brain_url(brain_url, live_ports=live_brain_ports(live_env, _flue_settings(service_dir)),
                                   allow_live=allow_live_brain or bool(_typed_env().flag(ALLOW_LIVE_BRAIN_VAR)))
     code_dir = REPO / "services" / "zoe-data"                # the CODE under test is always THIS checkout, never the settings dir
+    root = STATE_DIR / tag
+    port = free_port()
+    password = secrets.token_hex(16)
+    dsn = f"postgresql://{PG_USER}:{password}@127.0.0.1:{port}/{PG_DB}"
+    assert_not_live(dsn, live_env.get("POSTGRES_URL"))
+    # every check on what the children will be handed comes here, before a directory, a network, a container or a process exists
+    plan = _plan_serve(root=root, dsn=dsn, service_dir=service_dir, live_env=live_env, code_dir=code_dir, brain_url=brain_url) if serve else None
     image = live_image()
     name = f"{PREFIX}-{tag}"
-    root = STATE_DIR / tag
     for sub in ("home/.cache", "palace", "logs", "flue", "router_retrain", "voice-samples", "no-stt-models"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o700)
@@ -618,10 +635,6 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         real, link = Path.home() / ".cache" / cache, root / "home" / ".cache" / cache
         if real.is_dir() and not link.exists():
             link.symlink_to(real, target_is_directory=True)
-    port = free_port()
-    password = secrets.token_hex(16)
-    dsn = f"postgresql://{PG_USER}:{password}@127.0.0.1:{port}/{PG_DB}"
-    assert_not_live(dsn, live_env.get("POSTGRES_URL"))
     state = {"tag": tag, "root": str(root), "container": name, "network": name, "image": image, "pg_port": port, "dsn": dsn,
              "created_at": time.time(), "procs": {}, "serve": serve, "mem_available_before_mb": avail}
     if brain_url:
@@ -648,7 +661,7 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         state["migrate_s"] = round(time.monotonic() - t0, 1)
         log(f"scratch postgres {name} on 127.0.0.1:{port} migrated to head (+ auth DDL) in {state['migrate_s']} s")
         if serve:
-            _serve(state, service_dir=service_dir, live_env=live_env, python=py, log=log, code_dir=code_dir)
+            _serve(state, service_dir=service_dir, live_env=live_env, python=py, log=log, code_dir=code_dir, plan=plan)
         state["ram"] = measure(state)
         _write_state(state)
         return state
@@ -662,10 +675,8 @@ def _flue_settings(service_dir: Path) -> dict:
     return parse_env_file(Path(service_dir).resolve().parents[1] / "labs" / "flue-zoe-brain-2x" / ".env")
 
 
-def _serve(state: dict, *, service_dir: Path, live_env: dict, python: str, log=print, code_dir: Optional[Path] = None) -> None:
-    """``service_dir`` is where the LIVE settings are read; ``code_dir`` (default: the same) is the checkout whose code runs."""
-    code_dir = Path(code_dir if code_dir is not None else service_dir)
-    root = Path(state["root"])
+def _plan_serve(*, root: Path, dsn: str, service_dir: Path, live_env: dict, code_dir: Path, brain_url: Optional[str] = None) -> dict:
+    """Everything ``_serve`` will start - ports, tokens and both child environments - built and CHECKED, with nothing started."""
     token, brain_token = secrets.token_hex(24), secrets.token_hex(24)
     zport, fport = free_port(), free_port()
     self_url, flue_url = f"http://127.0.0.1:{zport}", f"http://127.0.0.1:{fport}"
@@ -674,22 +685,36 @@ def _serve(state: dict, *, service_dir: Path, live_env: dict, python: str, log=p
     if not node or not (flue_dir / "dist" / "server.mjs").is_file():
         raise Refused(f"the Flue sidecar build ({flue_dir}/dist) or node is missing - build it in THIS checkout "
                       "(the scratch stack runs this checkout's code, never the main checkout's)")
-    flue_live_env, brain_url = _flue_settings(service_dir), state.get("brain_url")
+    flue_live_env, arm_env = _flue_settings(service_dir), arm_env_from_environ()
     fenv = flue_env(flue_live_env, root=root, port=fport, data_url=self_url, token=token, brain_token=brain_token, brain_url=brain_url)
-    live_ports = live_brain_ports(live_env, flue_live_env)
-    assert_off_live_brain(fenv, brain_url, live_ports)
-    state["procs"]["flue"] = _spawn([node, "dist/server.mjs"], env=fenv, cwd=flue_dir, log=root / "logs" / "flue.log")
+    zenv = harness_env(live_env, root=root, dsn=dsn, token=token, brain_token=brain_token, flue_url=flue_url,
+                       self_url=self_url, arm_env=arm_env, brain_url=brain_url)
+    if brain_url:
+        live_ports = live_brain_ports(live_env, flue_live_env)
+        assert_off_live_brain(fenv, brain_url, live_ports)
+        assert_off_live_brain(zenv, brain_url, live_ports)
+    assert_not_live(zenv["POSTGRES_URL"], live_env.get("POSTGRES_URL"))
+    return dict(token=token, brain_token=brain_token, zport=zport, fport=fport, self_url=self_url, flue_url=flue_url, node=node,
+                flue_dir=flue_dir, fenv=fenv, zenv=zenv, arm_env=arm_env)
+
+
+def _serve(state: dict, *, service_dir: Path, live_env: dict, python: str, log=print, code_dir: Optional[Path] = None,
+           plan: Optional[dict] = None) -> None:
+    """``service_dir`` is where the LIVE settings are read; ``code_dir`` (default: the same) is the checkout whose code runs.
+    ``plan`` is what ``up`` already built and checked (``_plan_serve``)."""
+    code_dir = Path(code_dir if code_dir is not None else service_dir)
+    root = Path(state["root"])
+    plan = plan or _plan_serve(root=root, dsn=state["dsn"], service_dir=service_dir, live_env=live_env, code_dir=code_dir,
+                               brain_url=state.get("brain_url"))
+    token, brain_token, zport, fport = plan["token"], plan["brain_token"], plan["zport"], plan["fport"]
+    self_url, flue_url, arm_env = plan["self_url"], plan["flue_url"], plan["arm_env"]
+    state["procs"]["flue"] = _spawn([plan["node"], "dist/server.mjs"], env=plan["fenv"], cwd=plan["flue_dir"], log=root / "logs" / "flue.log")
     _write_state(state)                        # persist per spawn: if the next spawn fails, down() must still find (and stop) this one
-    arm_env = arm_env_from_environ()
     state["arm_env"] = arm_env                 # recorded in the run's JSON (public()); names only in the log
     if arm_env:
         log(f"arm env override on this stack: {', '.join(sorted(arm_env))}")
-    zenv = harness_env(live_env, root=root, dsn=state["dsn"], token=token, brain_token=brain_token, flue_url=flue_url,
-                       self_url=self_url, arm_env=arm_env, brain_url=brain_url)
-    assert_off_live_brain(zenv, brain_url, live_ports)
-    assert_not_live(zenv["POSTGRES_URL"], live_env.get("POSTGRES_URL"))
     state["procs"]["zoe_data"] = _spawn([python, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(zport)],
-                                        env=zenv, cwd=code_dir, log=root / "logs" / "zoe-data.log")
+                                        env=plan["zenv"], cwd=code_dir, log=root / "logs" / "zoe-data.log")
     _write_state(state)
     state.update(base_url=self_url, flue_url=flue_url, token=token, brain_token=brain_token, zoe_data_port=zport, flue_port=fport)
     _write_state(state)
