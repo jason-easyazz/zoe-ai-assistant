@@ -14,6 +14,7 @@ import asyncio
 import datetime as _dt
 import logging
 import os
+import ssl
 from typing import Callable
 
 import httpx
@@ -76,10 +77,11 @@ def _headers() -> dict[str, str]:
 
 # ── Multica API helpers ───────────────────────────────────────────────────────
 
-async def _http_client() -> httpx.AsyncClient:
-    """A client for one Multica call, BUILT off the event loop: the constructor reads and parses the CA bundle
-    synchronously (tens to hundreds of ms on this box, even for an http:// base URL), and the sync builds one per autopilot."""
-    return await asyncio.to_thread(httpx.AsyncClient, timeout=_TIMEOUT)
+async def _tls() -> ssl.SSLContext:
+    """httpx's default TLS context, built off the event loop: ``httpx.AsyncClient()`` otherwise reads and parses the CA bundle
+    in its constructor (tens to hundreds of ms on this box, even for an http:// base URL), once per autopilot. Each sender
+    still opens its own client, so the outbound-sender inventory (``tests/test_lookups_messages_kernel_door.py``) sees it."""
+    return await asyncio.to_thread(httpx.create_ssl_context)
 
 
 async def get_multica_autopilots() -> list[dict]:
@@ -87,7 +89,7 @@ async def get_multica_autopilots() -> list[dict]:
     if not _is_configured():
         return []
     try:
-        async with await _http_client() as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, verify=await _tls()) as client:
             resp = await client.get(
                 f"{_MULTICA_BASE_URL}/api/autopilots",
                 params={"workspace_id": _MULTICA_WORKSPACE_ID},
@@ -111,7 +113,7 @@ async def get_autopilot_triggers(autopilot_id: str) -> list[dict]:
     if not _is_configured():
         return []
     try:
-        async with await _http_client() as client:
+        async with httpx.AsyncClient(timeout=_TIMEOUT, verify=await _tls()) as client:
             resp = await client.get(
                 f"{_MULTICA_BASE_URL}/api/autopilots/{autopilot_id}",
                 params={"workspace_id": _MULTICA_WORKSPACE_ID},
@@ -398,7 +400,7 @@ async def close_stale_autopilot_wrappers(
     now = _dt.datetime.now(_dt.timezone.utc)
     for status in statuses:
         try:
-            async with await _http_client() as client:
+            async with httpx.AsyncClient(timeout=_TIMEOUT, verify=await _tls()) as client:
                 resp = await client.get(
                     f"{_MULTICA_BASE_URL}/api/issues",
                     headers=_headers(),
@@ -504,7 +506,7 @@ async def _fire_autopilot_job(
         if not issue_id or not _is_configured():
             return
         try:
-            async with await _http_client() as client:
+            async with httpx.AsyncClient(timeout=_TIMEOUT, verify=await _tls()) as client:
                 resp = await client.put(
                     f"{_MULTICA_BASE_URL}/api/issues/{issue_id}",
                     json={"status": status},
@@ -533,7 +535,7 @@ async def _fire_autopilot_job(
             if assignee_agent_id:
                 payload["assignee_id"] = assignee_agent_id
                 payload["assignee_type"] = "agent"
-            async with await _http_client() as client:
+            async with httpx.AsyncClient(timeout=_TIMEOUT, verify=await _tls()) as client:
                 resp = await client.post(
                     f"{_MULTICA_BASE_URL}/api/issues",
                     json=payload,
