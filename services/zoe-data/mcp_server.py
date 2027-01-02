@@ -2153,10 +2153,15 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             except Exception:
                 return False
 
+        brain_port = 11434
+        if lab := env_str("ZOE_HARNESS_BRAIN_URL"):       # a scratch Zoe on a lab brain; never set on the live service
+            from gemma_endpoint import lab_brain_port
+
+            brain_port = lab_brain_port(lab)
         services = [
             {"name": "zoe-data",         "port": 8000,  "up": _port_open("127.0.0.1", 8000)},
             {"name": "zoe-auth",         "port": 8002,  "up": _port_open("127.0.0.1", 8002)},
-            {"name": "llama-server",     "port": 11434, "up": _port_open("127.0.0.1", 11434)},
+            {"name": "llama-server",     "port": brain_port, "up": _port_open("127.0.0.1", brain_port)},
             {"name": "nginx",            "port": 80,    "up": _port_open("127.0.0.1", 80)},
         ]
 

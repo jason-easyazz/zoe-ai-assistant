@@ -18,8 +18,18 @@ regardless of whether the env value already had one.
 from __future__ import annotations
 
 import os
+from urllib.parse import urlsplit
 
 _DEFAULT_BASE = "http://127.0.0.1:11434"
+
+
+def lab_brain_port(lab_url: str) -> int:
+    """The loopback port in ``ZOE_HARNESS_BRAIN_URL``, which only ``scripts/perf/harness_scratch.py`` sets, on a throwaway Zoe
+    pointed at a lab brain. Callers read the setting themselves and come here only when it is set."""
+    port = urlsplit(lab_url).port
+    if not port:
+        raise ValueError("ZOE_HARNESS_BRAIN_URL has no port")
+    return port
 
 
 def normalize_gemma_base(raw: str) -> str:

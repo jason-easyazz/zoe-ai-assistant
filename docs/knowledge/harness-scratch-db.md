@@ -92,6 +92,21 @@ and nothing in the door or the home sender refuses a `probe`-class turn (the tra
 writes today are stopped at the seams that exist (`allow_writes=False` in-process, the replay marker at the brain sidecar). Making
 the replay match the house needs a probe-class refusal at the door first; that is open work.
 
+## A lab brain (`ZOE_HARNESS_BRAIN_URL`, 2027-01-02)
+
+Unset (the default), the pair thinks with the live llama-server, as above. Set to `http://127.0.0.1:PORT` (or `up --serve --brain-url`),
+the WHOLE pair thinks with that server instead: `harness_scratch.brain_addresses` is the one place that turns it into the sidecar's
+`ZOE_BRAIN_BASE_URL` and zoe-data's `GEMMA_SERVER_URL`, `LLAMA_SERVER_URL` and `ZOE_LLAMA_URL` (plus `OLLAMA_HOST`, whose code default is
+the live brain). The scratch zoe-data also gets the setting itself, so its port probe and self-report look at the lab port.
+
+- Loopback with an explicit port only. A live brain port (11434, or whatever the live settings name) is refused unless
+  `ZOE_HARNESS_ALLOW_LIVE_BRAIN=1` / `--allow-live-brain`. A refusal comes before anything starts; a child environment that would
+  still name the live brain refuses the stack.
+- It starts no model. Serving one, and the window it needs, is separate work (#3121). The router sidecar stays shared.
+- A harness's own judge is not part of the copy: `samantha_bar` grades with `ZOE_BAR_BRAIN_URL` (default: the live brain).
+- `tests/unit/test_lab_brain_address.py` fails when a brain address appears in zoe-data, the sidecar or the Pi provider that this
+  setting does not move.
+
 ## Limits, stated plainly
 
 - A code path that hardcodes `http://127.0.0.1:8000` reaches the LIVE service, which trusts loopback callers. The two that did

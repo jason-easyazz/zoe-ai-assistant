@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 import httpx
 from database import init_db
-from gemma_endpoint import gemma_base
+from gemma_endpoint import gemma_base, lab_brain_port
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from push import broadcaster
 from auth import admin_role_or, require_internal_token
@@ -891,7 +891,8 @@ async def _probe_runtimes() -> None:
         except Exception:
             return False
 
-    _RUNTIME_HEALTH["local_llm"] = await _check_port(11434)
+    _lab = env_str("ZOE_HARNESS_BRAIN_URL")        # a scratch Zoe on a lab brain; never set on the live service
+    _RUNTIME_HEALTH["local_llm"] = await _check_port(lab_brain_port(_lab) if _lab else 11434)
     global _RUNTIME_LAST_PROBED
     from datetime import datetime, timezone
     _RUNTIME_LAST_PROBED = datetime.now(timezone.utc).isoformat()
