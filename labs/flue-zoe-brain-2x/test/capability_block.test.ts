@@ -11,12 +11,13 @@ import { startBrainHarness, waitFor, type BrainHarness } from './helpers/harness
 
 const BLOCK = 'ABOUT ME (generated from my settings)\nI can: the weather; your lists.\nI cannot: order or buy things.';
 const CARD = 'Name: Sam\nDiet: vegetarian';
-const stub = { selfHits: [] as string[], status: 200, body: { version: 'c1', text: BLOCK } as object, card: { version: 'v1', text: '' } as object };
+const stub = { selfHits: [] as string[], status: 200, delayMs: 0, body: { version: 'c1', text: BLOCK } as object, card: { version: 'v1', text: '' } as object };
 const server = createServer((req, res) => {
   const path = new URL(req.url ?? '/', 'http://s').pathname;
   if (path === '/api/system/self-block') {
     stub.selfHits.push(String(req.headers['x-internal-token']));
-    res.writeHead(stub.status, { 'content-type': 'application/json' }).end(JSON.stringify(stub.body));
+    const [status, body] = [stub.status, JSON.stringify(stub.body)]; // as at arrival: a late answer is an OLD answer
+    setTimeout(() => res.writeHead(status, { 'content-type': 'application/json' }).end(body), stub.delayMs);
     return;
   }
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(stub.card)); // the user-model card
@@ -48,7 +49,7 @@ after(async () => {
 beforeEach(() => {
   cb.resetCapabilityCache();
   um.resetUserModelCache();
-  Object.assign(stub, { selfHits: [], status: 200, body: { version: 'c1', text: BLOCK }, card: { version: 'v1', text: '' } });
+  Object.assign(stub, { selfHits: [], status: 200, delayMs: 0, body: { version: 'c1', text: BLOCK }, card: { version: 'v1', text: '' } });
 });
 const turnSignal = (userId: string) => {
   const signal = new AbortController().signal;
@@ -189,4 +190,103 @@ process.exit(0);
   assert.ok(off.waited + 1000 < on.waited, `flag off waited ${off.waited} ms vs ${on.waited} ms with the flag on`);
   assert.equal(off.hits, 0, 'flag off still fetched the block');
   assert.equal(off.hasBlock, false);
+});
+
+// ── switch-on proofs (2027-01-02): complete and current, or absent; the same bytes until an ability changes ─────────────
+const TEXT2 = 'ABOUT ME (generated from my settings)\nI can: the weather.\nI cannot: order or buy things.';
+const systems = async (sid: string, version?: string, user = 'sam') => {
+  const start = h.model.callCount;
+  const headers = { 'content-type': 'application/json', authorization: `Bearer ${h.token}`, ...(version ? { 'x-zoe-self-block': version } : {}) };
+  const res = await h.app.fetch(new Request(`http://brain.test/agents/zoe/${sid}`,
+    { method: 'POST', headers, body: JSON.stringify({ kind: 'user', body: ` zoe-uid:${user}\nwhat time is it?` }) }));
+  assert.equal(res.status, 202);
+  assert.ok(await waitFor(() => h.model.callCount >= start + 2), 'turn did not finish');
+  return h.model.requests.slice(start).map((r) => r.systemPrompt);
+};
+
+it('sidecar up before zoe-data: the FIRST turn that names a block waits for it and has it, whole', async () => {
+  stub.status = 503;
+  await settle();                                  // start-up fetch failed: empty entry
+  stub.status = 200;                               // zoe-data is up now, and sends its first turn
+  const got = await systems('sw-first', 'c1');
+  assert.ok(got.every((p) => p.includes(BLOCK)), 'the first turn ran without the whole block');
+});
+
+it('zoe-data restarted with an ability changed: the next turn never carries the old block, however fresh the cache says it is', async () => {
+  await settle();
+  stub.body = { version: 'c2', text: TEXT2 };
+  const got = await systems('sw-restart', 'c2');
+  assert.ok(got.every((p) => p.includes(TEXT2) && !p.includes('your lists.')), got[0]);
+});
+
+it('the new block cannot be read: the turn goes without any block (not the old one), and later turns do not wait again', async () => {
+  await settle();
+  stub.status = 500;
+  assert.ok((await systems('sw-fail', 'c2')).every((p) => !p.includes('ABOUT ME')));
+  const hits = stub.selfHits.length;
+  assert.ok((await systems('sw-fail', 'c2')).every((p) => !p.includes('ABOUT ME')));
+  assert.ok(stub.selfHits.length <= hits + 1, 'every turn re-tried');
+});
+
+it('a slow answer: the turn is held for at most the bound, goes without, and a late failure does not bring the old block back', async () => {
+  await settle();
+  Object.assign(stub, { status: 500, delayMs: cb.CAPABILITY_SYNC_WAIT_MS + 400 });
+  const t0 = Date.now();
+  await cb.syncCapability('c2');
+  const held = Date.now() - t0;
+  assert.ok(held >= cb.CAPABILITY_SYNC_WAIT_MS - 50 && held < cb.CAPABILITY_SYNC_WAIT_MS + 350, `held ${held} ms`);
+  assert.equal(cb.cachedCapabilitySuffix(), '');
+  await settle();                                  // joins the fetch still in flight, which now fails
+  assert.equal(cb.cachedCapabilitySuffix(), '', 'the out-of-date block came back');
+});
+
+it('a caller that names another version (a replay harness in its own process) still gets the block the service serves', async () => {
+  await settle();
+  assert.ok((await systems('sw-probe', 'not-the-service')).every((p) => p.includes(BLOCK)));
+});
+
+it('cache: 6 turns, 2 members, a refresh between: one system prompt, no fetch on a turn that names the held version', async () => {
+  await settle();
+  const seen = new Set<string>();
+  const hits = stub.selfHits.length;
+  for (const [i, who] of ['sam', 'sam', 'ann', 'ann', 'sam', 'ann'].entries()) {
+    if (i === 3) await settle();
+    for (const p of await systems(`sw-stable-${who}`, 'c1', who)) seen.add(p);
+  }
+  assert.equal(seen.size, 1);
+  assert.equal(stub.selfHits.length, hits + 1, 'only the refresh we asked for');
+});
+
+it('the block claims what is off in THIS sidecar (web search, writes): withheld whole, never shown in part', async () => {
+  const keep = [process.env.ZOE_BRAIN_ALLOW_WRITES, process.env.ZOE_WEB_SEARCH_TOOL];
+  const shown = async (writes: string, web: string, needs: unknown) => {
+    Object.assign(process.env, { ZOE_BRAIN_ALLOW_WRITES: writes, ZOE_WEB_SEARCH_TOOL: web });
+    stub.body = { version: 'c1', text: BLOCK, needs };
+    cb.resetCapabilityCache();
+    await settle();
+    return cb.cachedCapabilitySuffix();
+  };
+  try {
+    const whole = cb.capabilitySuffix(BLOCK);
+    assert.equal(await shown('true', '1', ['writes', 'web_search']), whole);
+    assert.equal(await shown('true', '0', ['writes', 'web_search']), '');
+    assert.equal(await shown('false', '1', ['writes', 'web_search']), '');
+    assert.equal(await shown('true', '0', ['writes']), whole);
+    assert.equal(await shown('true', '1', ['writes', 'something_new']), '', 'a need this build does not know');
+  } finally {
+    for (const [i, k] of ['ZOE_BRAIN_ALLOW_WRITES', 'ZOE_WEB_SEARCH_TOOL'].entries()) {
+      if (keep[i] === undefined) delete process.env[k]; else process.env[k] = keep[i];
+    }
+  }
+});
+
+it('flag off in the sidecar: a named version fetches nothing and changes nothing', async () => {
+  delete process.env.ZOE_CAPABILITY_BLOCK;
+  try {
+    await cb.syncCapability('c2');
+    assert.ok((await systems('sw-off', 'c2')).every((p) => !p.includes('ABOUT ME')));
+    assert.equal(stub.selfHits.length, 0);
+  } finally {
+    process.env.ZOE_CAPABILITY_BLOCK = '1';
+  }
 });

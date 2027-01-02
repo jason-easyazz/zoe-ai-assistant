@@ -81,14 +81,43 @@ raise if touched).
 
 ## The block in the brain's packet (`ZOE_CAPABILITY_BLOCK`, default off; 2026-12-05)
 
-`self_model.brain_block()` serves the static block (no `Live`: no clock, counts or probes; capped at `BRAIN_BLOCK_CHARS` = 1,400, which
+`self_model.brain_block()` serves the static block (no `Live`: no clock, counts or probes; capped at `BRAIN_BLOCK_CHARS` = 2,000, which
 drops the hardware line and the memory rules first) at `GET /api/system/self-block` (internal token only). The Flue sidecar fetches it
 in the background (`labs/flue-zoe-brain-2x/src/capability-block.ts`, one household-wide entry, content-hash version, fail-open, bound
 per turn) and appends it right after the soul and doctrines, ahead of the locale, manner, register and per-member blocks, so the
 prefix every member shares grows by it and stays shared (the wake warm renders it too). Flag off: empty text, prompt byte-identical.
 An unrecognised phrasing ("so what are your talents then?") now reaches the 4B with the block in front of it. Flag state is read when
-the block is built (the service's environment), so a flag flip shows after the sidecar's refresh (`ZOE_CAPABILITY_BLOCK_TTL_MS`,
-5 minutes) once zoe-data has restarted with it.
+the block is built (the service's environment), so a flip takes a zoe-data restart. The flag itself must be on in BOTH environments
+(zoe-data and the sidecar), and a flip of it restarts both.
+
+**Complete and current, or absent (2027-01-02).** Every turn and wake warm carries the block version zoe-data serves (`x-zoe-self-block`,
+only with the flag on). A sidecar holding another version re-reads the block before the turn (at most 1 s; a string compare when it
+already matches); if it cannot, that turn has NO block and turns stop waiting for 10 s. Before this, a zoe-data restart with an
+ability changed left the old block in the prompt for the 5-minute refresh plus the next turn, however long the house had been quiet,
+and a sidecar that started first ran its first turn without the block. A caller that sends no version (a tool talking to the sidecar
+directly) still depends on the timed refresh (`ZOE_CAPABILITY_BLOCK_TTL_MS`). On/off is read as the code behind each flag reads it
+(`_reads_on`; `ZOE_ALARMS=1` is OFF), without the flag inventory file. `needs` lists what the sidecar's own environment must allow
+(writes, web search): if it does not, the sidecar withholds the whole block and logs `CAPABILITY_BLOCK withheld`.
+
+**Prompt cache.** The text is the same for every member and every turn (it has no clock, counts, probes or names), so it lengthens the
+shared prefix and does not split it. It also does not know who is asking: what one person may not do is still refused by the tool.
+Sizes at characters / 4: the block is 380 to 495 tokens; about 3,650 tokens of soul and doctrine sit before it; after it come the
+locale, manner, register, user-model and now blocks, the tool list (about 570 for a turn that opens no tool group), the history and
+the message. A changed block re-reads all of that, and in practice the whole prompt, because the slot resumes only within its last 512
+positions ([brain-prefix-cache-2026-10-12.md](brain-prefix-cache-2026-10-12.md)): one cold turn per real ability change, no more.
+
+**Switch-on measurement** (landing session; the same 20 or more household panel turns' worth of log before and after, same hours):
+
+| line | keep | roll back |
+|---|---|---|
+| `FLUE_PROMPT_CACHE first_prompt_n`, second and later turns of a session | median within 50 tokens of before | median up by more than 200, or `first_cache_n=0` on a warm turn with no `CAPABILITY_BLOCK` line |
+| `PANEL_KV_MISS kind=warm` | share of turns no higher than before | share up by more than 5 points |
+| `FLUE_KV_WARM`, then the first turn after a wake | `outcome=warmed`, then `first_prompt_n` under 500 | a `PANEL_KV_MISS kind=first` after a completed warm, twice |
+| `VOICE TIMING brain_ttft_ms` | warm median within 100 ms of before; a cold turn up by at most 1 s | warm median up by more than 250 ms |
+| `CAPABILITY_BLOCK` warnings | none after the first minute | `withheld` (fix the sidecar's environment) or repeated `out of date` |
+
+Between keep and roll back: take another 20 turns before deciding. The thresholds are proposals, not measurements. Rollback = the flag
+off in both environments and both services restarted.
 
 ## Limits (honest)
 
