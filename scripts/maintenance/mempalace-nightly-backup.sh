@@ -12,8 +12,11 @@
 # Rotation: keep the 7 most recent archives, oldest are pruned.
 # Integrity: verified by extracting `chroma.sqlite3` to a tmpfile and running
 #            `PRAGMA integrity_check`. Exits non-zero if the live DB is corrupt.
+# Failure:  every non-zero exit prints a reason on stderr; nothing is published or rotated unless tar succeeded.
 
 set -euo pipefail
+# A step that fails without a message of its own must still say where the script stopped.
+trap 'echo "mempalace-nightly-backup: stopped at line $LINENO (exit $?)" >&2' ERR
 
 MEMPALACE_DIR="${MEMPALACE_DATA_DIR:-$HOME/.mempalace}"
 BACKUP_ROOT="${ZOE_BACKUP_DIR:-$HOME/.zoe-backups}/mempalace"
@@ -66,22 +69,42 @@ part="$out.partial"
 snap="$(mktemp -d)"
 trap 'rm -rf "$snap" "$part"' EXIT
 base="$(basename "$MEMPALACE_DIR")"
-if [[ -f "$CHROMA_DB" ]]; then
-  python3 - "$CHROMA_DB" "$snap/chroma.sqlite3" <<'PY'
+python3 - "$CHROMA_DB" "$snap/chroma.sqlite3" <<'PY'
 import sqlite3, sys
 src = sqlite3.connect(sys.argv[1]); dst = sqlite3.connect(sys.argv[2])
 with dst: src.backup(dst)
 dst.close(); src.close()
 PY
+
+# tar exits 1 when a file changed or vanished while it was read. The --warning options hide tar's text for that, NOT the
+# exit code, so this step used to end the script with no reason at all. Another job is writing: wait and try again. Any other
+# non-zero exit is a real error and is not retried.
+TRIES=3
+WAIT_S=30
+for ((try = 1; ; try++)); do
+  rc=0
   tar -czf "$part" --warning=no-file-changed \
     -C "$(dirname "$MEMPALACE_DIR")" \
     --exclude="$base/chroma.sqlite3" --exclude="$base/chroma.sqlite3-journal" \
     --exclude="$base/chroma.sqlite3-wal" --exclude="$base/chroma.sqlite3-shm" \
     --warning=no-file-removed "$base" \
-    -C "$snap" --transform="s#^chroma.sqlite3#$base/chroma.sqlite3#" chroma.sqlite3
-else
-  tar -czf "$part" --warning=no-file-changed -C "$(dirname "$MEMPALACE_DIR")" "$base"
-fi
+    -C "$snap" --transform="s#^chroma.sqlite3#$base/chroma.sqlite3#" chroma.sqlite3 || rc=$?
+  if ((rc == 0)); then
+    break
+  fi
+  rm -f "$part"
+  if ((rc != 1)); then
+    echo "mempalace-nightly-backup: tar failed (exit $rc; any message from tar is above) - no archive was written" >&2
+    exit "$rc"
+  fi
+  why="try $try of $TRIES: a file in the memory store changed or disappeared while it was being read"
+  if ((try >= TRIES)); then
+    echo "mempalace-nightly-backup: $why - giving up, no archive was written, older archives are kept" >&2
+    exit 1
+  fi
+  echo "mempalace-nightly-backup: $why - trying again in $WAIT_S s" >&2
+  sleep "$WAIT_S"
+done
 mv "$part" "$out"
 size="$(du -h "$out" | awk '{print $1}')"
 echo "mempalace-nightly-backup: wrote $out ($size)"

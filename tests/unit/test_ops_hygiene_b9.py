@@ -8,9 +8,12 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -395,10 +398,96 @@ def test_mempalace_refuses_a_palace_without_its_database(tmp_path):
     assert not list((tmp_path / "bk" / "mempalace").glob("*")), "no archive may be published or rotated"
 
 
+def _palace_backup(tmp_path, *, tar=None, tar_options=None):
+    """Run the real script on an invented palace, with a recorded no-op ``sleep`` and optionally a fake ``tar`` first on PATH.
+    One older archive is planted and KEEP is 1, so any rotation is visible."""
+    pal = tmp_path / "palace"
+    (pal / "seg").mkdir(parents=True)
+    (pal / "seg" / "data_level0.bin").write_bytes(os.urandom(400_000))
+    con = sqlite3.connect(pal / "chroma.sqlite3")
+    con.execute("create table t (x)")
+    con.commit()
+    con.close()
+    out = tmp_path / "bk" / "mempalace"
+    out.mkdir(parents=True)
+    (out / "mempalace-20200101-023000.tar.gz").write_bytes(b"older")
+    os.utime(out / "mempalace-20200101-023000.tar.gz", (1, 1))
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    fakes = {"sleep": f'echo "$1" >> "{tmp_path}/sleeps"\n'}
+    if tar is not None:
+        fakes["tar"] = f'echo run >> "{tmp_path}/tars"\nn=$(wc -l < "{tmp_path}/tars")\n{tar}\n'
+    for name, body in fakes.items():
+        (bindir / name).write_text("#!/usr/bin/env bash\n" + body)
+        (bindir / name).chmod(0o755)
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(tmp_path), "MEMPALACE_DATA_DIR": str(pal),
+           "ZOE_BACKUP_DIR": str(tmp_path / "bk"), "ZOE_MEMPALACE_BACKUP_KEEP": "1"}
+    if tar_options:
+        env["TAR_OPTIONS"] = tar_options
+    r = subprocess.run(["bash", str(MAINT / "mempalace-nightly-backup.sh")], env=env, capture_output=True, text=True, timeout=60)
+    count = lambda f: len((tmp_path / f).read_text().splitlines()) if (tmp_path / f).exists() else 0  # noqa: E731
+    return r, sorted(p.name for p in out.iterdir()), count("tars"), count("sleeps")
+
+
+REAL_TAR = shutil.which("tar") or "/bin/tar"
+OLDER = ["mempalace-20200101-023000.tar.gz"]
+
+
+def _mutate_during_read(tmp_path, body):
+    """TAR_OPTIONS that make the REAL tar run ``body`` part way through the read: a writer at the same time as the backup."""
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f'#!/bin/sh\nF="{tmp_path}/palace/seg/data_level0.bin"\n{body}\n')
+    hook.chmod(0o755)
+    return f"--checkpoint=5 --checkpoint-action=exec={hook}"
+
+
+def test_mempalace_real_tar_with_a_file_that_keeps_changing_fails_with_a_reason(tmp_path):
+    r, files, _, sleeps = _palace_backup(tmp_path, tar_options=_mutate_during_read(tmp_path, 'printf x >> "$F"'))
+    assert r.returncode == 1
+    assert "changed or disappeared while it was being read" in r.stderr and "no archive was written" in r.stderr
+    assert len(r.stderr.strip().splitlines()) == 3 and sleeps == 2      # one plain line per try, a wait between tries
+    assert files == OLDER                                              # nothing published, no .partial, no rotation
+
+
+def test_mempalace_real_tar_recovers_when_the_writer_stops(tmp_path):
+    once = f'[ -e "{tmp_path}/done" ] && exit 0\n: > "{tmp_path}/done"\nprintf x >> "$F"'
+    r, files, _, sleeps = _palace_backup(tmp_path, tar_options=_mutate_during_read(tmp_path, once))
+    assert r.returncode == 0, r.stderr
+    assert sleeps == 1 and len(files) == 1 and files != OLDER           # one new archive, then the normal rotation
+    with tarfile.open(tmp_path / "bk" / "mempalace" / files[0]) as t:
+        assert {"palace/chroma.sqlite3", "palace/seg/data_level0.bin"} <= set(t.getnames())
+
+
+def test_mempalace_exit_one_is_retried_and_only_the_good_try_is_published(tmp_path):
+    fake = f'if [ "$n" = 1 ]; then echo torn > "$2"; exit 1; fi\nexec "{REAL_TAR}" "$@"'
+    r, files, tars, sleeps = _palace_backup(tmp_path, tar=fake)
+    assert r.returncode == 0, r.stderr
+    assert (tars, sleeps) == (2, 1) and len(files) == 1 and files != OLDER
+    assert tarfile.is_tarfile(tmp_path / "bk" / "mempalace" / files[0])
+
+
+@pytest.mark.parametrize("code,tries", [(1, 3), (2, 1), (137, 1)])
+def test_mempalace_tar_that_never_succeeds_says_why_and_touches_nothing(tmp_path, code, tries):
+    r, files, tars, sleeps = _palace_backup(tmp_path, tar=f'echo torn > "$2"; exit {code}')
+    assert r.returncode == code and (tars, sleeps) == (tries, tries - 1)
+    assert "no archive was written" in r.stderr.strip().splitlines()[-1]
+    assert files == OLDER
+
+
+def test_mempalace_any_other_failure_names_itself(tmp_path):
+    """A step that fails without a message of its own (here: the final rename) still leaves a reason."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "mv").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "bin" / "mv").chmod(0o755)
+    r, files, _, _ = _palace_backup(tmp_path)
+    assert r.returncode == 1 and "mempalace-nightly-backup: stopped at line" in r.stderr
+    assert files == OLDER
+
+
 def test_mempalace_archive_is_published_only_after_tar_succeeds():
     text = (MAINT / "mempalace-nightly-backup.sh").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert 'tar -czf "$out"' not in body and body.count('tar -czf "$part"') == 2
+    assert 'tar -czf "$out"' not in body and body.count('tar -czf "$part"') == 1
     assert 'mv "$part" "$out"' in body and '"$part"\' EXIT' in body
 
 
