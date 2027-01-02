@@ -138,11 +138,6 @@ def forget_epoch() -> int:
     return _forget_epoch
 
 
-def open_turn_before(epoch: int) -> bool:
-    """True while a household turn that started before ``epoch`` (a forget's epoch) is still open."""
-    return any(v < epoch for v in _open_turns.values())
-
-
 def note_forget() -> None:
     global _forget_epoch
     _forget_epoch += 1
@@ -369,6 +364,24 @@ async def background_slot(label: str = "", hold_since: "Optional[float]" = None)
         if _waiters <= 0:
             _waiters = 0
             _flush = False
+
+
+async def run_until_turn(call: "Callable[[], Awaitable[T]]") -> "T":
+    """Run ONE request now (no wait, no retry: the caller judged the brain idle) and drop it the moment a household turn starts: the
+    request is cancelled, so the turn does not queue behind it, and ``BrainSlotPreempted`` is raised."""
+    preempt = asyncio.get_running_loop().create_future()
+    _holders.add(preempt)   # no await since the caller's own idle check: a turn cannot slip in between
+    task = asyncio.ensure_future(call())
+    try:
+        await asyncio.wait({task, preempt}, return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            return task.result()
+        raise BrainSlotPreempted("household turn started")
+    finally:
+        _holders.discard(preempt)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
 
 
 async def run_background(label: str, call: "Callable[[], Awaitable[T]]") -> "T":

@@ -272,6 +272,7 @@ WRITE_SITES: dict[str, str] = {
 NOT_HOUSEHOLD: dict[str, str] = {
     "services/zoe-data/forget_reach.py::main": "writes the generated inventory doc",
     "services/zoe-data/household_text.py::main": "writes the generated inventory doc",
+    "services/zoe-data/brain_prefix_keeper.py::_write_marker": "the prefix roster's marker file: empty, or the fixed word FLUSH_OWED; no member id, no household words",
     "services/zoe-data/tts_waterfall.py::*": "a temporary WAV of Zoe's own reply for playback",
     "services/zoe-data/routers/telegram_media.py::telegram_*": "temporary audio files of one request, removed after it",
     "scripts/maintenance/ha_intents_corpus.py::*": "the public Home Assistant intents corpus",

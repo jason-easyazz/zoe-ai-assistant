@@ -330,9 +330,10 @@ OTHER: tuple[Store, ...] = (
           "the wake warm (no words). Entries older than 7 days are dropped; delete_user removes the member whatever the flag says (on its existing worker-thread hop; the file goes once no member is left in it). Nothing else touches the file while the flag is off.",
           member="warm_memo.forget_user", markers=("warm-memo.json",)),
     Store("brain_host_prompt_cache", "memory", DERIVED, OUT_OF_SCOPE, "KNOWN LIMIT, owner-accepted 2026-12-06: llama-server's --cache-ram host prompt cache "
-          "(ZOE_PREFIX_PREWARM_MEMBERS only) holds KV tensors, not text, in the brain's RAM, and b13004 cannot evict one entry. A forget or member delete "
-          "drops the member from the roster and erases slot 0 (brain_prefix_keeper.request_purge); the residual entry leaves when superseded, evicted or "
-          "on a brain restart. Same as main for normal turns.", markers=("--cache-ram",)),
+          "holds KV tensors, not text, in the brain's RAM, and b13004 cannot evict one entry (nor erase slot 0 without --slot-save-path). With "
+          "ZOE_PREFIX_PREWARM_MEMBERS on, a forget or member delete drops the member from the roster at once and pushes EVERY entry out at the next "
+          "idle moment (brain_prefix_keeper._flush_cache, proven by a mark that has gone). With it off, as on main, an entry leaves when superseded, "
+          "evicted or on a brain restart.", markers=("--cache-ram",)),
     Store("presence_fusion_memory", "memory", METADATA, REACHED, "presence_fusion.py's in-process store (ZOE_PRESENCE_FUSION, default off): per member, "
           "the newest observation of each presence signal (kind, time, room), the room and the decided events (left/arrived/woke/room change). "
           "No words, no biometrics, nothing on disk; delete_user erases the member, and a member who turns tracking off is erased the same way.",

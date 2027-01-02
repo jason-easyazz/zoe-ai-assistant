@@ -95,7 +95,7 @@ prefill (0.86 s per turn) plus 8.7 s queued behind cold warms. Live prefill rate
 
 | flag | what it does | cause it removes |
 |---|---|---|
-| `ZOE_PREFIX_PREWARM_MEMBERS` | `brain_prefix_keeper` warms one prefix-only `--cache-ram` entry per enrolled adult (consented acting-model voice profile + `manner_block.is_adult`, max 4) with a one-token spill after each (llama-server saves the slot only when the next task would lose most of it or the cache holds a better start: server-slot-sched.cpp ~411-416, 454), then leaves the likely speaker or the guest in the slot. Runs after a brain restart (`/slots` `id_task` went backwards or never ran), after an idle brain job (the 21:00 composer, night passes; `brain_scheduler.STATS["idle_runs"]`), when a member's envelope key changes (checked every 10 min) and after a member's own conversation consumed their entry. Also persists the warm memo (`warm_memo.py`, `~/.zoe/warm-memo.json`: size + card version + a digest of two envelope lines, no words) so a zoe-data restart does not repeat the first warm. Flag off, every entry point it adds (wake warm, turn, forget and member delete, start-up, keeper tick) makes ONE flag read and nothing more (no import, await, stat or lookup); files a flag-on run left (tombstones, warmed marker, warm memo; ids and numbers, no words) are not touched while it is off, except that a member delete removes that member's warm-memo row on its existing worker-thread hop (the owner's forget rules, 2026-12-16). `brain_slot_guard.background_slot` does one integer compare when off. A failed member warm or spill backs the roster off for `ROSTER_MEMBER_GAP_S`. | 11/26 first turns warmed as a guest (12 h memo cap): 31.5 s + 8.7 s queued; 162/183 warm repeats |
+| `ZOE_PREFIX_PREWARM_MEMBERS` | `brain_prefix_keeper` warms one prefix-only `--cache-ram` entry per enrolled adult (consented acting-model voice profile + `manner_block.is_adult`, max 4) with an 8-token spill before the pass and after each (see "Addendum 2027-01-02"), then leaves the likely speaker or the guest in the slot. Runs after a brain restart (`/slots` `id_task` went backwards or never ran), after an idle brain job (the 21:00 composer, night passes; `brain_scheduler.STATS["idle_runs"]`), when a member's envelope key changes (checked every 10 min) and after a member's own conversation consumed their entry. Also persists the warm memo (`warm_memo.py`, `~/.zoe/warm-memo.json`: size + card version + a digest of two envelope lines, no words) so a zoe-data restart does not repeat the first warm. Flag off, every entry point it adds (wake warm, turn, forget and member delete, start-up, keeper tick) makes ONE flag read and nothing more (no import, await, stat or lookup); files a flag-on run left (tombstones, warmed marker, warm memo; ids and numbers, no words) are not touched while it is off, except that a member delete removes that member's warm-memo row on its existing worker-thread hop (the owner's forget rules, 2026-12-16). `brain_slot_guard.background_slot` does one integer compare when off. A failed member warm or spill backs the roster off for `ROSTER_MEMBER_GAP_S`. | 11/26 first turns warmed as a guest (12 h memo cap): 31.5 s + 8.7 s queued; 162/183 warm repeats |
 | `ZOE_BRAIN_VOICE_TOOLSET` (sidecar) | timers, lists, reminders, home, media always disclosed, in that order, after the core | 6 first-turn tool unlocks (0.57 s avg) + 9 mid-session growths (1.07 s avg) |
 
 Memory: an entry at ~4.6k tokens is ~49 MiB (Gemma 4 E4B: 24 own-KV layers, 4 global x 8,704 B/token kept in full + 20 SWA x 1,088
@@ -108,3 +108,22 @@ suite's conftest) now refuses any real generation request to loopback :11434 fro
 
 The restore cliff itself (saved states keep only 512 SWA positions under `--swa-full`) is a llama.cpp patch:
 `scripts/setup/llama-patches/` (separate PR, brain-window gated).
+
+## Addendum 2027-01-02: the roster against b13004's own cache rules (flag still OFF, nothing measured on the box)
+
+Two faults in `ZOE_PREFIX_PREWARM_MEMBERS`, found by reading the pinned source and reproduced in `services/zoe-data/tests/test_prefix_roster_server_rules.py`
+(a model of `tools/server/server-slot-sched.cpp` and `server-context.cpp`, with the source lines and the possible differences in its docstring):
+
+- **The warms used up each other's entries.** A winning entry is taken OUT of the host cache (`load`) and then overwritten. After the old `" "` spill
+  the slot scored 0.5 on "share kept", so the next member's warm took the previous member's entry (0.66-0.75): 0 of 4 survived. The spill is now
+  `<bos><|turn>system\nYou are Zoe` + one foreign token = 7/8 = 0.875: above another envelope's entry (<= ~0.81 measured), below the member's own (~0.99).
+  It is also sent before a pass. In the model all 4 members and the guest survive in ~240 MiB. If two envelopes ever share more than 87.5%, the fault returns.
+- **The erase after a forget is refused.** Without `--slot-save-path` every slot action answers 501, and the keeper retried for ever. A refusal now counts as
+  handled, and every forget is followed by a flush of the whole host cache: marks go in, then ~256-token fillers until a mark is gone (eviction is oldest
+  first, so everything older is gone too). About 18k tokens / 27 s of idle brain at `--cache-ram 512`. It runs only when idle and with the roster flag on; a turn
+  that starts under a running request drops it (llama-server notices within a second, a filler lasts ~0.4 s) and the flush starts again at the next idle tick.
+  Bounds: 236 requests and 90 s a try; past either it is failed, never counted as done, still owed, and tried again after 10, 20, 40 ... up to 320 minutes. It survives a zoe-data restart; everyone is then warmed again. `--slot-save-path` is NOT needed and would not be enough:
+  its erase clears the slot only. With the roster flag on again after a restart an owed flush resumes; with it off it waits for the flag.
+
+The full-state build (`scripts/setup/llama-patches/`) makes an entry ~2.7x larger: only 2 of 4 members resume at `--cache-ram 512`, all at 768.
+Known limit: a turn by someone with no entry of their own (a child, an unknown voice) can still take a member's entry; the next pass restores it.
