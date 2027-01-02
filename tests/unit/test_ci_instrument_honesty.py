@@ -481,10 +481,11 @@ def py312_violations(spec: dict) -> list[str]:
     for jname, job in ((PY312, agg), (PY312_SHARD, shard)):
         if job.get("continue-on-error") or any(s.get("continue-on-error") for s in job["steps"]):
             out.append(f"{jname}: continue-on-error")
-        # ONE install for every lane job (the composite action), so the interpreters are the only difference.
         deps = next(s for s in job["steps"] if s.get("uses") == "./.github/actions/ci-deps")
         if str(deps["with"]["python-version"]) != "3.12":
             out.append(f"{jname}: not on Python 3.12")
+        if deps["with"].get("manifest") != "services/zoe-data/requirements-py312.txt":
+            out.append(f"{jname}: does not install the live manifest, so a bump there is never tested")
         # database-free (the ci_safe contract): no Postgres service, no migrations, no password literal
         if "services" in job or any("Alembic" in str(s.get("name", "")) for s in job["steps"]):
             out.append(f"{jname}: gained a database")
@@ -516,6 +517,15 @@ def test_python_312_lane_is_the_required_lane_on_another_interpreter():
     action = yaml.safe_load((REPO / ".github" / "actions" / "ci-deps" / "action.yml").read_text(encoding="utf-8"))
     names = [s.get("name") for s in action["runs"]["steps"]]
     assert "Install slim CI deps" in names and "Install lane deps (pytest, numpy, LiveKit wheels)" in names
+    steps = {s.get("name"): s for s in action["runs"]["steps"]}
+    assert '-r "$MANIFEST"' in steps["Install the live manifest"]["run"]
+    assert steps["Install the live manifest"]["if"] == "${{ inputs.manifest != '' }}"
+    for slim in ("Install slim CI deps", "Install lane deps (pytest, numpy, LiveKit wheels)"):
+        assert steps[slim]["if"] == "${{ inputs.manifest == '' }}", "the slim pins would overwrite the manifest's"
+    assert "starlette" in steps["Print the resolved key versions"]["run"]
+    # the REQUIRED lanes keep the slim list
+    for jname, job in gate_jobs(spec).items():
+        assert not any("manifest" in (s.get("with") or {}) for s in job["steps"]), jname
     # it must not take four runners at once from the required shards (the account's parallel-job limit)
     assert spec["jobs"][PY312_SHARD]["strategy"]["max-parallel"] == 2
 
@@ -541,6 +551,8 @@ def test_python_312_check_can_fail():
         "collect command differs": lambda sh, ag: swap(ag, "Collect — ", "-m ci_safe", "-m 'ci_safe and not slow'"),
         "`validate` would download": lambda sh, ag: sh["steps"][upload]["with"].update(name="shard-ledger-py312-1"),
         "can be skipped": lambda sh, ag: ag.pop("if"),
+        "does not install the live manifest": lambda sh, ag: next(
+            s for s in sh["steps"] if s.get("id") == "deps")["with"].pop("manifest"),
         "renamed": lambda sh, ag: ag.update(name="py312"),
         "does not read the shards' result": lambda sh, ag: ag["steps"].pop(),
         "continue-on-error": lambda sh, ag: sh.update({"continue-on-error": True}),

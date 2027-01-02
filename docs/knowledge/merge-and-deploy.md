@@ -702,7 +702,8 @@ With `strict = true` only **one** PR can be up-to-date at a time, so a batch of 
   uneven, refresh the weights from a run's ledgers: download the `shard-ledger-*` artifacts, then
   `python3 tools/ci/shard_ledger.py weights --out tools/ci/shard_weights.json <ledger>.json…` (by hand, never per PR).
 - **The Python 3.12 lane is split the same way (2027-01-02), and is still NOT a required context.** `zoe-data-py312-shard`
-  ×4 runs the required zoe-data shards' exact command on 3.12 (the live interpreter); the job named `zoe-data-py312` is its
+  ×4 runs the required zoe-data shards' exact command on 3.12 (the live interpreter) with
+  `services/zoe-data/requirements-py312.txt` installed (the required shards keep the slim list), and logs the key versions; the job named `zoe-data-py312` is its
   one verdict: `if: always()`, red unless the shards succeeded and their ledgers partition a full selection it collects on
   3.12 itself. Unsharded it had grown to 35-41 min against a 40 min step and timed out on most runs with no failing test.
   `max-parallel: 2` keeps it from taking four runners off the required shards when the account's parallel-job limit binds,

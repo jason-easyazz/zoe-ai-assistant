@@ -8,6 +8,11 @@ inputs:
   python-version:
     description: Interpreter for this job (3.10 = the required gate, 3.12 = the informational live-interpreter lane).
     required: true
+  manifest:
+    description: >-
+      Requirements file to install INSTEAD of the slim list. The 3.12 lane passes the live service's own manifest,
+      so a bump there is tested at the version production will run. Empty = the slim list.
+    default: ''
 
 runs:
   using: composite
@@ -24,10 +29,8 @@ runs:
     # test_zoe_data_py312_cutover.py): there the pin follows requirements-py312.txt,
     # the LIVE lane, since the 3.10 manifest describes a rollback-only env
     # (uvicorn, ag-ui-protocol, livekit-protocol as of 2026-09-27).
-    # The 3.12-ONLY step-ups (websockets 17, starlette 1.8, APScheduler 3.11.3 + tzlocal 5.4 + pytz, fastapi 0.143.1;
-    # 2026-10-28) are deliberately NOT here: this list must install on Python 3.10 AND 3.12 (it is shared by the
-    # zoe-data-py312 job). They are proven by the local full ci_safe run on a throwaway venv built from
-    # requirements-py312.txt (PR body), not by this lane.
+    # The 3.12-ONLY step-ups (websockets 17, starlette 1.x, APScheduler 3.11, httpx 0.29) are deliberately NOT here:
+    # this list installs on 3.10. The zoe-data-py312 lane tests them, through the `manifest` input below.
     # Anything left unpinned here resolves to the newest release at CI time, so
     # the lane silently tests a DIFFERENT version than production runs — which is
     # exactly how uvicorn/websockets drifted. The `deps-resolvable` job proves the
@@ -36,6 +39,7 @@ runs:
     # request path imports it yet; it joins requirements.txt with the calendar connectors work (a manifest edit
     # is voice-gated, see voice_gate_check.VOICE_PATH_PATTERNS) - docs/architecture/calendar-data-model.md s7.
     - name: Install slim CI deps
+      if: ${{ inputs.manifest == '' }}
       shell: bash
       run: |
         pip install --quiet \
@@ -47,6 +51,7 @@ runs:
           pyyaml "icalendar==7.3.0"
 
     - name: Install lane deps (pytest, numpy, LiveKit wheels)
+      if: ${{ inputs.manifest == '' }}
       shell: bash
       run: |
         # pytest used to arrive with services/zoe-auth/requirements.txt. That manifest now installs only in
@@ -67,3 +72,22 @@ runs:
         # test_livekit_ci_dep_guard.py FAILS the lane if they ever go missing,
         # so deleting this line cannot silently re-open the hole.
         pip install --quiet "av==17.1.0" "aiortc==1.15.0" "livekit-protocol==1.1.27"
+
+    # One resolve for everything, so the runner tools can never move a manifest pin. icalendar is the slim list's
+    # recorded exception (not in any manifest yet).
+    - name: Install the live manifest
+      if: ${{ inputs.manifest != '' }}
+      shell: bash
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        pip install --quiet -r "$MANIFEST" "pytest==9.1.1" "pytest-asyncio==1.4.0" "icalendar==7.3.0"
+
+    - name: Print the resolved key versions
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        from importlib.metadata import version
+        for name in ("fastapi", "starlette", "pydantic", "uvicorn", "httpx", "websockets", "APScheduler"):
+            print(f"{name}=={version(name)}")
+        PY

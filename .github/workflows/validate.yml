@@ -595,7 +595,8 @@ jobs:
           print("all needed jobs succeeded:", ", ".join(sorted(expected)))
           PY
 
-  # The zoe-data ci_safe lane on PYTHON 3.12 — the interpreter the LIVE service runs.
+  # The zoe-data ci_safe lane on PYTHON 3.12 — the interpreter the LIVE service runs, with the live service's own
+  # manifest (requirements-py312.txt) installed, so a version bump there is exercised before it deploys.
   #
   # The required gate runs 3.10 (the rollback-only interpreter the Jetson's system python still is).
   # Production zoe-data has run the B0.7 3.12 venv since the cutover, so a 3.12-only break (a removed stdlib
@@ -635,6 +636,7 @@ jobs:
         uses: ./.github/actions/ci-deps
         with:
           python-version: '3.12'
+          manifest: services/zoe-data/requirements-py312.txt
 
       - name: Lane — zoe-data (ci_safe) on Python 3.12 shard
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
@@ -686,6 +688,7 @@ jobs:
         uses: ./.github/actions/ci-deps
         with:
           python-version: '3.12'
+          manifest: services/zoe-data/requirements-py312.txt
 
       - name: Collect — zoe-data (ci_safe) on Python 3.12, full selection
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
