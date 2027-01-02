@@ -164,7 +164,7 @@ the reply was "I don't have anything saved about Marlo's savings" while recall k
 possessive phrase that finds no row runs the TOPIC forget on the same words (`forget_topic.forget_reworded`), and "nothing saved"
 is said only when the word match AND recall (the packet's own semantic search, the member's own rows within the recall gate's near
 bar) find nothing. When recall serves something near under other words, Zoe says one fixed sentence ("I do have something close to it",
-pointing to "What Zoe knows about you" on the Memories page) and erases nothing; the read-back never quotes a memory, because a
+say it again with the words you used; no pointer to the Memories page, which not everyone can use for that fact) and erases nothing; the read-back never quotes a memory, because a
 forget may be spoken in a shared room. A row naming something already forgotten (the ledger and the tombstone, the same serve wall
 as every "what do you know" read) never triggers it. For possessive phrases only: when the strict match DID find rows, a topic
 word-match sweep also removes their reworded siblings (with their history and source turns). A recall search that fails is never
@@ -179,9 +179,13 @@ row past its near bar (squared L2 about 0.93), so the reply was "I don't have an
 stayed served. Now the two "nothing saved" sentences have ONE producer, `forget_topic.nothing_saved_reply`, which first asks
 `nothing_saved_floor`: a not-forgotten row of the member's own in any status a forget reaches (approved, pending, disputed,
 superseded), or a recent turn of theirs, naming the leading part of the words gets one fixed sentence (could not tell which memory,
-nothing removed, the Memories page), never "nothing saved"; a read that fails says it could not check. That read has the owner in the query (`user_id` equality, no wing branch): another member's row in the member's wing is never read. An older row whose owner is still blank is invisible to it, so until the one-time owner backfill is known to have completed (this process saw it, `memory_service.owner_backfill_done()`, or its done-marker on disk is current, `zoe_agent.owner_backfill_marker_current()`; running, failed, stale or unknown is not done) the reply is "could not check". A request that already erased a row (the entity sweep of pending or older rows holding its words) answers with the removed sentence, never "nothing removed". Nothing is removed on that
+nothing removed, say it with the words you used), never "nothing saved"; a read that fails says it could not check. That read has the owner in the query (`user_id` equality, no wing branch): another member's row in the member's wing is never read. An older row whose owner is still blank is invisible to it, so until the one-time owner backfill is known to have completed (this process saw it, `memory_service.owner_backfill_done()`, or its done-marker on disk is current, `zoe_agent.owner_backfill_marker_current()`; running, failed, stale or unknown is not done) the reply is "could not check". A request that already erased a row (the entity sweep of pending or older rows holding its words) answers with the removed sentence, never "nothing removed". Nothing is removed on that
 alone: the reach is unchanged, a reworded description is still not forgotten by those words (the one-row forget follows in its own
 pull request). Pinned by `tests/test_forget_nothing_saved_floor.py`.
+
+**Asking about what it found (#3163, `ZOE_FORGET_ALIAS_SWEEP=offer`, off by default).** With that value the same candidates become a question
+to their owner: "I found this: ... Shall I forget it?" (or "which one"), and a clear yes in the next turn forgets that row through the
+Memories page's own forget (`memory_space.forget_row`). The reach of a forget's words is unchanged. Rules: `services/zoe-data/forget_offer.py`.
 
 A topic forget retracts only turns that said the fact, never a forget request (chat notes the request before the forget runs), and
 when only turns match while a row written from one of them is stored in words the topic lacks, nothing is changed and the same

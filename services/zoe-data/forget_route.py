@@ -19,6 +19,8 @@ The contract:
   (``phase="forget"``) after its identity steps and before everything that could take the words as an answer: the item card, the open
   form, a waiting confirmation, any other question of Zoe's. Those questions are then over (``end_open_questions``).
 * "forget that" right after an answer named a note means THAT note (``provenance_answers`` / the tapped row), before anything here.
+* A forget whose words matched nothing may ask about what it found (``offers_on``, ``forget_offer``). The lanes that let it
+  (``routers/chat._forget_first``, ``voice_command``) give it their next turn before they ask ``decide``.
 * A turn claimed here is never picked as what a forget points at: ``turn_forget.claimed`` asks ``decide``. A dismissal is not claimed
   and stays the target: walking past it would erase the fact said before it.
 
@@ -116,6 +118,14 @@ def _normalise(text: str) -> str:
     return re.sub(r"(?i)\b(zoe)_", r"\1", out).rstrip(" \t\n.,!?;:")
 
 
+def offers_on() -> bool:
+    """May a forget that matched nothing ask about what it found (``forget_offer``)? ``ZOE_FORGET_ALIAS_SWEEP=offer``: all that flag's ``on``
+    does, plus that question. A value of the flag that decides what a forget may ask back, because #3043 allows no new forget flag."""
+    from typed_env import env_str
+
+    return env_str("ZOE_FORGET_ALIAS_SWEEP").lower() == "offer"
+
+
 def decide(text: str) -> Optional[Claim]:
     """The ``Claim`` this turn is, or None when the forget route does not own it. Pure; never raises."""
     try:
@@ -202,7 +212,7 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
     import forget_topic
 
     intent, kind = claim.intent, claim.kind
-    reply, outcome = "", "answered"
+    reply, outcome, tier = "", "answered", "forget_route"
     try:
         from memory_service import is_guest_memory_user
 
@@ -221,6 +231,10 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
             async with exit_rules(user_id):
                 if fact:      # "forget that my cat likes jazz": the ONE note that says it. The topic forget takes every note with those words
                     outcome = "fact"
+                    if offers_on():
+                        import forget_offer
+
+                        forget_offer.pause()
                     try:
                         await intent_router._note_forget_session(user_id)      # as the other forgets: the brain's next turn starts without the old one
                     except Exception as exc:  # noqa: BLE001 - never what stops the forget
@@ -233,5 +247,10 @@ async def answer(text: str, user_id: str, *, speaker_verified: Optional[bool] = 
         reply = ""
     if not reply:
         reply, outcome = forget_topic.UNFINISHED_REPLY, "unfinished"
+    elif offers_on():
+        import forget_offer
+
+        if forget_offer.asked():
+            outcome, tier = "asked", forget_offer.TIER
     logger.info("FORGET_ROUTE lane=%s kind=%s outcome=%s", lane or "-", kind, outcome)       # never the words
-    return expert_dispatch.DispatchResult(domain="memory", reply=reply, intent=intent.name, tier="forget_route", forget_claimed=True)
+    return expert_dispatch.DispatchResult(domain="memory", reply=reply, intent=intent.name, tier=tier, forget_claimed=True)

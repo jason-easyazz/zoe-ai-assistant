@@ -27,6 +27,7 @@ import asyncio
 import collections
 import logging
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -66,9 +67,12 @@ def _remember(key: tuple, known: list, walked: set, entry: Optional[dict] = None
 
 
 def forget_user(user_id: str) -> None:
-    """A member delete: drop every topic-forget resume entry of ``user_id``. Never raises."""
+    """A member delete: drop every topic-forget resume entry and open forget question of ``user_id``. Never raises."""
     for key in [k for k in list(_RESUME) if k[0] == user_id]:
         _RESUME.pop(key, None)
+    offers = sys.modules.get("forget_offer")      # not loaded: it has asked nothing
+    if offers is not None:
+        offers.drop_user(user_id)
 
 
 def _same_turn_twins(ref: Any, twins: list) -> list:
@@ -1074,8 +1078,8 @@ def _served_near(hits: list, user_id: str) -> bool:
 
 #: the ONE sentence for "the words found nothing, but recall has something close": no memory's words, no count, no class. A forget
 #: may be spoken in a shared room, so the read-back never quotes a memory - and which sentence she chose reveals nothing either
-CLOSE_REPLY = ("I couldn't find that under those words, but I do have something close to it. You can look and remove it under "
-               "\"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
+CLOSE_REPLY = ("I couldn't find that under those words, but I do have something close to it. "
+               "Tell me again with the words you used when you told me.")
 
 
 async def read_back(svc: Any, user_id: str, words: str) -> str:
@@ -1098,7 +1102,7 @@ async def read_back(svc: Any, user_id: str, words: str) -> str:
     if not near:
         return ""
     logger.info("forget_topic: user=%s nothing_matched recall_near=1", user_id)
-    return CLOSE_REPLY
+    return await _ask_or(CLOSE_REPLY, svc, user_id, words)
 
 
 # -- the truth floor under "nothing saved" (#3156) ----------------------------------------------------------------------------------
@@ -1108,9 +1112,10 @@ async def read_back(svc: Any, user_id: str, words: str) -> str:
 # quoted: one fixed sentence. Every "nothing saved" reply of the chat forget asks ``nothing_saved_floor`` first
 # (``tests/test_forget_nothing_saved_floor.py`` pins the inventory).
 
-#: the ONE sentence for "the words matched nothing, but something saved names it": no memory's words, no count
-CANT_TELL_REPLY = ("I couldn't tell which memory you mean, so I haven't removed anything. You can see everything I've saved about "
-                   "you under \"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
+#: the ONE sentence for "the words matched nothing, but something saved names it": no memory's words, no count. Neither this sentence nor
+#: ``CLOSE_REPLY`` points to the Memories page: its section can be hidden, needs a sign-in, and has no Forget on a fact under a person
+CANT_TELL_REPLY = ("I couldn't tell which memory you mean, so I haven't removed anything. "
+                   "Tell me again with the words you used when you told me.")
 #: the statuses a floor row may have: the rows a forget would reach (archived / rejected are already hidden)
 _FLOOR_STATUSES = ("approved", "pending", "disputed", "superseded")
 _WORD_RE = re.compile(r"[^\W\d_][\w'’-]*", re.UNICODE)
@@ -1197,6 +1202,17 @@ async def _floor_rows(svc: Any, user_id: str) -> list:
     return out
 
 
+async def _ask_or(fixed: str, svc: Any, user_id: str, words: str, rows: Optional[list] = None) -> str:
+    """``fixed``, or the question naming what was found (``forget_offer.ask``, ``ZOE_FORGET_ALIAS_SWEEP=offer``). Removes nothing."""
+    import forget_route
+
+    if not forget_route.offers_on():
+        return fixed
+    import forget_offer
+
+    return await forget_offer.ask(svc, user_id, words, rows) or fixed
+
+
 async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: int = 0, known: bool = False) -> str:
     """May a forget of ``words`` that matched nothing (and whose recall read-back found nothing near) say "nothing saved"? ``""``: it
     may. ``CANT_TELL_REPLY``: one of the member's recent turns, or one of their own not-forgotten rows in ANY status a forget
@@ -1217,14 +1233,14 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: in
         if memory_forgotten.configured():           # ... and the forget ledger, whether or not anything below matches (with no
             await memory_forgotten.active_hashes(user_id, strict=True)      # salt there is no ledger to read, as every reader has it)
         if known:
-            return CANT_TELL_REPLY
+            return await _ask_or(CANT_TELL_REPLY, svc, user_id, words, rows)
         lead = lead_words(words)
         if not lead:
             return ""
         named = await _spend(None, len(rows), rows_naming, user_id, lead, list(rows))
         if named and await pa.any_unforgotten(user_id, named, pa._row_words):      # off the loop: a member may have hundreds
             logger.info("forget_topic: user=%s nothing_matched lead_named=%d", user_id, len(named))
-            return CANT_TELL_REPLY
+            return await _ask_or(CANT_TELL_REPLY, svc, user_id, words, rows)
         turns = _turns_naming(user_id, lead)
         if turns and await pa.any_unforgotten(user_id, turns, lambda t: t.text):
             logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
