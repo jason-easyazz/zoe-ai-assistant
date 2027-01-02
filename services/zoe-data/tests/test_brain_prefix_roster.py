@@ -1044,6 +1044,7 @@ def test_the_marker_stays_until_the_pre_forget_generation_ends(env, monkeypatch,
     assert mid == (1, True)          # erased once, the marker kept: the open turn may refill the slot
     assert end == 2 and marker.exists()      # its end erased again
     g.reset()                        # the conversation went quiet
+    monkeypatch.delenv(k.ROSTER_ENV)   # (with the flag on the pass that follows the flush marks the slot warmed again)
     _flush_then(st)
     assert not marker.exists()       # and only after the flush is the marker gone
 

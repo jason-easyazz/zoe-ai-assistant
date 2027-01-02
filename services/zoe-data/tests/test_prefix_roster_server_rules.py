@@ -371,6 +371,24 @@ def test_a_flush_that_cannot_be_proven_stays_owed_and_does_not_stop_the_keeper(h
     assert k._marker_path().read_text() == k.FLUSH_OWED
 
 
+@pytest.mark.parametrize("mark_bytes", [None, 8])
+def test_the_flush_never_claims_a_proof_it_does_not_have(house, monkeypatch, mark_bytes):
+    """60 seeded flushes of a 1 GiB cache. Control: with short marks a chance overlap takes a mark out early and 'done' is false."""
+    import random
+
+    if mark_bytes:
+        monkeypatch.setattr(k, "MARK_BYTES", mark_bytes)
+    false_done = 0
+    for seed in range(60):
+        rng = random.Random(seed)
+        monkeypatch.setattr(k.os, "urandom", rng.randbytes)
+        h = house(Server(cap_mib=1024))
+        outcome = asyncio.run(k._flush_cache())
+        assert outcome in ("done", "failed")
+        false_done += outcome == "done" and h.server.holds("soul9")
+    assert false_done == 0 if not mark_bytes else false_done > 0
+
+
 def test_a_server_whose_cache_never_answers_is_not_called_flushed(house, monkeypatch):
     """No host cache: a missing mark proves nothing there, so the first mark must be seen to come back before 'gone' counts."""
     h = house(Server(cap_mib=0))

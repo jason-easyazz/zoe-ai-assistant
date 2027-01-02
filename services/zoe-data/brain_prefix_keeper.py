@@ -738,14 +738,16 @@ async def _shield() -> bool:
 FLUSH_MARKS = 14
 FLUSH_STEP = 8            # fillers between two looks: 13 looks x 8 fillers = ~1.4 GiB, above any --cache-ram this box can afford
 FLUSH_FILLER_WORDS = 480
-MARK_HIT_TOKENS = 8       # a mark is 12-18 tokens (real tokenizer); a mark that is gone reuses <bos> and at most a few chance tokens
+MARK_BYTES = 24           # random, as hex: ~40 tokens. A prompt that shares 25% of a mark by chance takes it out of the cache, and a mark lost
+                          # that way would read as proof: with 8 bytes the model showed a false "done" in 8% of flushes
+MARK_HIT_TOKENS = 12      # a mark that is gone reuses <bos> and at most a few chance tokens
 _FILLER = "stone river lamp green window paper cloud train apple bridge salt garden".split()
 
 
 async def _flush_cache() -> str:
     """Push every prompt now in the slot or the host cache out of llama-server. ``done`` only when PROVEN (a mark younger than all of them is
     gone, after a first mark was seen to be found again); ``yield`` when a person or helper needs the brain; ``failed`` otherwise."""
-    marks = [os.urandom(8).hex() + " mark" for _ in range(FLUSH_MARKS)]
+    marks = [os.urandom(MARK_BYTES).hex() + " mark" for _ in range(FLUSH_MARKS)]
 
     def prompts():
         for m in marks:
