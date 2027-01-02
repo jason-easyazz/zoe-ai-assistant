@@ -1,8 +1,9 @@
 """The household-state COUNT: how many rows of each household table were created or changed since a moment, by any user.
 
-Used for ONE thing (runner.text_claim_outcome): after a reply whose WORDS claim a household write (the floor), to see
-whether any row appeared. It reads numbers only. The login it uses (role `zoe_test_count`) may read the created_at /
-updated_at columns of the ten tables in QUERIES and nothing else: no content column, no write. Its DSN sits in a
+Used after a write case, to see that its row appeared and that nothing is left (household.py), and after a reply whose
+WORDS claim a household write (the floor, runner.text_claim_outcome), to see whether any row appeared. It reads
+numbers only. The login it uses (role `zoe_test_count`) may read the created_at / updated_at
+columns of the ten tables in QUERIES and nothing else: no content column, no write. Its DSN sits in a
 private file (ENV_FILE, key DSN_KEY); it is read here, handed to asyncpg, and never printed, logged, stored or put in
 an exception of ours.
 

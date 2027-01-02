@@ -466,7 +466,7 @@ or **INSTRUMENT** (another instrument's file). The Samantha bar's model-judged v
 The repository is public, so anything in it can be read by any agent or learned by a future model; a test it can see
 is a test it can pass without getting better. The cases that decide a verdict therefore live only on the box
 (`~/.zoe/zoe-test/sealed/cases.json`, written with its generator and seed beside it, 0600). The repository holds the
-runner, the schema, six public examples (`cases/public/`, never counted) and `manifest.json`: a salted SHA-256 of each
+runner, the schema, the public examples (`cases/public/`, never counted) and `manifest.json`: a salted SHA-256 of each
 sealed case and of the whole set. The runner refuses to run or score when the sealed set does not match the manifest,
 and refuses results recorded against a different pin. When a case retires it can be published and anyone can check it
 against the hash committed earlier.
@@ -518,7 +518,8 @@ that nothing but `cannot_say` comes back below the minimum.
 ## What v1 cannot do
 
 - Say "better": it measures one version. Comparing two is two runs plus `stats.sign_test` on the paired cases.
-- Check children, the house, lists, timers, reminders, notes or the calendar live. A made-up user without an account
+- Check children, the house, shared lists, timers, notes or the calendar live. (Write cases on a made-up user's OWN list
+  and reminders are built but closed in code: [HOUSEHOLD.md](HOUSEHOLD.md).) A made-up user without an account
   writes to household-shared lists and the family calendar but cannot delete there (measured 2026-12-21), so those kinds
   are refused before any request is sent (`runner.NOT_LIVE`, hard-coded). They wait for a **private test household**: a
   made-up member account, created once by an admin, whose own list, calendar, notes and reminders are not shared, which

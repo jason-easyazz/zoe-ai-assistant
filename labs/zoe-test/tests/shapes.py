@@ -33,8 +33,10 @@ SHAPES: dict[tuple, list[dict]] = {
     # routers/memories.py forget_synthetic_user: {"user_id", "removed", "mode": "synthetic", "users_row",
     # **_physical_note()}; users_row from user_rows.remove_unreferenced_user_row {"removed", "kept"}, or
     # {"removed": 0, "kept": 0, "error": 1} when that step raised; _physical_note adds "physical_erase" when set.
+    # household_rows {"removed", "left"} is NOT on main yet: it is the shape HOUSEHOLD.md follow-up 1 asks the service for,
+    # and that PR must add it to test_zoe_test_reply_contract.py.
     FORGET: [{"required": {"user_id": str, "removed": int, "mode": str, "users_row": dict},
-              "optional": {"physical_erase": dict}}],
+              "optional": {"physical_erase": dict, "household_rows": dict}}],
     # routers/chat.py chat(), stream=false: an answer {"response", "session_id"} (+ ui_commands / ui_components /
     # processing_cue / pi_hybrid on some paths), or a refusal at 200 {"error"} / {"error", "session_id"} /
     # {"error", "code": "session_busy", "session_id"}.
