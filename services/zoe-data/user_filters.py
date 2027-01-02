@@ -150,6 +150,11 @@ def synthetic_forget_refusal(user_id: str | None) -> str | None:
     return None
 
 
+def is_harness_user(user_id: str | None) -> bool:
+    """True for an id a test harness minted: exactly the ids ``forget-synthetic`` may erase (shape, not allowlisted)."""
+    return synthetic_forget_refusal(user_id) is None
+
+
 def message_owner_expr() -> str:
     """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row: the SERVER-recorded owner.
 

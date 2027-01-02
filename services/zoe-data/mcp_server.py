@@ -21,6 +21,7 @@ from runtime_env import bootstrap_runtime_env
 from list_service import ListRefused, note_item_left, refusal_line, set_item_checked
 from agent_safety import SSRFBlocked, assert_panel_url, assert_public_url, guard_browser_page
 from time_utils import today_for_zoe_tz
+from user_filters import is_harness_user
 import typed_env
 from typed_env import env_str  # reads env at CALL time — importing it reads nothing
 
@@ -1630,7 +1631,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             # the brain relays this sentence: an item already on the list is never added twice
             result["already_on_list"] = outcome["already"]
             result["reply"] = add_reply(outcome["added"], outcome["already"], f"the {lt.replace('_', ' ')} list")
-        if outcome["added"]:
+        if outcome["added"] and not is_harness_user(user_id):      # (never a test user's words)
             await _notify_ui("lists", "list_updated", {"action": "item_added", "list_id": list_id, "item": {"id": item_id, "text": args["text"]}})
         return result
 
@@ -1667,7 +1668,8 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": refusal_line(exc.reason) + " Nothing was removed.", "status": "refused"}
         await db.commit()
         await note_item_left(db, user_id, source="mcp", list_id=row["list_id"], item_id=item_id)
-        await _notify_ui("lists", "list_updated", {"action": "item_completed", "list_id": row["list_id"], "item_id": item_id})
+        if not is_harness_user(user_id):
+            await _notify_ui("lists", "list_updated", {"action": "item_completed", "list_id": row["list_id"], "item_id": item_id})
         return {"item_id": item_id, "text": text, "status": "completed"}
 
     elif name == "reminder_create":

@@ -2712,6 +2712,11 @@ async def internal_broadcast(payload: dict, _: None = Depends(require_internal_t
     channel = payload.get("channel", "all")
     event_type = payload.get("event_type", "update")
     data = payload.get("data", {})
+    if channel == "lists":       # these carry a list item's words: a private list's go to its owner only
+        import list_sharing
+
+        await list_sharing.push_list_change(broadcaster, event_type, data)
+        return {"ok": True}
     await broadcaster.broadcast(channel, event_type, data)
     return {"ok": True}
 

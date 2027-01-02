@@ -46,6 +46,28 @@ def heads_up_enabled() -> bool:
     return bool(typed_env.flag("ZOE_LIST_SHARE_HEADSUP"))
 
 
+async def push_list_change(broadcaster, event_type: str, data: dict) -> int:
+    """Send one ``lists`` push from the internal broadcast route (the spoken and brain-tool writers) to whoever may see that list:
+    a household list to every ``lists`` socket, unchanged; a private one to its OWNER's sockets only, because the push carries the
+    item's words. An un-share goes to everyone, so their pages drop the list: it carries the list's id and no words. A list that
+    cannot be looked up is pushed to nobody (pages re-read on their own timer). Returns the sockets reached."""
+    if data.get("action") == "list_unshared" and set(data) <= {"action", "list_id"}:
+        return await broadcaster.broadcast("lists", event_type, data)
+    row = None
+    try:
+        from db_pool import get_db_ctx
+
+        async with get_db_ctx() as db:
+            row = await (await db.execute("SELECT user_id, visibility FROM lists WHERE id = ?", (data.get("list_id"),))).fetchone()
+    except Exception as exc:  # noqa: BLE001 - a push is advisory; not knowing whose list it is means not sending it
+        logger.warning("list push withheld: the list could not be looked up (%s)", type(exc).__name__)
+    if row is None or not row["user_id"]:
+        return 0
+    if row["visibility"] == "family":
+        return await broadcaster.broadcast("lists", event_type, data)
+    return await broadcaster.broadcast("lists", event_type, data, user_id=str(row["user_id"]))
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
