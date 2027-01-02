@@ -12,6 +12,7 @@ What ``up`` builds (``down`` removes every piece; ``status`` measures RAM):
     service FLAGS (the ``ZOE_*`` names from the service env files, minus anything that looks like a secret), and every
     house-control endpoint (Home Assistant, Music Assistant, the panel, LiveKit, ...) pointed at a black hole. The brain itself
     (llama-server) and the router sidecar are shared compute, as for any harness turn - the harness quiet hours still apply.
+    ``ZOE_HARNESS_BRAIN_URL`` (or ``--brain-url``) points the WHOLE pair at a lab llama-server instead (``brain_addresses``).
 
 Guards: ``assert_not_live`` refuses a DSN on the live server (same host class and port as the live ``POSTGRES_URL``, or the default
 port 5432 on this box) - every harness calls it before its first DB write. ``up`` refuses below a ``MemAvailable`` floor.
@@ -21,6 +22,7 @@ child environments; nothing prints them. Env NAMES only in any output.
 CLI::
 
     harness_scratch.py up [--tag T] [--serve] [--service-dir D]     # prints the state file path and the RAM figures
+                          [--brain-url http://127.0.0.1:PORT] [--allow-live-brain]
     harness_scratch.py status [--tag T]
     harness_scratch.py down [--tag T]
     harness_scratch.py check-dsn --dsn-env NAME [--service-dir D]   # exit 2 when the DSN in env NAME is the live database
@@ -92,8 +94,76 @@ ARM_ENV_LOCATIONISH_RE = re.compile(r"(^|_)(URL|URI|HOST|PORT|DIR|PATH|FILE|DB|D
                                     r"|(DIRECTORY|FILENAME|DATABASE|ENDPOINT)")
 
 
+#: the llama-server a LAB copy thinks with (loopback, registered, default unset = the live brain as shared compute, exactly as before)
+BRAIN_URL_VAR = "ZOE_HARNESS_BRAIN_URL"
+#: the explicit yes that lets ``BRAIN_URL_VAR`` name the live brain port (default: refused)
+ALLOW_LIVE_BRAIN_VAR = "ZOE_HARNESS_ALLOW_LIVE_BRAIN"
+LIVE_BRAIN_PORT = 11434
+
+
 class Refused(RuntimeError):
     """The scratch stack refuses (a live DSN, too little memory, docker missing)."""
+
+
+def brain_addresses(base: str) -> dict:
+    """THE one place a lab brain address becomes environment: every name the scratch pair reads a brain address from, in the form
+    that reader expects (with or without ``/v1``), from one ``http://127.0.0.1:PORT``. ``tests/unit/test_lab_brain_address.py``
+    fails when zoe-data or the sidecar gains a brain address that is not in here."""
+    return {
+        "zoe_data": {"GEMMA_SERVER_URL": base + "/v1", "LLAMA_SERVER_URL": base + "/v1", "ZOE_LLAMA_URL": base,
+                     "OLLAMA_HOST": base,              # pi_intent_classifier's subprocess default is the live brain too
+                     BRAIN_URL_VAR: base},             # the runtime port probe and the self-report (main.py, mcp_server.py)
+        "flue": {"ZOE_BRAIN_BASE_URL": base + "/v1"},
+    }
+
+
+def _url_port(value: str) -> Optional[int]:
+    """The port an address reaches: the explicit one, else the scheme's own (http 80, https 443); a bare ``host[:port]`` is http."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        parts = urlsplit(value if "://" in value else "http://" + value)
+        return parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+    except ValueError:
+        return None
+
+
+def live_brain_ports(live_env: dict, flue_live_env: dict) -> set:
+    """The ports the live brain answers on: the known one, plus whatever any live setting that ``brain_addresses`` moves names (a
+    moved brain is still refused, an implicit 80 or 443 included)."""
+    moved = brain_addresses("")
+    ports = {_url_port(env.get(name)) for env, names in ((live_env, moved["zoe_data"]), (flue_live_env, moved["flue"])) for name in names}
+    return (ports | {LIVE_BRAIN_PORT}) - {None}
+
+
+def lab_brain_url(raw: str, *, live_ports: set, allow_live: bool = False) -> str:
+    """``raw`` as a canonical ``http://127.0.0.1:PORT``, or ``Refused``: loopback only, an explicit port, nothing but an optional
+    ``/v1`` after it, and never a live brain port unless ``allow_live``."""
+    try:
+        parts = urlsplit((raw or "").strip())
+        port = parts.port
+    except ValueError:
+        parts, port = urlsplit(""), None
+    if (parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost") or not port or "@" in parts.netloc
+            or parts.path.rstrip("/") not in ("", "/v1") or parts.query or parts.fragment):
+        raise Refused(f"{BRAIN_URL_VAR}: a lab brain address is http://127.0.0.1:PORT (loopback only, an explicit port)")
+    if port in live_ports and not allow_live:
+        raise Refused(f"{BRAIN_URL_VAR}: port {port} is the LIVE brain; set {ALLOW_LIVE_BRAIN_VAR}=1 (or --allow-live-brain) to mean it")
+    return f"http://127.0.0.1:{port}"
+
+
+def assert_off_live_brain(env: dict, brain_url: Optional[str], live_ports: set) -> None:
+    """With a lab brain set, no value in a child's environment may still name a live brain port (names only in the message)."""
+    if not brain_url or urlsplit(brain_url).port in live_ports:          # unset, or the live brain was asked for by name
+        return
+    pat = re.compile(r":0*(?:" + "|".join(str(p) for p in sorted(live_ports)) + r")(?!\d)")
+    # a loopback URL with no port names one too (http://localhost is port 80)
+    bare = re.compile(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?=[/?#\s,]|$)", re.I)
+    left = sorted(name for name, value in env.items()
+                  if pat.search(str(value)) or any(_url_port(m) in live_ports for m in bare.findall(str(value))))
+    if left:
+        raise Refused(f"a lab brain is set but these still point at the live one: {', '.join(left)}")
 
 
 def parse_env_file(path: Path) -> dict:
@@ -123,14 +193,19 @@ UNIT_NAME = "zoe-data.service"
 _ENV_FILES_LINE = re.compile(r"^EnvironmentFiles=(?P<path>.*?)(?:\s+\(ignore_errors=(?:yes|no)\))?\s*$")
 
 
-def _unit_env_on() -> bool:
-    """``ZOE_HARNESS_UNIT_ENV`` (registered, default on), read through the registry's typed reader like every other flag."""
+def _typed_env():
+    """The registry's typed reader (every flag here is registered, and read through it)."""
     zd = str(REPO / "services" / "zoe-data")
     if zd not in sys.path:
         sys.path.insert(0, zd)
     import typed_env
 
-    return bool(typed_env.flag(UNIT_ENV_VAR))
+    return typed_env
+
+
+def _unit_env_on() -> bool:
+    """``ZOE_HARNESS_UNIT_ENV`` (registered, default on)."""
+    return bool(_typed_env().flag(UNIT_ENV_VAR))
 
 
 def _systemctl_show(prop: str, unit: str = UNIT_NAME) -> Optional[str]:
@@ -291,7 +366,7 @@ def scratch_path() -> str:
 
 
 def harness_env(live_env: dict, *, root: Path, dsn: str, token: str, brain_token: str, flue_url: str, self_url: str,
-                arm_env: Optional[dict] = None) -> dict:
+                arm_env: Optional[dict] = None, brain_url: Optional[str] = None) -> dict:
     """The scratch zoe-data environment: the live FLAGS (then this arm's validated overrides on top), scratch everything else.
     Pure (tests pin it)."""
     env = dict(PATH=scratch_path(), LANG="C.UTF-8", LC_ALL="C.UTF-8", TZ=os.environ.get("TZ") or "Australia/Perth")
@@ -301,6 +376,8 @@ def harness_env(live_env: dict, *, root: Path, dsn: str, token: str, brain_token
         if live_env.get(name):
             env[name] = live_env[name]
     env.setdefault("GEMMA_SERVER_URL", "http://127.0.0.1:11434/v1")
+    if brain_url:
+        env.update(brain_addresses(brain_url)["zoe_data"])
     env.update(
         HOME=str(root / "home"), POSTGRES_URL=dsn, ZOE_INTERNAL_TOKEN=token, ZOE_BRAIN_TOKEN=brain_token, ZOE_FLUE_BRAIN_URL=flue_url,
         MEMPALACE_DATA_DIR=str(root / "palace"), ZOE_DATA_DB=str(root / "zoe.db"), ZOE_LOG_DIR=str(root / "logs"),
@@ -327,7 +404,8 @@ def harness_env(live_env: dict, *, root: Path, dsn: str, token: str, brain_token
     return env
 
 
-def flue_env(flue_live_env: dict, *, root: Path, port: int, data_url: str, token: str, brain_token: str) -> dict:
+def flue_env(flue_live_env: dict, *, root: Path, port: int, data_url: str, token: str, brain_token: str,
+             brain_url: Optional[str] = None) -> dict:
     """The scratch Flue sidecar environment: its live flags, a scratch session DB, and its tool calls aimed at the SCRATCH zoe-data."""
     env = dict(PATH=str(Path.home() / ".nvm" / "current" / "bin") + ":/usr/local/bin:/usr/bin:/bin", LANG="C.UTF-8",
                TZ=os.environ.get("TZ") or "Australia/Perth", HOME=str(root / "home"))
@@ -335,6 +413,8 @@ def flue_env(flue_live_env: dict, *, root: Path, port: int, data_url: str, token
                if k.startswith("ZOE_") and not SECRET_RE.search(k) and not LOCATION_RE.search(k) and "://" not in v)
     if flue_live_env.get("ZOE_BRAIN_BASE_URL"):
         env["ZOE_BRAIN_BASE_URL"] = flue_live_env["ZOE_BRAIN_BASE_URL"]       # the llama-server: shared compute
+    if brain_url:
+        env.update(brain_addresses(brain_url)["flue"])
     env.update(PORT=str(port), ZOE_DATA_URL=data_url, ZOE_INTERNAL_TOKEN=token, ZOE_BRAIN_TOKEN=brain_token,
                ZOE_BRAIN_DB=str(root / "flue" / "zoe-brain.db"),
                # loopback only (Flue's generated entry binds every interface) and NEVER open: a copied ZOE_BRAIN_OPEN=1 would
@@ -515,8 +595,9 @@ def apply_auth_ddl(container: str) -> None:
 
 
 def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str] = None, min_mem_mb: Optional[int] = None,
-       log=print) -> dict:
-    """Start the scratch stack and write its state. Anything half-built is torn down on failure."""
+       log=print, brain_url: Optional[str] = None, allow_live_brain: bool = False) -> dict:
+    """Start the scratch stack and write its state. Anything half-built is torn down on failure. ``brain_url`` /
+    ``allow_live_brain`` default to ``ZOE_HARNESS_BRAIN_URL`` / ``ZOE_HARNESS_ALLOW_LIVE_BRAIN``."""
     arm_env_from_environ()                     # a malformed / forbidden override refuses BEFORE anything starts
     if not shutil.which("docker"):
         raise Refused("docker is not available")
@@ -529,10 +610,22 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         raise Refused(f"scratch stack {tag} is already up (run down first)")
     service_dir = Path(service_dir).resolve()
     live_env = service_env(service_dir)                      # LIVE settings come from service_dir (may be the main checkout)
+    brain_url = brain_url or _typed_env().flag(BRAIN_URL_VAR)
+    if brain_url:                                            # refuses BEFORE anything starts
+        if not serve:
+            raise Refused(f"{BRAIN_URL_VAR} needs --serve (a database-only stack has no brain to point)")
+        brain_url = lab_brain_url(brain_url, live_ports=live_brain_ports(live_env, _flue_settings(service_dir)),
+                                  allow_live=allow_live_brain or bool(_typed_env().flag(ALLOW_LIVE_BRAIN_VAR)))
     code_dir = REPO / "services" / "zoe-data"                # the CODE under test is always THIS checkout, never the settings dir
+    root = STATE_DIR / tag
+    port = free_port()
+    password = secrets.token_hex(16)
+    dsn = f"postgresql://{PG_USER}:{password}@127.0.0.1:{port}/{PG_DB}"
+    assert_not_live(dsn, live_env.get("POSTGRES_URL"))
+    # every check on what the children will be handed comes here, before a directory, a network, a container or a process exists
+    plan = _plan_serve(root=root, dsn=dsn, service_dir=service_dir, live_env=live_env, code_dir=code_dir, brain_url=brain_url) if serve else None
     image = live_image()
     name = f"{PREFIX}-{tag}"
-    root = STATE_DIR / tag
     for sub in ("home/.cache", "palace", "logs", "flue", "router_retrain", "voice-samples", "no-stt-models"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o700)
@@ -542,12 +635,11 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         real, link = Path.home() / ".cache" / cache, root / "home" / ".cache" / cache
         if real.is_dir() and not link.exists():
             link.symlink_to(real, target_is_directory=True)
-    port = free_port()
-    password = secrets.token_hex(16)
-    dsn = f"postgresql://{PG_USER}:{password}@127.0.0.1:{port}/{PG_DB}"
-    assert_not_live(dsn, live_env.get("POSTGRES_URL"))
     state = {"tag": tag, "root": str(root), "container": name, "network": name, "image": image, "pg_port": port, "dsn": dsn,
              "created_at": time.time(), "procs": {}, "serve": serve, "mem_available_before_mb": avail}
+    if brain_url:
+        state["brain_url"] = brain_url                       # recorded in the run's JSON (public())
+        log(f"lab brain on this stack: {brain_url}")
     _write_state(state)
     try:
         _run(["docker", "network", "create", "--driver", "bridge", "--label", f"zoe.harness.scratch={tag}", name], timeout=30)
@@ -569,7 +661,7 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         state["migrate_s"] = round(time.monotonic() - t0, 1)
         log(f"scratch postgres {name} on 127.0.0.1:{port} migrated to head (+ auth DDL) in {state['migrate_s']} s")
         if serve:
-            _serve(state, service_dir=service_dir, live_env=live_env, python=py, log=log, code_dir=code_dir)
+            _serve(state, service_dir=service_dir, live_env=live_env, python=py, log=log, code_dir=code_dir, plan=plan)
         state["ram"] = measure(state)
         _write_state(state)
         return state
@@ -578,31 +670,51 @@ def up(tag: str, *, service_dir: Path, serve: bool = False, python: Optional[str
         raise
 
 
-def _serve(state: dict, *, service_dir: Path, live_env: dict, python: str, log=print, code_dir: Optional[Path] = None) -> None:
-    """``service_dir`` is where the LIVE settings are read; ``code_dir`` (default: the same) is the checkout whose code runs."""
-    code_dir = Path(code_dir if code_dir is not None else service_dir)
-    root = Path(state["root"])
+def _flue_settings(service_dir: Path) -> dict:
+    """The live Flue sidecar's settings, from the checkout ``service_dir`` belongs to."""
+    return parse_env_file(Path(service_dir).resolve().parents[1] / "labs" / "flue-zoe-brain-2x" / ".env")
+
+
+def _plan_serve(*, root: Path, dsn: str, service_dir: Path, live_env: dict, code_dir: Path, brain_url: Optional[str] = None) -> dict:
+    """Everything ``_serve`` will start - ports, tokens and both child environments - built and CHECKED, with nothing started."""
     token, brain_token = secrets.token_hex(24), secrets.token_hex(24)
     zport, fport = free_port(), free_port()
     self_url, flue_url = f"http://127.0.0.1:{zport}", f"http://127.0.0.1:{fport}"
     flue_dir = code_dir.resolve().parents[1] / "labs" / "flue-zoe-brain-2x"
-    flue_settings_dir = Path(service_dir).resolve().parents[1] / "labs" / "flue-zoe-brain-2x"
     node = shutil.which("node", path=str(Path.home() / ".nvm" / "current" / "bin")) or shutil.which("node")
     if not node or not (flue_dir / "dist" / "server.mjs").is_file():
         raise Refused(f"the Flue sidecar build ({flue_dir}/dist) or node is missing - build it in THIS checkout "
                       "(the scratch stack runs this checkout's code, never the main checkout's)")
-    fenv = flue_env(parse_env_file(flue_settings_dir / ".env"), root=root, port=fport, data_url=self_url, token=token, brain_token=brain_token)
-    state["procs"]["flue"] = _spawn([node, "dist/server.mjs"], env=fenv, cwd=flue_dir, log=root / "logs" / "flue.log")
+    flue_live_env, arm_env = _flue_settings(service_dir), arm_env_from_environ()
+    fenv = flue_env(flue_live_env, root=root, port=fport, data_url=self_url, token=token, brain_token=brain_token, brain_url=brain_url)
+    zenv = harness_env(live_env, root=root, dsn=dsn, token=token, brain_token=brain_token, flue_url=flue_url,
+                       self_url=self_url, arm_env=arm_env, brain_url=brain_url)
+    if brain_url:
+        live_ports = live_brain_ports(live_env, flue_live_env)
+        assert_off_live_brain(fenv, brain_url, live_ports)
+        assert_off_live_brain(zenv, brain_url, live_ports)
+    assert_not_live(zenv["POSTGRES_URL"], live_env.get("POSTGRES_URL"))
+    return dict(token=token, brain_token=brain_token, zport=zport, fport=fport, self_url=self_url, flue_url=flue_url, node=node,
+                flue_dir=flue_dir, fenv=fenv, zenv=zenv, arm_env=arm_env)
+
+
+def _serve(state: dict, *, service_dir: Path, live_env: dict, python: str, log=print, code_dir: Optional[Path] = None,
+           plan: Optional[dict] = None) -> None:
+    """``service_dir`` is where the LIVE settings are read; ``code_dir`` (default: the same) is the checkout whose code runs.
+    ``plan`` is what ``up`` already built and checked (``_plan_serve``)."""
+    code_dir = Path(code_dir if code_dir is not None else service_dir)
+    root = Path(state["root"])
+    plan = plan or _plan_serve(root=root, dsn=state["dsn"], service_dir=service_dir, live_env=live_env, code_dir=code_dir,
+                               brain_url=state.get("brain_url"))
+    token, brain_token, zport, fport = plan["token"], plan["brain_token"], plan["zport"], plan["fport"]
+    self_url, flue_url, arm_env = plan["self_url"], plan["flue_url"], plan["arm_env"]
+    state["procs"]["flue"] = _spawn([plan["node"], "dist/server.mjs"], env=plan["fenv"], cwd=plan["flue_dir"], log=root / "logs" / "flue.log")
     _write_state(state)                        # persist per spawn: if the next spawn fails, down() must still find (and stop) this one
-    arm_env = arm_env_from_environ()
     state["arm_env"] = arm_env                 # recorded in the run's JSON (public()); names only in the log
     if arm_env:
         log(f"arm env override on this stack: {', '.join(sorted(arm_env))}")
-    zenv = harness_env(live_env, root=root, dsn=state["dsn"], token=token, brain_token=brain_token, flue_url=flue_url,
-                       self_url=self_url, arm_env=arm_env)
-    assert_not_live(zenv["POSTGRES_URL"], live_env.get("POSTGRES_URL"))
     state["procs"]["zoe_data"] = _spawn([python, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(zport)],
-                                        env=zenv, cwd=code_dir, log=root / "logs" / "zoe-data.log")
+                                        env=plan["zenv"], cwd=code_dir, log=root / "logs" / "zoe-data.log")
     _write_state(state)
     state.update(base_url=self_url, flue_url=flue_url, token=token, brain_token=brain_token, zoe_data_port=zport, flue_port=fport)
     _write_state(state)
@@ -700,7 +812,8 @@ class ScratchStack:
 
     def public(self) -> dict:
         """What a harness may write into its results: no DSN, no token."""
-        keep = ("tag", "image", "pg_port", "zoe_data_port", "flue_port", "migrate_s", "ram", "ram_at_end", "mem_available_before_mb", "arm_env")
+        keep = ("tag", "image", "pg_port", "zoe_data_port", "flue_port", "migrate_s", "ram", "ram_at_end", "mem_available_before_mb", "arm_env",
+                "brain_url")
         return dict((k, self.state.get(k)) for k in keep if k in self.state)
 
 
@@ -715,13 +828,16 @@ def main(argv: Optional[list] = None) -> int:
             sp.add_argument("--service-dir", default=str(REPO / "services" / "zoe-data"))
             sp.add_argument("--python", default=None)
             sp.add_argument("--min-mem-mb", type=int, default=None)
+            sp.add_argument("--brain-url", default=None, help=f"the lab llama-server this copy thinks with (default: {BRAIN_URL_VAR})")
+            sp.add_argument("--allow-live-brain", action="store_true", help="let --brain-url name the live brain port (refused otherwise)")
     cd = sub.add_parser("check-dsn")
     cd.add_argument("--dsn-env", required=True, help="the NAME of an env var holding the DSN (the value is never printed)")
     cd.add_argument("--service-dir", default=str(REPO / "services" / "zoe-data"))
     args = ap.parse_args(argv)
     try:
         if args.cmd == "up":
-            st = up(args.tag, service_dir=Path(args.service_dir), serve=args.serve, python=args.python, min_mem_mb=args.min_mem_mb)
+            st = up(args.tag, service_dir=Path(args.service_dir), serve=args.serve, python=args.python, min_mem_mb=args.min_mem_mb,
+                    brain_url=args.brain_url, allow_live_brain=args.allow_live_brain)
             print(json.dumps({"state_file": str(state_path(args.tag)), "ram": st.get("ram"), "migrate_s": st.get("migrate_s"),
                               "base_url": st.get("base_url")}, indent=1))
         elif args.cmd == "status":

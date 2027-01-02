@@ -390,6 +390,8 @@ _ENTRIES = (
     _f('ZOE_GUEST_LEARN_TIGHT', 'float', 0.5, doc='docs/knowledge/named-guests.md'),
     _f('ZOE_GUEST_VOICE_LEARN', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/named-guests.md'),
     _f('ZOE_HARNESS', 'str', '', doc='docs/knowledge/memory-loss-audit-2026-10-05.md'),
+    _f('ZOE_HARNESS_ALLOW_LIVE_BRAIN', 'bool', False, doc='docs/knowledge/harness-scratch-db.md', note='read only by scripts/perf/harness_scratch.py (a harness, not the service); 1 = ZOE_HARNESS_BRAIN_URL may name the live brain port'),
+    _f('ZOE_HARNESS_BRAIN_URL', 'str', '', doc='docs/knowledge/harness-scratch-db.md', note='the lab llama-server a scratch Zoe thinks with (loopback only); set by hand for scripts/perf/harness_scratch.py, never on the live service; unset = the live brain as shared compute'),
     _f('ZOE_HARNESS_DISPOSABLE_CHECKOUT', 'str', ''),
     _f('ZOE_HARNESS_FORCE', 'str', '', doc='docs/knowledge/samantha-bar.md'),
     _f('ZOE_HARNESS_LANDING', 'str', '', doc='docs/knowledge/voice-pipeline.md'),
