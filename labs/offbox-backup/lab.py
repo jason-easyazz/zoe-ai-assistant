@@ -317,7 +317,7 @@ def main() -> int:
         os.chmod(cfgdir / "oops.txt", 0o600)
         r = tool("backup", "--ignore-window")
         (cfgdir / "oops.txt").unlink()
-        cell("N6 an age identity in the config dir refuses the run", r.returncode == 3 and "IDENTITY" in r.stderr,
+        cell("N6 an age identity in the config dir refuses the run", r.returncode == 4 and "IDENTITY" in r.stderr,
              r.stderr.strip()[-120:])
 
         # ── N7 a different identity cannot decrypt

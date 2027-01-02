@@ -126,8 +126,16 @@ Nothing here is installed live; these make the script ready for whichever target
   other host prunes it, the box applies `RETENTION` itself after each backup (`restic forget --prune`, the same flags as
   the411's `prune.sh`, so the 35-day household bound holds). A failed prune is a reported problem (alerted).
 - **Loud failure.** On a configured box (an `offbox.env` exists) a missing target directory (`TargetMissing`) or a missing key file
-  (`restic.pass` or `age-recipients.txt`: `KeyMissing`) refuses the run with exit 3 and a Telegram alert. A box that was never
-  configured stays exit 2, quiet.
+  (`restic.pass` or `age-recipients.txt`: `KeyMissing`) refuses the run with exit 4 and a Telegram alert, as does any other loud
+  refusal (an unsafe config, low memory). A box that was never configured stays exit 2, quiet; the night-window refusal is exit 3, quiet.
+- **Only a verified copy is a success.** Exit 0 means every tier was shipped and then read back from the target
+  (`verify_snapshot`): every file sent is listed there, at the size sent, and the tier's `MANIFEST.sha256` (for the artefacts tier,
+  its smallest file) is downloaded and matches its checksum. The other files' contents are checked by the monthly drill, not
+  nightly. Every other exit is a failed unit (`zoe-offbox-backup.service` lists no `SuccessExitStatus`), so the night flow's stage
+  is red too. `last_backup.json` describes the LATEST attempt (`ok`, `status` = `ok` / `problems` / `failed` / `refused` /
+  `running`) and keeps `last_ok`; a failed night never leaves the night before's good record standing.
+- **Retention is one group per tier** (`--group-by host,tags`, in both the box's `apply_retention` and the411's `prune.sh`):
+  restic's default also groups by path, which would strand old snapshots for ever once the stage directory moves.
 - **Dry run.** `zoe_offbox.py plan [--json]` lists what the next backup WOULD send: per tier and per source group (`pg`, `palace`,
   `zoe`, `voice-samples`, `ha`, `checkout`, `systemd`, ...) the file count and size, and whether the target and the drill key are
   ready. Counts and sizes only, never a file name below a source; needs no config, encrypts and writes nothing.
@@ -194,7 +202,7 @@ All as root over SSH. Placeholders as in `labs/relay/RUNBOOK-R1.md` (this repo i
    installed; the copies move the MemPalace step and the verify script into the repo, add the host archive step, and turn the
    verify into the section 7.2 restore drill at Sunday 05:30).
 7. `systemctl --user list-timers 'zoe-night-window*'` shows the night run; after the first night, `~/.zoe-logs/offbox-backup.log` ends with three
-   `snapshot` lines and `~/.local/state/zoe-offbox/last_backup.json` has `"problems": []`.
+   `snapshot` lines and `~/.local/state/zoe-offbox/last_backup.json` has `"ok": true`.
 
 **Disaster recovery** (new box): install the tools, recreate `offbox.env` + the box key (or `key add` a new one on the411), then on
 the machine holding the identity: `zoe_offbox.py restore --identity <file> --tier secrets --target /tmp/r` and `--tier
