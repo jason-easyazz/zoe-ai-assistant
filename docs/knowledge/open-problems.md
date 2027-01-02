@@ -926,3 +926,8 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
 
 - **2026-11-16** · Transcript · the manual message endpoint (`POST /sessions/{id}/messages/`) mints its id on the server, so a client that retries the same message after a lost reply writes a second row with the same words. No caller does that today (the chat page saves through the stream). The fix is a client-supplied message id with the insert idempotent on it, as the voice lane now does for a spoken turn · `services/zoe-data/routers/chat.py` · agent
 - **2026-11-16** · Transcript · the LiveKit voice lane saves no transcript row for a turn at all, so its turns are absent from history, counts, exact-words recall and "forget that" · `services/zoe-data/routers/voice_livekit.py` · owner decides whether that lane is kept; if it is, it writes through the same one-row-per-turn path
+
+## Live updates and test users (2027-01-02)
+
+- **2027-01-02** · Privacy, live updates · Other live-update messages are also sent more widely than the data's owner; tracked privately; to be fixed in a follow-up PR.
+- **2027-01-02** · Safety, test users · One further safety limit for made-up test users is tracked privately; to be added in a follow-up PR.

@@ -1651,6 +1651,9 @@ async def forget_synthetic_user(target_user: str, request: Request):
     Every call that reaches the id check logs one ``MEMORY_FORGET_SYNTHETIC`` line
     naming the id and the outcome.
 
+    It then deletes the id's OWN private lists, list items, notes and reminders (``synthetic_household.purge``);
+    ``household_rows`` carries counts only: ``removed``, and ``left`` (still this id's: shared, or given to somebody else).
+
     Its LAST step removes the id's data-plane ``users`` row (``user_rows.remove_unreferenced_user_row``) only when no table
     references it; the answer's ``users_row`` carries counts only (``removed`` / ``kept``). This is the synthetic test-data route,
     not a household forget path: real users are refused before any of it.
@@ -1692,6 +1695,17 @@ async def forget_synthetic_user(target_user: str, request: Request):
         logger.error("MEMORY_FORGET_SYNTHETIC user=%s outcome=error (deletion may be partial) "
                      "error=%s", target_user, exc)
         raise HTTPException(status_code=400, detail=str(exc))
+    # The made-up user's OWN private household rows (lists, items, notes, reminders): test teardown, one transaction
+    # (synthetic_household.purge, which re-checks the id). On a failure nothing was deleted, and the field is absent.
+    household_rows = None
+    try:
+        import db_compat
+        import synthetic_household
+
+        async with db_compat.get_compat_db() as db:
+            household_rows = await synthetic_household.purge(db, target_user)
+    except Exception as exc:  # noqa: BLE001 - told by the missing field, never raised
+        logger.warning("MEMORY_FORGET_SYNTHETIC household rows step failed (%s)", type(exc).__name__)
     # LAST step: the data-plane users row the chat path made for this made-up id, only when nothing references it any more
     # (user_rows.remove_unreferenced_user_row: the catalog's references, one DELETE ... NOT EXISTS). The gate above already
     # passed (a harness-minted synthetic id, not allowlisted, no auth account). A failure here never undoes the forget above.
@@ -1706,7 +1720,8 @@ async def forget_synthetic_user(target_user: str, request: Request):
         logger.warning("MEMORY_FORGET_SYNTHETIC users row step failed (%s)", type(exc).__name__)
     logger.warning("MEMORY_FORGET_SYNTHETIC user=%s removed=%d users_row_removed=%d users_row_kept=%d outcome=ok",
                    target_user, removed, int(users_row.get("removed", 0)), int(users_row.get("kept", 0)))
-    return {"user_id": target_user, "removed": removed, "mode": "synthetic", "users_row": users_row, **_physical_note()}
+    return {"user_id": target_user, "removed": removed, "mode": "synthetic", "users_row": users_row,
+            **({"household_rows": household_rows} if household_rows is not None else {}), **_physical_note()}
 
 
 @router.post("/link-preview")

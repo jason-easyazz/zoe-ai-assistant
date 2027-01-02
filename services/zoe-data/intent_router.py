@@ -3701,8 +3701,14 @@ async def _execute_list_show_direct(intent: Intent, user_id: str) -> Optional[st
 async def _notify_lists_ui(event_type: str, data: dict) -> None:
     """Best-effort UI push mirroring mcp_server's list_* notifications.
     Never raises: a broadcast failure must not turn a successful DB write into
-    ok:false. Imported lazily so intent_router doesn't hard-depend on mcp_server."""
+    ok:false. Imported lazily so intent_router doesn't hard-depend on mcp_server.
+    Who receives it is decided by ``list_sharing.push_list_change`` (a private list:
+    its owner only). A test harness's made-up user (``data["actor"]``) is never pushed."""
     try:
+        from user_filters import is_harness_user
+
+        if is_harness_user(data.get("actor")):
+            return
         from mcp_server import _notify_ui
 
         await _notify_ui("lists", event_type, data)

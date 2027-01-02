@@ -36,6 +36,7 @@ from list_service import ListRefused, create_list_record, note_item_left, refusa
 from people_utils import row_to_person
 from time_utils import today_for_zoe_tz
 from typed_env import env_bool, env_str
+from user_filters import is_harness_user
 from weather_speech import WeatherAsk, classify_weather_ask, speak_weather
 import people_service
 
@@ -5426,7 +5427,8 @@ async def _resolve_list_share(intent: SkybridgeIntent, user_id: str, db: Any, co
         "guest": "Sign in first and I'll share it.",
     }[status]
     if status in {"shared", "unshared"}:
-        await _notify_lists_changed("list_shared" if share else "list_unshared", list_id)
+        if not is_harness_user(user_id):
+            await _notify_lists_changed("list_shared" if share else "list_unshared", list_id)
         write_receipts.record(user_id, "list", list_id, f"skybridge:{intent.action}")
     return {
         "handled": True,

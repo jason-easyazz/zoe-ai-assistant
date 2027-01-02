@@ -263,6 +263,7 @@ jobs:
             services/zoe-data/tests/test_people_graph_postgres.py \
             services/zoe-data/tests/test_reminder_schedule_postgres.py \
             services/zoe-data/tests/test_home_devices_postgres.py \
+            services/zoe-data/tests/test_forget_synthetic_household_rows_postgres.py \
             -q -rs \
             --override-ini="asyncio_mode=auto" | tee /tmp/pg-people.txt
           rc=${PIPESTATUS[0]}
