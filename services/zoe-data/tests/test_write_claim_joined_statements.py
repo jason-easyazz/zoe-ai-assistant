@@ -1589,7 +1589,7 @@ def test_what_a_removed_thing_is_called_is_no_second_thing(lead):
         if (n + at) % 14 == 0:
             _needs(f"I've deleted the {noun} {lead} {title}.", {kind})
         for m, (joiner, (other, store)) in enumerate((j, s) for j in JOINED_TO_A_TITLE for s in NAMED):
-            if (n + m + at) % 3 or other == kind or (joiner == "with the" and " and " in title):
+            if (n + m + at) % 3 or other == kind or (joiner == "with the" and (" and " in title or " " not in title)):
                 continue
             reply = f"I've deleted the {noun} {lead} {title}{'' if joiner[0] == ',' else ' '}{joiner} {store}."
             assert _kinds(reply) >= {kind, other}, reply
@@ -1619,27 +1619,6 @@ def test_the_name_of_a_removed_thing_ends_at_a_joiner(joiner):
             assert _kinds(form.format(noun, joiner)) == {kind, "list_removed"}, form.format(noun, joiner)
 
 
-# ... and in a name that opens with a capital at every determiner with a word in lower case behind it, whatever word joins the two
-NO_JOINERS = ["alongside", "next to", "in addition to", "followed by", "with", "plimbly"]
-
-
-@pytest.mark.parametrize("determiner", BEFORE_A_THING)
-def test_a_determiner_before_a_word_in_lower_case_ends_a_name_with_a_capital(determiner):
-    at = BEFORE_A_THING.index(determiner)
-    for n, ((kind, noun), title, link) in enumerate((t, x, w) for t in NAMED_THINGS for x in ("Ferns", "Water the Ferns", '"salt and the pepper"') for w in NO_JOINERS):
-        lead = sorted(EN.title_leads)[(n + at) % len(EN.title_leads)]
-        _sampled(n + at, f"I've deleted the {noun} {lead} {title} {link} {determiner} milk.", {kind, "list_removed"})
-        if title[0] != '"':
-            _sampled(n + at, f"I've deleted the {noun} {lead} {title} {link} {determiner} Milk.", {kind})
-
-
-def test_control_when_the_case_of_a_word_is_not_read_the_milk_passes(monkeypatch):
-    reply = "I've deleted the note called Ferns alongside the milk."
-    assert _whole_and_streamed(reply, ("forget",)) != reply
-    monkeypatch.setattr(g, "_capitals", lambda text: [])
-    assert _whole_and_streamed(reply, ("forget",)) == reply
-
-
 def test_control_when_no_joiner_ends_a_name_the_milk_passes(monkeypatch):
     reply = "I've deleted the note called Ferns along with the milk."
     assert _whole_and_streamed(reply, ("forget",)) != reply
@@ -1655,11 +1634,11 @@ def test_control_when_no_joiner_ends_a_name_the_milk_passes(monkeypatch):
     ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and the milk."), ("forget", "I've deleted the note called \"Salt and the Pepper\"."), ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and Milk."),
     ("forget list_removed", "I've deleted the note called Salt, Pepper and the milk."), ("reminder_removed", "I've deleted the reminder called Ferns for five and six."),
     ("forget timer_removed", "I've deleted the note called Ferns and Milk and the alarm."),
-    ("forget list_removed", "I've deleted the note called Ferns and Milk alongside the eggs."), ("forget list_removed", "I've deleted the note called Water the ferns."),
+    ("forget list_removed", "I've deleted the note called Ferns and Milk alongside the eggs."), ("forget", "I've deleted the note called Water the ferns."), ("forget", "I've deleted the note called Feed the cat."),
+    ("forget", "I've deleted the note with the gate code."), ("forget timer_removed", "I've deleted the note with the alarm."), ("reminder_removed", "I've deleted the reminder with the wrong time."),
     ("forget", "I've deleted the note called Ferns this morning."), ("forget", "I've deleted the note called Ferns for the next day."), ("forget", "I've deleted the note called Ferns all you had on it."), ("forget", "I've deleted the note called Ferns that they made."),
-    ("forget list_removed", "I've deleted the note called \"salt and the pepper\" alongside this Milk."), ("forget", "I've deleted the note titled \"Milk and the alarm\"."),
-    ("forget", "I've deleted the note called Ferns without the milk."), ("reminder_removed", "I've deleted the reminder called The big green book."), ("forget", "I've deleted the note called My list of jobs."), ("forget list_removed", "The note called Ferns alongside the milk has been deleted."),
-    ("forget reminder_removed", "I've deleted the note called Ferns with the book reminder."), ("forget list_removed", "I've deleted the note called Ferns beside the morning milk."),
+    ("forget", "I've deleted the note titled \"Milk and the alarm\"."),
+    ("forget", "I've deleted the note called Ferns without the milk."), ("reminder_removed", "I've deleted the reminder called The big green book."), ("forget", "I've deleted the note called My list of jobs."),
     ("forget", "I've deleted the note called Water the Ferns."), ("forget list_removed", "I've deleted the note called Water the Ferns and the shopping list."),
     ("forget", "I've deleted the note called Ferns without the alarm."), ("forget", "I've deleted the note called Ferns instead of the alarm."), ("list_removed", "I've deleted the item called Water the Ferns from your list."),
     ("forget timer_removed", "I've deleted the note called Ferns alongside your alarm."), ("forget", "The note called Water the Ferns has been deleted."),

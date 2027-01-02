@@ -1131,23 +1131,14 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
 
 def _behind_a_name(toks: list, titles: frozenset, capitals: frozenset, lang: "_Lang") -> frozenset:
     """The indexes where the name a thing is CALLED has ended: behind any joiner with a determiner or a word in lower case next ("called Ferns
-    along with THE MILK", "... and MILK"), and in a name that opens with a capital at a determiner with a word in lower case next, whatever joins
-    it ("called Ferns alongside THE MILK"). "Salt and PEPPER" goes on, so does "Water THE FERNS"; a name in quotes ends with them. What was left
-    alone ("without the milk"), a time ("this morning") and a clause about the thing ("that you made") name nothing more."""
-    def time_(k: int) -> bool:
-        k += toks[k] in lang.time_openers
-        return k < len(toks) and toks[k] in lang.when_words | lang.time_units and (
-            k + 1 == len(toks) or toks[k + 1] in lang.attaching | lang.coordinators | lang.auxiliaries)
+    along with THE MILK", "... and MILK"), or with anything next when the name is in quotes. "Salt and PEPPER" goes on, and so does a name with
+    no joiner in it: "Water THE FERNS", "Feed THE CAT", "Ferns alongside THE MILK"."""
     out, lead, quoted = set(), -1, False                    # ``lead``: where the "called" of the name being read stands
     for k, t in enumerate(toks):
         if lead >= 0 and k not in titles and k > lead + 1:
-            lower = k not in capitals
-            if toks[k - 1] in lang.coordinators or " ".join(toks[k - 2:k]) in lang.accompanying:
-                ends = (quoted or t in lang.determining or lower) and not (_is_time(toks, k, lang) and _is_time(toks, k - 2, lang))      # "for five AND SIX"
-            else:
-                ends = (quoted or lead + 1 in capitals) and t in lang.determining - lang.pronouns and k + 1 < len(toks) and (quoted or k + 1 not in capitals) \
-                    and not (toks[k + 1] in lang.subjects | lang.second_person | lang.relative_subjects | lang.auxiliaries or time_(k + 1) or set(toks[max(lead + 1, k - 2):k]) & lang.exceptions)
-            if ends:
+            joined = toks[k - 1] in lang.coordinators or " ".join(toks[k - 2:k]) in lang.accompanying
+            if joined and (quoted or t in lang.determining or k not in capitals) and not (
+                    _is_time(toks, k, lang) and _is_time(toks, k - 2, lang)):                                       # "for five AND SIX"
                 out.add(k)
                 lead = -1
         if t in lang.title_leads:
@@ -1288,7 +1279,7 @@ def _unaccounted(part: list, verb: str, lang: "_Lang", names: frozenset) -> int:
         elif t == "with":
             near = part[k + 1:]
             party = strict and bool(set(part[:k]) & set(lang.targets.get("calendar", ())))      # "the meeting with the team"
-            if not party and (strict or (k - last > 2 and any(_opens_thing(near, m, lang) for m in range(len(near))))):
+            if not party and k - last > 2 and any(_opens_thing(near, m, lang) for m in range(len(near))):
                 return k
             if set(near[:1]) & lang.universals or any(_store_run(near, m, verb, lang) > m for m in range(len(near))):
                 return k
