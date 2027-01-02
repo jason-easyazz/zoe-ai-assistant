@@ -25,6 +25,8 @@ from typing import Any, Optional
 
 import httpx
 
+from typed_env import flag
+
 #: the bridge's two command paths (closed: ``send`` takes nothing else)
 DEVICE, SCENE = "/devices/control", "/scenes/activate"
 PATHS = (DEVICE, SCENE)
@@ -90,6 +92,14 @@ def unsent(asked) -> None:
         action_doors.after(one, False)
 
 
+def _newest(entity_id: Any) -> None:
+    """This command is about to leave: it replaces one still waiting for the same device (``home_keep_trying``). Off: a flag read."""
+    if flag("ZOE_HOME_KEEP_TRYING"):
+        import home_keep_trying
+
+        home_keep_trying.sending(entity_id)
+
+
 async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, client: Optional[Any] = None,
                user: Any = "turn", request: Any = None, via: str = "", asked: Any = _ASK_HERE):
     """POST one command to the bridge and hand back the ``httpx`` response. Raises ``home_opening.Refused`` (adults only: nothing
@@ -108,6 +118,7 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
     import os_shadow
 
     if not os_shadow.area_on("home"):      # the door off (the default): the flag read, then main's send exactly; nothing classified
+        _newest(entity_id)
         if client is not None:
             return await client.post(f"{base_url}{path}", json=body)
         async with httpx.AsyncClient(timeout=timeout) as c:
@@ -116,6 +127,7 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
 
     if asked is _ASK_HERE:
         asked = await action_doors.before_home(path, body, user=user, request=request)
+    _newest(entity_id)
     try:
         if client is not None:
             r = await client.post(f"{base_url}{path}", json=body)

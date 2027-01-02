@@ -229,6 +229,7 @@ This is **knowledge / records** (descriptive facts), not a DOX contract. See the
 - [llama.cpp b11982 -> b13004 A/B (2026-12-05)](llama-cpp-bump-b13004-ab.md) — the control / candidate / control run behind the live brain's build bump
 - [Medical safety floor](medical-safety.md) — a poisoning, an emergency number, a red-flag symptom, a blood sugar
 - [Outcome edges test plan](outcome-edges-test-plan.md) — test plan and switch-on order (QA round 6a)
+- [A command for a device that is not connected is kept and done later (ZOE_HOME_KEEP_TRYING, flag-dark)](home-device-keep-trying.md) — Zoe keeps trying for a few minutes, tells the person how it ended, and never says done before the device shows it
 - [Panel home: time, temp and the sun](panel-home-time-temp-sun.md) — time and temperature on the edges, the big sun/moon crossing the whole panel
 - [Doc-truth checks](doc-truth-checks.md) — what the two documentation checks enforce (flag claims in living docs; every folder index lists its files), how to fix a failure, and what they cannot catch
 - [Zoe+ rules](zoe-plus-rules.md) — rules for using a household's own cloud AI (Claude or ChatGPT): local first, ask before each hand-off, device facts only, secrets stay on the box, the cloud plans and Zoe acts; decided 2026-12-11, nothing built yet

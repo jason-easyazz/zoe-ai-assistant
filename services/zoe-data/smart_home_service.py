@@ -1107,7 +1107,8 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         # nothing is sent (the send would only time out)
         back = await _back_online([device], bounded)
         if not back:
-            return _result(not_connected(name), card(f"{name} isn't responding."), action)
+            return _result(await _keep_trying([device], intent, action) or not_connected(name),
+                           card(f"{name} isn't responding."), action)
         device = back[0]
     note = ""
     if action == "set_temperature":
@@ -1258,6 +1259,18 @@ OFFLINE_REREAD_S = 3.0
 def not_connected(name: str) -> str:
     """The one sentence for a command to a device that is not connected: plain, no guessed cause, and nothing claimed."""
     return f"{name} isn't connected right now, so I haven't changed anything."
+
+
+async def _keep_trying(devices: list[dict[str, Any]], intent: Any, action: str, **how: Any) -> Optional[str]:
+    """ZOE_HOME_KEEP_TRYING (default off = this flag read, None): the command is kept for a few minutes (``home_keep_trying``) and
+    this is what Zoe says; None = nothing was kept, the caller's own sentence stands."""
+    from typed_env import flag
+
+    if not flag("ZOE_HOME_KEEP_TRYING"):
+        return None
+    import home_keep_trying
+
+    return await home_keep_trying.offer(devices, intent, action, **how)
 
 
 async def _back_online(targets: list[dict[str, Any]], bounded: bool = False) -> list[dict[str, Any]]:
@@ -1538,15 +1551,16 @@ async def resolve_smart_home(
             live = await _back_online(targets, bounded)
             if not live:
                 nm = targets[0].get("name") or "that device"
-                return _result(not_connected(nm), _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
+                return _result(await _keep_trying(targets, intent, action) or not_connected(nm),
+                               _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
         if not live:
             nm = targets[0].get("name") or "that device"
             return _result(
-                f"{nm} looks offline right now.",
+                await _keep_trying(targets, intent, action) or f"{nm} looks offline right now.",
                 _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."),
                 action,
             )
-        targets = live
+        wanted, targets = targets, live
         import home_opening
 
         import os_shadow
@@ -1660,6 +1674,8 @@ async def resolve_smart_home(
                 spoken = "That's taking longer than usual, so I can't tell yet whether those changed."
             else:
                 spoken = "I couldn't reach those devices."
+        if kept := await _keep_trying(wanted, intent, action, acted=live):      # the reachable ones have acted; the others wait
+            spoken = f"{spoken} {kept}"
         out = _result(spoken, _home_card(refreshed, scenes, status="Home", summary=spoken), action)
         if controlled:
             out["controlled_entities"] = controlled    # the ids the command really switched (a follow-up targets these)

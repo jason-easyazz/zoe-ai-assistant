@@ -35,7 +35,7 @@ from database import get_db_ctx
 from list_service import ListRefused, create_list_record, note_item_left, refusal_line, remove_item_record, set_item_checked, stamps_now
 from people_utils import row_to_person
 from time_utils import today_for_zoe_tz
-from typed_env import env_bool, env_str
+from typed_env import env_bool, env_str, flag
 from weather_speech import WeatherAsk, classify_weather_ask, speak_weather
 import people_service
 
@@ -116,6 +116,11 @@ _timer_panel: contextvars.ContextVar[str] = contextvars.ContextVar("zoe_timer_pa
 def bind_timer_panel(panel_id: Any) -> None:
     """Record, for this request, the device-token panel whose daemon would speak a timer this turn sets."""
     _timer_panel.set(str(panel_id or "").strip())
+
+
+def timer_panel() -> str:
+    """The panel whose device token this turn came in on ("" = none)."""
+    return _timer_panel.get()
 
 
 def _timer_store_path() -> Path:
@@ -3202,6 +3207,11 @@ async def resolve_skybridge_request(
             return _action_refused("smart_home", intent, exc.line(), "I haven't done that")
         _remember_smart_home_target(intent, out)
         record_device_receipt(user_id, out, "skybridge")   # the write-claim guard's evidence of a REAL switch
+        if flag("ZOE_HOME_KEEP_TRYING"):
+            import home_keep_trying
+
+            if out.get("handled") and (owed := home_keep_trying.owed()):      # an earlier ending nothing could carry
+                out["spoken_summary"] = f"{owed} {out.get('spoken_summary') or ''}".strip()
         return out
 
     if db is not None:
