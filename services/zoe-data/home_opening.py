@@ -115,6 +115,11 @@ def note_turn(user: Optional[Mapping[str, Any]], request: Any = None) -> None:
     _TURN.set({"user": dict(user or {}), "request": request})
 
 
+def turn() -> Optional[Mapping[str, Any]]:
+    """This turn's caller (``{"user", "request", ...}``), or None: for a check made again after the turn (``home_keep_trying``)."""
+    return _TURN.get()
+
+
 def _ids(entity_id: Any, data: Any) -> list:
     ids = [entity_id]
     extra = (data or {}).get("entity_id") if isinstance(data, Mapping) else None      # a service's own target overrides the path's

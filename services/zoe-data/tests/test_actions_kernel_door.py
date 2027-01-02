@@ -1792,6 +1792,7 @@ NOTES_NOBODY = {
     ("ytmusic_signin.py", "refresh_now"): _AUTO,
     ("music_history.py", "observe_once"): _AUTO,
     ("routers/panel_config.py", "put_panel_config"): _READ,
+    ("home_keep_trying.py", "_run"): _INHERITS,                            # a kept command: the turn that asked for it
     ("brain_dispatch.py", "brain_oneshot"): _INHERITS,                     # the chat stream's own brain call
     ("pi_intent_lab.py", "_execute_safe_fulfillment_intent"): _INHERITS,     # the lab route's (its dependency notes the operator)
     ("routers/voice_tts.py", "get_livekit_token"): _ROOM,

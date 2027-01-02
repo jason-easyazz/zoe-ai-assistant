@@ -3351,6 +3351,12 @@ class MemoryService:
                     correction_apply.clear_pending(user_id)     # ... and the corrections kept for a digest still in flight
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process correction memory not cleared for a deleted user")
+                try:   # ... and their home commands still waiting and endings not yet told (home_keep_trying, in memory).
+                    if _typed_env.flag("ZOE_HOME_KEEP_TRYING"):
+                        import home_keep_trying
+                        home_keep_trying.forget_user(user_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("memory_service: waiting home commands not cleared for a deleted user")
                 try:   # ... and the topic forget's in-process resume state (forget_topic._RESUME: row ids only). Never raises.
                     import forget_topic
                     forget_topic.forget_user(user_id)

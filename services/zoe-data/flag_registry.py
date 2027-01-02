@@ -414,6 +414,8 @@ _ENTRIES = (
     _f('ZOE_HEALTH_NO_ALERT', 'str', ''),
     _f('ZOE_HEALTH_STATE', 'str', ''),
     _f('ZOE_HOLD_THE_FACT', 'str', 'shadow', allowed=('off', 'shadow', 'enforce'), doc='docs/knowledge/person-half-enforce-pack-2026-10-09.md', note='live .env: enforce'),
+    _f('ZOE_HOME_KEEP_TRYING', 'bool', False, doc='docs/knowledge/home-device-keep-trying.md', note='owner 2027-01-02: a command for a device that is not connected is kept for a few minutes, done when it is back, and the requester is told either way'),
+    _f('ZOE_HOME_KEEP_TRYING_S', 'int', 300, doc='docs/knowledge/home-device-keep-trying.md', note='how long it is kept; clamped to [30, 900]'),
     _f('ZOE_HOME_SETUP_SECRET', 'str', ''),
     _f('ZOE_HOME_SETUP_TTL_S', 'int', 900),
     _f('ZOE_HOST_ORIGIN_ALLOWED_HOSTS', 'list', (), doc='docs/knowledge/host-firewall-2026-11-03.md', note='extra names (comma list) the Host and Origin check accepts as this box, beside the configured ones'),

@@ -1549,6 +1549,17 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
             answered = None
         if answered is not None:
             return answered
+        # a command waiting for a device that is not connected (ZOE_HOME_KEEP_TRYING, default OFF = this flag read): "stop", "cancel",
+        # "stop trying" call it off. Every other turn gets None.
+        from typed_env import flag as _flag
+
+        if _flag("ZOE_HOME_KEEP_TRYING"):
+            import home_keep_trying as _hkt
+
+            answered = await _hkt.tier(text, user_id, panel_id=(kwargs.get("extra_ctx") or {}).get("panel_id"),
+                                       allow_writes=kwargs.get("allow_writes") is not False)
+            if answered is not None:
+                return answered
         # calculator: spoken arithmetic ("two plus two", "what about 3 times pi") and its follow-ups ("that one divided by 3.5", "times
         # three") against the conversation's last result (calc_speech). A safe closed-vocabulary parser; anything else returns None.
         answered = _calc_tier(text, user_id, session_id)

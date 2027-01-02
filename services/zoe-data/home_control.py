@@ -25,6 +25,8 @@ from typing import Any, Optional
 
 import httpx
 
+from typed_env import flag
+
 #: the bridge's two command paths (closed: ``send`` takes nothing else)
 DEVICE, SCENE = "/devices/control", "/scenes/activate"
 PATHS = (DEVICE, SCENE)
@@ -108,6 +110,10 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
     import os_shadow
 
     if not os_shadow.area_on("home"):      # the door off (the default): the flag read, then main's send exactly; nothing classified
+        if flag("ZOE_HOME_KEEP_TRYING"):      # LAST before the post: it replaces a command waiting for this device, or is that command
+            import home_keep_trying
+
+            home_keep_trying.sending(entity_id)
         if client is not None:
             return await client.post(f"{base_url}{path}", json=body)
         async with httpx.AsyncClient(timeout=timeout) as c:
@@ -117,6 +123,10 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
     if asked is _ASK_HERE:
         asked = await action_doors.before_home(path, body, user=user, request=request)
     try:
+        if flag("ZOE_HOME_KEEP_TRYING"):      # as above; what it raises (out of time) closes the ask ``failed``
+            import home_keep_trying
+
+            home_keep_trying.sending(entity_id)
         if client is not None:
             r = await client.post(f"{base_url}{path}", json=body)
         else:
