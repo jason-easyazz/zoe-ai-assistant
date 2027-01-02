@@ -74,7 +74,7 @@ def _form_confirm(rig, mp_, words):
     _form(rig, mp_)
     mp_.setattr(vt, "_is_form_cancel_command", lambda _t: False)
     mp_.setattr(vt, "_is_form_confirm_command", lambda _t: True)
-    return "List saved."
+    return "There was nothing to add, so the list hasn't changed."      # (an empty form; it used to say "List saved.")
 
 
 def _form_field(rig, mp_, words):

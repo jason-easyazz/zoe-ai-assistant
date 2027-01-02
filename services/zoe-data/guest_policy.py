@@ -94,7 +94,7 @@ FEATURE_ACTIONS: dict[str, tuple[str, ...]] = {
     "transactions": ("read", "create", "update", "delete", "patch_status"),
     "memories": ("read", "write", "review", "export"),
     "user_profile": ("read", "analyze"),
-    "ui_actions": ("read", "create", "bind", "sync", "ack", "retry", "requeue"),
+    "ui_actions": ("read", "create", "bind", "sync", "ack", "retry", "requeue", "save_others_form"),
 }
 
 UI_ACTION_CLASSES: dict[str, str] = {
@@ -147,6 +147,8 @@ def default_capability_matrix() -> dict[str, dict[str, Any]]:
         "voice_intents": {intent: True for intent in (PUBLIC_HOUSEHOLD_INTENTS | USER_SCOPED_INTENTS)},
         "ui_action_classes": {"safe_ui": True, "sensitive_ui": True},
     }
+    # A panel form is saved by the person it was made for (#3148, panel_form_save); an admin may allow a role more.
+    user_matrix["features"]["ui_actions"]["save_others_form"] = False
     guest_matrix = {
         "pages": {
             "dashboard": True,
@@ -194,6 +196,7 @@ def default_capability_matrix() -> dict[str, dict[str, Any]]:
                 "ack": True,
                 "retry": True,
                 "requeue": False,
+                "save_others_form": False,
             },
         },
         "voice_intents": {

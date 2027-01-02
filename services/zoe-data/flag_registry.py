@@ -376,6 +376,7 @@ _ENTRIES = (
     _f('ZOE_FORGET_REACH_EXTRA', 'str', 'off', allowed=('off', 'on'), doc='docs/knowledge/household-text-inventory.md', note='on: the voice STT log and the opt-in Telegram STT capture join retention, the entity forget and the member erase'),
     _f('ZOE_FORGET_REDACT', 'str', '', doc='docs/knowledge/memory-authority.md'),
     _f('ZOE_FORGOTTEN_SHIELD_DAYS', 'str', '', doc='docs/knowledge/memory-authority.md'),
+    _f('ZOE_FORM_OWNER_ONLY', 'bool', False, doc='services/zoe-data/AGENTS.md', note='on: a panel form is saved (Done or spoken) only by the member it was made for, unless the role capability matrix allows more; off = any signed-in member'),
     _f('ZOE_FRUSTRATION_MAX_SESSIONS', 'int', 2000),
     _f('ZOE_GITHUB_DEFAULT_BRANCH', 'str', 'main'),
     _f('ZOE_GITHUB_REPO', 'str', 'jason-easyazz/zoe-ai-assistant'),

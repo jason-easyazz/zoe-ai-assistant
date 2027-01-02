@@ -89,6 +89,7 @@ def confirm_is_misattributed(panel_id: Optional[str], confirmer_user_id: Optiona
     panel id; the browser overlay has no matching expiry) are all refused, since the write would
     otherwise land under ``guest`` while the panel says it saved. A signed-in member is
     authenticated and is never refused here, even for a form this process no longer knows.
+    (Another member's form is ``panel_form_save.refusal``, behind ``ZOE_FORM_OWNER_ONLY``.)
     """
     if str(confirmer_user_id or "").strip().lower() not in {"", "guest"}:
         return False
