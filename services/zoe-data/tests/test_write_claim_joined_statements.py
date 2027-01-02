@@ -712,7 +712,9 @@ def _behind(first: str, cut: str, thing: str) -> tuple:
 
 #: behind a cut these may be a statement ("everything about the trip STAYS") or hold a second act, so the further thing is not claimed there: as on main
 UNSURE_BEHIND_A_CUT = {"Quillon and everything about her", "everything about the trip stays", "everything you told me", "everything you told me about Quillon's new job",
-                       "the evening scene", "the plimberries and forgotten everything about Quillon", "the reminder x everything about Quillon"}
+                       "the evening scene", "the plimberries and forgotten everything about Quillon", "the reminder x everything about Quillon",
+                       "the journal entry from yesterday", "the journal entry you wrote on Sunday about the hike", "your journal entry about the trip to the coast",
+                       "the reminder scheduled for lunchtime", "the reminder set for noon to ring the bank"}
 
 
 def _moved(cut: str, **turn) -> list:

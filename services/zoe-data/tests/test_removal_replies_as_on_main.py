@@ -4,7 +4,7 @@ Rounds 24 to 26 each fixed a sentence whose words behind the removed thing were 
 ``fixtures/removal_replies_as_on_main.json`` holds every removal reply written out in the guard's test files, and the true ones below, with the
 receipts main (784468cf9) asks for before it keeps the reply. The guard must keep each on those receipts. ``INTENDED`` is the whole list of the
 ones it does not, each under its reason; a reply that is not on it may not differ, and one that no longer differs must leave it.
-To record again: ``python tests/test_removal_replies_as_on_main.py <directory with main's write_claim_guard.py and lexicons_data>``.
+To record again: ``PYTHONPATH=. python tests/test_removal_replies_as_on_main.py <directory with main's write_claim_guard.py and lexicons_data>``.
 Pure: no DB, no network; every name is invented.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ DESCRIPTIONS = ["", "that contains the gate code", "containing the gate code", "
 ENDINGS = ["", "and left the rest alone", "and left the others", "and kept everything else", "and moved on", "and the rest is untouched", "and your day is clear",
            "and checked the others", "and told Robin the news", "and it's gone for good", "and that's everything", "and saved you a step", "and the morning looks free",
            "and you're all set", "and nothing else changed", "but kept the others", "and tidied the page", "and everything else stays", "and I'll keep the others",
-           "and the other one is still there", "right away", "and the rest of it", "and everybody knows", "and everything about the trip is still there", "then checked the calendar"]
+           "and the other one is still there", "right away", "and the rest of it", "and the kids know", "and everybody knows", "and the page stays on top", "and the old one turned out fine", "and the first two still count", "and everything seems happy about it", "and everything about the trip is still there", "then checked the calendar"]
 OPENINGS = ["I've deleted", "I've just removed", "Okay, I've cancelled"]
 
 
@@ -48,6 +48,9 @@ def _generated() -> list:
 
 #: (what was written, a true reply about it). Each holds more words behind the removed thing: a clause, a name, another verb, an ending.
 TRUE_REPLIES = [
+    ('forget', "I've deleted the note and the lamp stays on."),
+    ('calendar_removed', "I've cancelled the meeting and the kids know."),
+    ('reminder_removed', "I've deleted the reminder and the milk can wait."),
     ('forget', "I've deleted the note that contains the gate code."),
     ('forget', "I've deleted the note containing the gate code."),
     ('reminder_removed', "I've deleted the reminder and left the rest alone."),
@@ -258,7 +261,7 @@ def test_a_true_reply_is_kept_on_its_own_receipts(receipts, reply):
 
 def test_a_described_thing_with_any_ending_is_one_removed_thing():
     generated = _generated()
-    assert len(generated) == len(set(generated)) == 4000
+    assert len(generated) == len(set(generated)) == 4800
     assert [r for n, (kind, r) in enumerate(generated) if _kept(g, r, [kind], _streams(n)) != (True, True)] == []
 
 

@@ -1128,14 +1128,19 @@ def _stops(words: list, k: int, verb: str, lang: "_Lang", free: frozenset = froz
     """The thing at ``words[k]`` ends with its noun, its store or its topic, and what follows describes it or goes on from it. Any other word there may
     be a verb ("the morning LOOKS free", "everything about the trip STAYS", "the alarm still RINGS"), so then it is no thing. ``free``: the indexes
     that are set apart (a comma, a quotation)."""
+    goes = (lang.object_ends | lang.containers | lang.attaching | lang.coordinators | lang.determining | lang.subjects | lang.second_person
+            | lang.harmless_endings | lang.exceptions)
     end = next((e for m in range(k, len(words)) if (e := _store_run(words, m, verb, lang)) > m), 0)
     if not end:
-        at = next((m + 1 for m in range(k, len(words)) if words[m] in lang.abouts | lang.attaching), k)
-        end = next((m + 1 for m in range(at, len(words)) if words[m] not in lang.determining and not words[m].endswith("'s") and not lang.is_modifier(words[m], by_suffix=True)), len(words))
+        topic = (words[k] in lang.universals and set(words[k + 1:k + 2]) <= goes | lang.knowledge_nouns) or "of" in words[k + 1:k + 3]     # "everything ABOUT", "any trace OF"
+        at = next((m + 1 for m in range(k, len(words)) if topic and words[m] in lang.abouts | lang.attaching), k)
+        end = next((m + 1 for m in range(at, len(words)) if words[m] not in lang.determining and not words[m].endswith("'s")
+                    and not lang.is_modifier(words[m], by_suffix=True)), len(words))
+    while end < len(words) and words[end] in lang.counts:       # "the old ONE", "the first TWO"
+        end += 1
     after = next((m for m in range(end, len(words)) if words[m] in lang.coordinators or not lang.is_modifier(words[m], by_suffix=True) or _is_time(words, m, lang)), len(words))
-    goes = (lang.object_ends | lang.containers | lang.attaching | lang.coordinators | lang.determining | lang.subjects | lang.second_person
-            | lang.harmless_endings | lang.exceptions | lang.knowing_verbs | lang.verbs.keys())
-    return all(m in free or words[m] in goes or _is_time(words, m, lang) for m in range(after, len(words)) if m == after or words[m - 1] in lang.when_words)
+    said = lang.subjects | lang.second_person                   # "everything I KNOW"; not "and the kids KNOW"
+    return all(m in free or words[m] in goes or _is_time(words, m, lang) or (words[m] in lang.knowing_verbs and words[m - 1] in said) for m in range(after, len(words)) if m == after or words[m - 1] in lang.when_words)
 
 
 def _things_in(part: list, verb: str, lang: "_Lang") -> list:

@@ -176,6 +176,9 @@
  "I've cancelled the meeting and let Robin know.": [
   "calendar_removed"
  ],
+ "I've cancelled the meeting and the kids know.": [
+  "calendar_removed"
+ ],
  "I've cancelled the meeting and the plimberries.": [
   "calendar_removed"
  ],
@@ -369,6 +372,9 @@
   "forget"
  ],
  "I've deleted the note and everything else stays.": [
+  "forget"
+ ],
+ "I've deleted the note and the lamp stays on.": [
   "forget"
  ],
  "I've deleted the note and the reminder without deleting the list.": [
@@ -602,6 +608,9 @@
   "reminder_removed"
  ],
  "I've deleted the reminder and nothing else.": [],
+ "I've deleted the reminder and the milk can wait.": [
+  "reminder_removed"
+ ],
  "I've deleted the reminder and the morning looks free.": [
   "reminder_removed"
  ],
