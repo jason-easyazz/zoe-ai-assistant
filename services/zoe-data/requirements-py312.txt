@@ -33,9 +33,10 @@
 # /livekit-audio), no param models, no root_path/openapi_prefix/**extra - see the PR body.
 # Starlette is pinned EXPLICITLY below: FastAPI only floors it (>=0.46), so it used to float.
 fastapi==0.162.0
-# 1.10.0 since 2026-10-29 (1.8.0 on 2026-10-28). 1.8+ needs Python >=3.11,
-# so this is a 3.12-lane-only pin (the 3.10 rollback env cannot take it).
-starlette==1.10.0
+# 1.11.2 since 2027-01-02 (1.10.0 on 2026-10-29): closes GHSA-g2cf-gvmv-xqv6 (high, multipart
+# charset DoS, fixed in 1.11.0), GHSA-r9ph-x68w-rx5r (1.11.1) and GHSA-c375-xmjr-3hg8 (1.11.2).
+# 1.8+ needs Python >=3.11, so this is a 3.12-lane-only pin (the 3.10 rollback env cannot take it).
+starlette==1.11.2
 # 0.54.0 since 2026-10-28 (0.53.0 since 2026-09-27; voice path, replay-gated). 0.53->0.54 touches ONLY the
 # opt-in zttp HTTP/2 implementation (early hints + trailers) and typing; the HTTP/1.1 and WebSocket
 # code paths Zoe serves are byte-identical (diffed against the 0.53.0 sdist). From 0.50 `--ws auto`
