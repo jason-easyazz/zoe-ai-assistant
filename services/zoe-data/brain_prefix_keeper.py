@@ -31,6 +31,7 @@ import fcntl
 import logging
 import os
 import json
+import random
 import tempfile
 import threading
 import time
@@ -156,6 +157,10 @@ async def tick() -> str:
         if _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock); a plain in-process read, so a pending erase survives the roster flag being turned off
             if not await _erase_pending():
                 return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
+        if _roster["flush"]:   # ... and the host cache is emptied before anything is warmed again (a plain in-process read: only a forget that found prefix state sets it)
+            label = await _flush_tick()
+            if label:
+                return label
         if not enabled():
             _reset_debounce()
             return "off"
@@ -259,8 +264,15 @@ async def _decide_and_warm(member: str, zoe_flue_client, roster: "Optional[bool]
 # sits inside the entry's last 512 positions, ``server_prompt::get_reuse`` (13-48) keeps it: the first turn prefills ~50 tokens.
 #
 # Why the SPILL: llama-server saves the slot into the host cache only when the next task would lose most of it (f_keep < 0.5,
-# server-slot-sched.cpp ~411-416) or the cache holds a better start (454). Member B's warm shares ~75% of member A's warm, so A's
-# state would simply be overwritten. A one-token unrelated prompt after each member warm (f_keep ~0) forces the save.
+# server-slot-sched.cpp ~424) or the cache holds a better start (454). Member B's warm shares ~75% of member A's warm, so A's
+# state would simply be overwritten. A tiny prompt after each member warm forces the save.
+#
+# Why the spill has THIS shape (``SPILL_PROMPT``; tests/test_prefix_roster_server_rules.py runs the rules): ``load`` TAKES the winning
+# entry OUT of the cache, and the next prompt then overwrites it. After an unrelated spill (" ": <bos> + 1 token, f_keep 0.5) member B's
+# warm finds A's entry better (~0.66-0.75) and destroys it, so no member entry survived a pass. The spill is therefore the 7 tokens every
+# brain prompt opens with plus 1 that none has: f_keep 7/8 = 0.875 for any brain prompt. That beats another envelope's entry (<= ~0.81
+# measured), so nothing is taken, and loses to a member's OWN entry (~0.99), so someone who speaks right after a spill still resumes.
+# The same prompt is sent BEFORE the pass (``_shield``), or the first warm would take an entry while a helper's prompt is in the slot.
 #
 # Memory: an entry is ~49 MiB at ~4.6k tokens (4 global layers x 8,704 B/token in full + 20 SWA layers x 1,088 B/token for the
 # last 512 positions only, q8_0 K/V); four members + guest ~245 MiB inside the existing --cache-ram 512 cap.
@@ -283,11 +295,14 @@ ROSTER_JOB_SETTLE_S = 60.0     # ... and only once no idle job has reached the s
 ROSTER_MEMBER_GAP_S = 600.0    # a member is re-warmed for a changed key / consumed entry at most this often
 ROSTER_WARM_MAX_S = 20.0       # one roster warm: a cold 4.6k prefill (~7 s) + the card-confirm repeat
 SPILL_TIMEOUT_S = 5.0
+# <bos> <|turn> system \n You are Zoe | spill (real b13004 tokenizer, the brain's GGUF). Gemma's chat template opens every prompt that has a
+# system message this way, and the sidecar refuses a persona that does not open "You are Zoe" (persona.ts PERSONA_ANCHOR).
+SPILL_PROMPT = "<|turn>system\nYou are Zoe spill"
 
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False,
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "flush": False, "flush_at": 0.0, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False,
             "pass_done": set()}
 
 
@@ -356,11 +371,10 @@ def request_purge(uid: str, *, persist: bool = True, state_known: bool = False) 
     itself (one stat: only for callers that are not on the event loop).
 
     Drops the member from the roster at once (no further warm renders their card) and queues a slot erase for the keeper's next
-    pass, so the brain's live slot stops holding the forgotten prompt. What this CANNOT do: llama-server (b13004) has no API to evict
-    one entry of its ``--cache-ram`` host cache (entries leave only when a longer prompt supersedes them, or oldest-first under the
-    size cap), and the host cache is RAM only (no ``--slot-save-path``), so a saved prefix stays in the brain's memory until
-    superseded or until the brain restarts. It is KV tensors, not text, and only a prompt that repeats the same bytes up to the
-    forgotten text can restore it (the rebuilt card no longer does). Never raises."""
+    pass, then a flush of the whole host cache at the next idle moment (``_flush_cache``): llama-server (b13004) has no API to evict one
+    entry of its ``--cache-ram`` cache, and without ``--slot-save-path`` it refuses the slot erase too. Until that flush has run the saved
+    prefix is still in the brain's RAM: KV tensors, not text, and only a prompt that repeats the same bytes up to the forgotten text can
+    restore it (the rebuilt card no longer does). Never raises."""
     try:
         if not state_known and not has_prefix_state():   # flag off AND the roster never warmed slot 0 since the last erase: identical to main
             return
@@ -376,12 +390,10 @@ def request_purge(uid: str, *, persist: bool = True, state_known: bool = False) 
         # Tombstone: the roster reloads every consented adult, and a forget need not revoke the voice profile, so the member would be
         # listed and warmed again on the next read. They stay out until a real turn of theirs (a new session id) shows them active.
         # ``epoch``: the forget epoch just after THIS forget. Only a turn whose own START epoch is >= it (it began after the forget) lifts the tombstone.
-        newly = u not in r["tomb"]
+        r["purge"] = True   # before the save: the writer records the owed flush with the tombstones
         r["tomb"][u] = {"session": None, "epoch": brain_slot_guard.forget_epoch()}
-        if newly:
-            if persist:
-                _save_tombs()
-        r["purge"] = True
+        if persist:
+            _save_tombs()
         r["purge_seq"] += 1
         _schedule_erase()   # the slot is erased now, not at the next keeper poll that passes every idle check
     except Exception:  # noqa: BLE001
@@ -453,30 +465,56 @@ def load_tombs_if_state() -> None:
         logger.warning("PREFIX_KEEPER start-up marker check failed; a forget will check the marker itself")
 
 
-def _mark_warmed() -> None:
-    r = _roster
-    if r["marked"]:
-        return
+FLUSH_OWED = "forget"   # the marker file's text while a forget's cache flush is owed (no words, no ids); empty = the roster only warmed
+
+
+def _load_owed_flush() -> None:
+    """After a zoe-data restart: a flush the last process still owed is owed by this one. ``_tomb_io`` held, off the loop."""
+    try:
+        p = _marker_path()
+        if p is not None and p.read_text() == FLUSH_OWED:
+            _roster["flush"] = True
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001 - unreadable: unknown, so flush
+        _roster["flush"] = True
+
+
+def _write_marker(text: str = "") -> bool:
+    """Create the marker; ``text`` replaces what it says, '' leaves it as it is. False when it could not be written."""
     try:
         p = _marker_path()
         if p is not None:
             p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             p.touch(mode=0o600)
-        r["marked"] = True
+            if text:
+                p.write_text(text)
+        return True
     except Exception:  # noqa: BLE001
         logger.warning("PREFIX_KEEPER warmed-marker not written")
+        return False
+
+
+def _mark_warmed() -> None:
+    r = _roster
+    if r["marked"]:
+        return
+    r["marked"] = _write_marker()
 
 
 def _clear_marker() -> None:
     global _marker_checked
-    _roster["marked"] = False
-    _marker_checked = True   # the slot is erased and the marker is going: known clear
-    try:
-        p = _marker_path()
-        if p is not None:
-            p.unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001
-        pass
+    with _tomb_io:
+        if _roster["purge"] or _roster["flush"]:   # a newer forget landed: its writer records the owed flush under this lock
+            return
+        _roster["marked"] = False
+        _marker_checked = True   # slot and host cache hold nothing the roster put there, and the marker is going: known clear
+        try:
+            p = _marker_path()
+            if p is not None:
+                p.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _on_forgotten_generation_end() -> None:
@@ -566,6 +604,8 @@ def _persist_tombs() -> None:
         return
     try:
         with _tomb_io:
+            if _roster["purge"] or _roster["flush"]:
+                _write_marker(FLUSH_OWED)
             if not _tombs_loaded:
                 _load_tombs_locked(p)
             if _tombs_failed:
@@ -599,6 +639,7 @@ def _ensure_tombs() -> None:
         return
     with _tomb_io:
         if not _tombs_loaded:
+            _load_owed_flush()
             _load_tombs_locked(p)
 
 
@@ -608,18 +649,16 @@ _erase_tasks: set = set()
 
 
 async def _erase_pending() -> bool:
-    """Erase slot 0 for a pending forget. Clears the flag only when no newer forget landed during the call. True = nothing pending."""
+    """Erase slot 0 for a pending forget, and owe the host-cache flush. Clears the flag only when no newer forget landed during the call.
+    True = nothing pending. The warmed-marker stays until the flush is done."""
     r = _roster
     seq = r["purge_seq"]
     if not r["purge"]:
         return True
     if await _erase_slot():
         if r["purge_seq"] == seq:
-            r["purge"] = False
+            r["flush"], r["purge"], r["flush_at"] = True, False, 0.0
             r["due_all"] = r["due_all"] or "after_forget"
-            if not brain_slot_guard.open_turn_before(brain_slot_guard.forget_epoch()):
-                await asyncio.to_thread(_clear_marker)   # slot 0 holds nothing the roster put there any more
-            # else: a generation that began before the forget is still open and may refill the slot; the erase its end re-pends clears the marker
         return not r["purge"]
     return False
 
@@ -653,28 +692,108 @@ def _schedule_erase() -> None:
 
 
 async def _erase_slot() -> bool:
-    """``POST /slots/0?action=erase``: the live slot drops whatever prompt it holds. Not a generation request."""
+    """``POST /slots/0?action=erase``: the live slot drops whatever prompt it holds. Not a generation request.
+
+    A server started without ``--slot-save-path`` (the brain's unit) answers 501 to EVERY slot action, always (server-context.cpp 5856-5861).
+    Retrying that for ever stopped the keeper, so it counts as handled: the flush that follows pushes the slot's prompt out as well."""
     try:
         with _declare("brain_prefix_keeper._erase_slot"):
             r = await _brain_http("post", "/slots/0", SPILL_TIMEOUT_S, params={"action": "erase"})
+        if r.status_code == 501:
+            logger.info("PREFIX_KEEPER slot erase not supported by this server; the cache flush clears the slot instead")
+            return True
         return r.status_code < 300
     except Exception:  # noqa: BLE001
         return False
 
 
-async def _spill() -> bool:
-    """One unrelated one-token prompt, so llama-server saves the member warm it just ran into the host cache (see above)."""
+async def _ask_brain(prompt: str) -> "Optional[int]":
+    """One raw prompt, one token out: how many of its tokens llama-server reused (``timings.cache_n``). None on any failure."""
     try:
         brain_slot_guard.turn_started(keeper=True)
         try:
             with _declare("brain_prefix_keeper._spill"):
                 r = await _brain_http("post", "/completion", SPILL_TIMEOUT_S,
-                                      json={"prompt": " ", "n_predict": 1, "temperature": 0.0, "cache_prompt": True})
-            return r.status_code < 300
+                                      json={"prompt": prompt, "n_predict": 1, "temperature": 0.0, "cache_prompt": True})
+            return int(r.json()["timings"]["cache_n"]) if r.status_code < 300 else None
         finally:
             brain_slot_guard.turn_finished(keeper=True)
     except Exception:  # noqa: BLE001
-        return False
+        return None
+
+
+async def _spill() -> bool:
+    """``SPILL_PROMPT``, so llama-server saves the member warm it just ran into the host cache and the next warm takes nothing out of it."""
+    return await _ask_brain(SPILL_PROMPT) is not None
+
+
+async def _shield() -> bool:
+    """The same prompt before a pass: whatever is in the slot (a helper's prompt, a conversation) must not let the first warm take an entry."""
+    return await _spill()
+
+
+# The flush: entries leave the host cache only oldest-first under the size cap, so new prompts push the old ones out. Marks go in first; once
+# a mark is gone, everything older (the forgotten prompt included) is gone too, whatever the cap is. A filler of <= 512 tokens costs the most
+# cache per prefilled token (30,464 B/token, ~14 MiB): ~37 of them, ~18k tokens, ~27 s at the live 670 tok/s, in steps of under a second.
+FLUSH_MARKS = 14
+FLUSH_STEP = 8            # fillers between two looks: 13 looks x 8 fillers = ~1.4 GiB, above any --cache-ram this box can afford
+FLUSH_FILLER_WORDS = 480
+MARK_HIT_TOKENS = 8       # a mark is 12-18 tokens (real tokenizer); a mark that is gone reuses <bos> and at most a few chance tokens
+_FILLER = "stone river lamp green window paper cloud train apple bridge salt garden".split()
+
+
+async def _flush_cache() -> str:
+    """Push every prompt now in the slot or the host cache out of llama-server. ``done`` only when PROVEN (a mark younger than all of them is
+    gone, after a first mark was seen to be found again); ``yield`` when a person or helper needs the brain; ``failed`` otherwise."""
+    marks = [os.urandom(8).hex() + " mark" for _ in range(FLUSH_MARKS)]
+
+    def prompts():
+        for m in marks:
+            yield m, ""
+        yield marks[0] + " seen", "control"
+        for m in marks[1:]:
+            for _ in range(FLUSH_STEP):
+                yield os.urandom(8).hex() + " " + " ".join(random.choices(_FILLER, k=FLUSH_FILLER_WORDS)), ""
+            yield m + " seen", "look"
+
+    for prompt, kind in prompts():
+        if _person_waiting():
+            return "yield"
+        reused = await _ask_brain(prompt)
+        if reused is None or (kind == "control" and reused < MARK_HIT_TOKENS):
+            return "failed"
+        if kind == "look" and reused < MARK_HIT_TOKENS:
+            return "done"
+    return "failed"
+
+
+async def _flush_tick() -> str:
+    """Run the owed flush when the brain is idle. '' = done, or not now (the keeper goes on; it is never stopped by an owed flush)."""
+    r = _roster
+    if _clock() < r["flush_at"] or _person_waiting():
+        return ""
+    fd = await asyncio.to_thread(take_window_lock)
+    if fd is None:
+        return ""
+    try:
+        slot = await read_slot()
+        if slot is None or slot["processing"]:
+            return ""
+        seq = r["purge_seq"]
+        outcome = await _flush_cache()
+    finally:
+        os.close(fd)
+    r["due_all"] = r["due_all"] or "after_forget"   # even a part flush evicted members' entries: everyone is owed again
+    r["pass_done"].clear()
+    if outcome == "done" and r["purge_seq"] == seq:
+        r["flush"] = False
+        await asyncio.to_thread(_clear_marker)
+        logger.info("PREFIX_KEEPER host cache flushed after a forget")
+        return ""
+    if outcome == "failed":
+        r["flush_at"] = _clock() + ROSTER_MEMBER_GAP_S
+        logger.warning("PREFIX_KEEPER host cache flush after a forget FAILED; still owed, retried in %d s", int(ROSTER_MEMBER_GAP_S))
+    return f"flush:{outcome}"
 
 
 def _declare(label: str):
@@ -773,6 +892,9 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
     def purged(u: str) -> bool:
         return r["gen"].get(u, 0) != gen0.get(u, 0)
 
+    if not _person_waiting() and not await _shield():   # unshielded, the first warm could take another member's entry: wait instead
+        r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
+        return ""
     for m in list(todo):
         if _person_waiting():
             break

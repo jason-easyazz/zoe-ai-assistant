@@ -58,6 +58,13 @@ def env(monkeypatch, tmp_path):
         st["calls"].append(("spill",))
         return True
 
+    async def _shield():
+        return True
+
+    async def _flush():
+        st["calls"].append(("flush",))
+        return "done"
+
     async def _outbound(member):
         return "msg", st["keys"].get(member, "k-" + member)
 
@@ -76,6 +83,8 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(k, "_erase_slot", _erase)
     monkeypatch.setattr(k, "read_slot", _slot)
     monkeypatch.setattr(k, "_spill", _spill)
+    monkeypatch.setattr(k, "_shield", _shield)
+    monkeypatch.setattr(k, "_flush_cache", _flush)   # the real ones run against the server's rules in test_prefix_roster_server_rules.py
     monkeypatch.setattr(k, "roster_members", _members)
     monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
     monkeypatch.setattr(zfc, "_kv_warm_outbound", _outbound)
@@ -88,6 +97,13 @@ def env(monkeypatch, tmp_path):
 
 def _tick():
     return asyncio.run(k.tick())
+
+
+def _flush_then(st):
+    """The marker outlives the slot erase: it goes only with the next idle tick's flush of the host cache (2027-01-02)."""
+    assert k._roster["flush"] is True and ("flush",) not in st["calls"]
+    _tick()
+    assert ("flush",) in st["calls"] and k._roster["flush"] is False
 
 
 def _warms(st):
@@ -754,7 +770,9 @@ def test_flag_off_a_forget_erases_only_when_the_roster_warmed_slot_0(env, monkey
     (tmp_path / "prefix-roster-warmed").touch()                 # the roster had warmed slot 0 before the rollback
     asyncio.run(forget())
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
-    assert not (tmp_path / "prefix-roster-warmed").exists()     # erased: the marker is gone
+    assert (tmp_path / "prefix-roster-warmed").exists()         # the host cache still holds the entry
+    _flush_then(st)
+    assert not (tmp_path / "prefix-roster-warmed").exists()     # flushed: the marker is gone
 
 
 def test_a_roster_pass_writes_the_marker_before_it_warms(env, monkeypatch, tmp_path):
@@ -1014,15 +1032,20 @@ def test_the_marker_stays_until_the_pre_forget_generation_ends(env, monkeypatch,
         k.request_purge("adult_a")
         await asyncio.sleep(0)
         await asyncio.gather(*list(k._erase_tasks))
+        await k.tick()                                          # a person is talking: no flush yet
         mid = (st["calls"].count(("erase",)), marker.exists())
+        assert ("flush",) not in st["calls"]
         g.turn_finished(token=tok)
         await asyncio.sleep(0)
         await asyncio.gather(*list(k._erase_tasks))
-        return mid, (st["calls"].count(("erase",)), marker.exists())
+        return mid, st["calls"].count(("erase",))
 
     mid, end = asyncio.run(go())
     assert mid == (1, True)          # erased once, the marker kept: the open turn may refill the slot
-    assert end == (2, False)         # its end erased again, and only then is the marker gone
+    assert end == 2 and marker.exists()      # its end erased again
+    g.reset()                        # the conversation went quiet
+    _flush_then(st)
+    assert not marker.exists()       # and only after the flush is the marker gone
 
 
 # -- round 2 review of 1284be07e: no file call from this PR's code on the event loop, flags off (forget, member delete, start-up) ----------
@@ -1093,8 +1116,9 @@ def test_flag_off_after_a_roster_warm_a_forget_still_erases_slot_0(env, monkeypa
     loop_thread = asyncio.run(go())
     marker_calls = [(n, t) for n, t, p in seen if p.endswith("prefix-roster-warmed")]   # before this test's own exists() below
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
-    assert not (tmp_path / "prefix-roster-warmed").exists() and not k.roster_marked()   # erased: marker gone, bool false
     assert all(t != loop_thread for _n, t in marker_calls), marker_calls                  # the marker is never checked on the loop
+    _flush_then(st)
+    assert not (tmp_path / "prefix-roster-warmed").exists() and not k.roster_marked()   # flushed: marker gone, bool false
 
 
 def test_flag_off_the_bool_is_set_by_a_warm_in_this_process(env, monkeypatch, tmp_path):
@@ -1110,7 +1134,9 @@ def test_flag_off_the_bool_is_set_by_a_warm_in_this_process(env, monkeypatch, tm
     monkeypatch.delenv(k.ROSTER_ENV)                                          # rolled back
     asyncio.run(forget_redact.on_forget("adult_b", "x"))
     asyncio.run(_drain())
-    assert ("erase",) in st["calls"] and "adult_b" in k._roster["tomb"] and not k.roster_marked()
+    assert ("erase",) in st["calls"] and "adult_b" in k._roster["tomb"]
+    _flush_then(st)
+    assert not k.roster_marked()
 
 
 def test_control_the_old_flag_only_gate_skips_the_erase_with_a_marker_present(env, monkeypatch, tmp_path):
@@ -1151,7 +1177,8 @@ def test_unknown_state_with_a_marker_on_disk_still_purges(env, monkeypatch, tmp_
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
     assert "adult_b" in k._roster["tomb"]                                      # the lazy check loaded the saved tombstones too
     assert marker_calls and all(t != loop_thread for _n, t in marker_calls), marker_calls   # checked, and never on the loop
-    assert k.roster_marked() is False                                          # cached: the erase cleared the marker
+    _flush_then(st)
+    assert k.roster_marked() is False                                          # cached: the flush cleared the marker
 
 
 def test_first_forget_without_a_marker_does_one_hop_and_caches_false_then_none_after(env, monkeypatch, tmp_path):

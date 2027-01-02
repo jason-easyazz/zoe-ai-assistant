@@ -138,11 +138,6 @@ def forget_epoch() -> int:
     return _forget_epoch
 
 
-def open_turn_before(epoch: int) -> bool:
-    """True while a household turn that started before ``epoch`` (a forget's epoch) is still open."""
-    return any(v < epoch for v in _open_turns.values())
-
-
 def note_forget() -> None:
     global _forget_epoch
     _forget_epoch += 1
