@@ -108,15 +108,15 @@ chat, Telegram, LiveKit). `_claim_guarded` wraps the lane stream (`write_claim_g
   that; want me to try again?"), and `WRITE_CLAIM_BLOCKED action=replaced lane= user= lang= kinds= reason=no_receipt` is
   logged (kinds and counts only: the sentence is household text). `shadow` logs `action=shadow` and changes nothing.
 * **Units and streaming**: a reply is judged in units - a sentence, or (once a sentence has run `LEAD_TOKENS` = 12 words)
-  the part of it up to its next comma / semicolon / colon / dash. A claim verb must sit in the first 12 words of its unit. So
-  the stream can decide from those 12 words alone whether a unit can ever become a claim: it holds a unit until then (or until
+  the part of it up to its next comma / semicolon / colon / dash. A word that can claim must sit in the first 12 words of its unit
+  (`_may_claim`); then the whole unit is held and read to its end. So the stream can decide from those 12 words alone whether a unit can ever become a claim: it holds a unit until then (or until
   it ends), and releases everything after at once, in its original deltas. Because the units and the verb bound are functions
   of the text, never of the cut, the streamed output is byte-identical to `guard_text` of the whole reply at every cut
   (`tests/test_write_claim_guard.py`: every single cut, char-by-char, word-by-word, and a seeded random property test).
   The cost: a sentence's first words reach a text-chat listener up to ~12 words later (about 0.35 s at the brain's decode
   rate); the voice path's first speakable unit is not delayed at all (it waits for a sentence end or ~60 characters anyway -
-  simulated against `voice_tts._extract_first_unit`). Limit: a claim verb 13+ words into a unit with no comma / dash / full
-  stop before it is not seen - in either mode. Tool sentinels pass through untouched.
+  simulated against `voice_tts._extract_first_unit`). Limit: a claim verb 13+ words into a unit whose first 12 words
+  hold no claim word at all is not seen - in either mode. Tool sentinels pass through untouched.
 * **Turn binding**: `write_receipts.begin()` mints a turn id bound to the calling context (`contextvars`); `record` stamps each
   receipt with the turn of the context it runs in; a verdict counts only its own turn's receipts and unstamped ones. A panel
   turn and a chat turn overlapping for one user therefore cannot vouch for each other's in-process write. A brain TOOL write
@@ -237,6 +237,131 @@ answered from its history ("still running for 12 minutes" - invented). Ledgered 
 * `push.PushBroadcaster.panel_live(panel_id, max_ack_age_s=None)` / `note_panel_ack(panel_id)`: a subscriber on the panel's
   own channel, and a fresh ack when acks are tracked - the hook the panel-liveness work feeds.
 
+## Written, not queued; removed, not said (2026-12-27, #3170)
+
+Three false replies passed the guard: "I've made a note that X, not Y" (a "not" anywhere in the clause cancelled the claim), any
+"I've made a note" on a turn whose capture was only queued, and "I've removed everything I had noted about <name>" with nothing
+removed.
+
+* **Negation is judged by position** (`_blocked_at`). A blocker BEFORE the claim verb cancels the claim ("I haven't made a note", "I
+  did not save that, not yet"), and so does a negative as the verb's own object ("I've added nothing": `negated_objects`). A negation
+  AFTER the verb describes what was written and cancels nothing ("..., not Y", "... can't eat nuts"); every blocker inside the
+  note's own words is content too ("a note THAT you want tea": `content_openers`). A hedge or condition after the verb still cancels.
+  A participle with no subject passes over a standalone contrast only ("Added milk to your list, not bread", not "Saved notes can't be shared").
+* **What a note says is no store it was written to** (`_own_words`). "I've made a note that you can't attend the meeting" needs a note
+  receipt, not a calendar one, whatever the mood of the content. The content begins where `_content_from` says, the one boundary that
+  negation and deferral use too: a "that" / "saying" / "to say" with a clause behind it, after the note noun or straight after a verb
+  of keeping in mind ("noted that ..."). A new claim behind it still counts ("... and deleted the reminder", "... and a reminder for five"). A determined
+  thing is one behind ANY word of `_Lang.singling` ("your", "the last", "two"): the one set; a reader with a word list of its own fails
+  `test_no_reader_has_a_determiner_list_of_its_own`. A store named
+  with a determiner, wherever it stands in the content, is where the note was put ("a note that the dentist is at three TO YOUR CALENDAR
+  for reference" needs both; `_own_places`), unless it starts exactly where the object of the note's own verb ends ("that Sam put the
+  bins OUT to your calendar" needs both; `_takes_place`: "that Sam added milk to the list", "that milk is on the list"; the verbs are
+  the row `placing_verbs`). Strict on purpose: "... to the calendar you wanted" asks for the calendar too.
+* **A store the statement denies is not written to** (`_denied_places`). "I've added milk to your list, NOT YOUR CALENDAR" needs the list
+  receipt only. The denials are the rows `negations` and `joined_denials`; one ends with its own store, so "not to your list BUT TO YOUR
+  DIARY" needs the diary's.
+* **Which further things a removal names is decided at ONE place** (`_removal_kinds`), and the default is NONE: one object, one receipt kind, as
+  before this guard read objects. A further thing counts when its words name a store ("... and YOUR ALARM": every store noun always counted),
+  or when it is a fresh noun phrase (`_fresh`) joined by "and" / "along with" / "as well as" straight to a list in which nothing is described
+  (`_plain`): "the reminder AND THE MILK". It does not count behind a description ("the note THAT CONTAINS / CONTAINING / CALLED / ABOUT ...
+  and the milk"), as the object of another verb ("and LEFT the rest alone"), when it points back ("and ITS copy", "the rest OF IT"), or when the
+  word behind its noun may be a verb (`_stops`: "and the morning LOOKS free"). So "the reminder for five and the milk" passes on the reminder's
+  receipt alone, as on main: an unproved second thing is let through rather than a true reply replaced.
+  `tests/test_removal_replies_as_on_main.py` holds the guard to this: a removal reply main keeps is kept, whole and streamed, unless it is on
+  the short `INTENDED` list with its reason. Extend that list only for a real truth gap.
+* **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
+  that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
+  can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not
+  counted as a failure (no `WRITE_CLAIM_BLOCKED`, no `claim_correction` note); its decision line says `action=pending`.
+* **A removal claim needs a `forget` receipt** (`memory_forgotten.add`, `memory_retire`). What was removed is
+  read by ONE classifier, `_removal_kinds`, which every removal path calls (completed, passive, in progress, promise, after a forget
+  order, joined to another verb). It splits the object on "and" / commas and reads each conjunct by its OWN head noun, in this order
+  (`_conjunct_kind`): a store's noun -> that store only ("the reminder about the ferns from my notes" -> `reminder_removed`); a piece
+  of text or of talk (`own_things`) or a matter settled ("cleared that up") -> no store claim, on a forget order too; the container it
+  came out of ("... on your calendar" -> that store, "... from the draft" -> none); "song" / "scene" standing alone -> that kind; then
+  Zoe's memory. A quantifier or noun of knowing tied to a topic, or a clause of knowing ("all the information about <name>", "all I
+  know", "what I was told"), is a `forget` on any turn. A bare thing ("the milk", "<name>") or a pronoun claims nothing in ordinary
+  talk ("I've wiped the table") and is `removed` on a forget order. Every further
+  thing (the point above) needs its own receipt. Beside a store claim a bare thing is a list item,
+  so the other's receipt cannot vouch for it (a name beside a forget is part of the forget). The forget order is the only thing the
+  classifier takes from the person's words; the container is read from the reply. No verb skips a conjunct. "Forgotten" names the
+  store (`forget`) only of its own first object and of a part that names none, so "I've forgotten everything about <name> and the milk" needs the
+  forget receipt alone. Where no part is marked as memory ("I've forgotten
+  that and the milk") the bare part is memory on a forget order and a list item without one. Another verb ("and deleted", "and also
+  deleted", "and I've deleted") is another statement, see the next point; the kinds one statement removes stand beside the other's
+  bare things. "I've forgotten the details
+  about <name>" with no order is Zoe failing to recall. A
+  forget can remove rows and leave no receipt (the ledger unconfigured or its write failed), so the replacement line says only that
+  Zoe cannot confirm one, never that nothing was forgotten. About an earlier
+  turn with no receipt left (30 min) the line is `honest_recap`: Zoe cannot tell.
+* **A store named behind a removed thing is found whatever word joins it** (`_unaccounted`): "the reminder ALONG WITH / ALONGSIDE / ON TOP OF your
+  alarm" needs both receipts, and no joiner has to be listed. What the first thing is about, for, or to do is its own ("the reminder FOR THE
+  MEETING"; `attaching`, `object_ends`). A second claim verb is one more act ("along with DELETING ...", `_another_act`). "Without ..." /
+  "except ..." (`exceptions`) name what was NOT removed.
+* **A cut ends no claim, and where a thing stands cannot change its kind.** Where a long sentence is cut into units, or an aside stands
+  between ("..., as you asked, and ..."), the claim verb goes on with what follows (`carry_over`, `_goes_on`): the verb is put in front of
+  it and the same reader (`_removal_kinds`) reads "I've deleted <thing>", so a thing that counts has exactly the kind and the receipt it has in
+  that short sentence. There is no second reading by position; a property test holds this for every thing in the test files. Only
+  a statement of its own ends the claim (`_own_statement`): a subject in front ("and I've added ...", "and you're all set") or a predicate
+  ("and the meeting is still there"). A pronoun, relative clause or hedge INSIDE the thing ("everything I know about <name>", "the note
+  you made", "the alarm you no longer need") is part of it. The thing must open with a noun phrase and end with it
+  (`_stops`): ", the meeting stays" and ", and the alarm still rings" are statements. The kinds the units before removed go along (`_Mood.kinds`), so a bare "..., and the milk" is
+  judged as beside them. A unit that goes on from a claim is held and read whole however late its words come (`_may_claim`).
+* **One receipt per claim.** "I've added it" names no kind; it stays a claim of its own beside others and they are COUNTED
+  (`Claim.unnamed`), also over a cut (`_Mood.unnamed`, `said`). `_own_receipts` gives each named kind a receipt first, one of its own while there are
+  enough, and wants one more real write for each unnamed claim; a queued capture or a device switch is none. "Saved it" (a verb and
+  a pronoun, nothing more) claims nothing alone, but beside an unnamed claim it is one more. "Got that noted" (`_ACKNOWLEDGED`) speaks
+  of the write just named. The same KIND claimed twice in a sentence still needs one receipt, as before.
+* **What somebody else is quoted as saying is not Zoe's statement**, for every kind and mood. One rule, before a word is read (`own_words`,
+  `_quotations`): a quotation with a subject and a claim word of its own, with who said it beside it (lexicon `quoting`: "The message SAYS",
+  "..." is what Robin WROTE) reads as "that". A thing in quotes ('added "milk" to your list'), quotes around Zoe's own words and "I said" /
+  "my sign says" change nothing. A saying verb with no speaker of its own keeps the one the sentence had (`_reports`, `before`): "I've added X
+  AND SAID / TOLD YOU / WROTE '...'" is Zoe speaking, and what she says she said opens a statement of its own (`_breaks`). A lead-in ("on the card", "at five") never hides
+  who is named behind it ("On the card IT says"), and "And" alone is nobody. A quotation that never closes is none: `guard_stream` holds what could claim in it until it closes or the turn ends.
+* **A statement split off keeps what stood before its subject**: a condition is read from the unit's own text (`_note_offered`).
+* **A denied second act is no claim.** A predicate that is given the subject in front keeps its denial (`_denied`): a word of `negations`, or a
+  phrase of `joined_denials` ("without deleting ...", "rather than ...", "but no longer ..."), with only adverbs up to the verb, so "I've added X,
+  not deleted Y" needs X's receipt alone. The denial also covers that verb's further objects over a cut (`_Mood.denied`), never the
+  next verb. "Not only" / "not just" (`affirming_negations`) and "not without" deny nothing.
+* **Whether a forget was ordered is not decided here.** `_is_forget_request` asks the forget route (`turn_forget.claimed` ->
+  `forget_route.decide`) or `turn_forget.is_forget_turn`, and holds no words of its own. What the route does not claim ("forget the
+  milk", "forget about <name>", "wipe everything about <name>") is no order here either: a bare "I've removed it" is then ordinary talk,
+  while a removal that names what Zoe knew is judged on every turn.
+* **One splitter, one reader.** A unit is split ONCE into statements (`_parts`) and each is judged by the same reader (`_read_part`),
+  completed or promised, for every kind. Behind "and" / "plus" / "&" / a comma, words open a statement when they have a subject or
+  a predicate of their own (`_opens`); without a subject they go on with the one in front ("I've added X and also deleted Y" is read as "I've
+  added X", "I've also deleted Y"); without a verb they are more of the verb in front ("and the eggs"). The subject also goes on
+  behind ";", a dash, "but", "then", "while" (`carrying_joiners`), behind an aside ("..., as you asked, and ..."), and over the cut a
+  long sentence is judged in (`carry_over`); never over a full stop. What does not go on: somebody else's act ("and you deleted",
+  "and Robin deleted"), what the person is told to do ("I'll remind you to buy X and delete Y", unless a forget was ordered), and a
+  promise the person has to act for first ("tell me the day and I'll add it": `request_verbs`). "Added milk", naming no store, takes
+  the one of its neighbour: any store from one that claims nothing ("I've opened your list and added milk"), only the list from one that does.
+  `tests/test_write_claim_joined_statements.py` holds the cross product of claim kinds and joins.
+* **A joined predicate that says it was not done is read with the words that say so.** A denied passive is a statement of its own
+  (`_passive_denied`: "and the reminder was not / wasn't / will never be deleted"), and so is a wish, a try or a plan (`_only_meant`: the
+  `blockers` that are no denial, or an infinitive behind a present verb: "and want to / plan to set a timer"). Neither adds a claim nor cancels the
+  one in front. "Managed to set" and "went on to set" say it was done. Tests take every entry of these lists, so a new word is covered by itself.
+* **One evidence table** (`write_receipts.BACKED_BY`): claim kind -> the receipt kinds that back it, read by every lookup. Each kind
+  stands on itself; calendar / reminder and note / memory are one act under two names. "I've removed everything I had noted about
+  <name>" stands on a `forget` only. A removal that names no target after a forget order ("forget what I said about the milk" -> "I've removed it") is
+  the kind `removed`: any removal or forget backs it, a write never does.
+* **A deferral that closes the claim's clause makes it a promise** (`_deferred`, `claim_deferrals`): "I've made a note of that, not
+  yet" / "... later" / "... when I can" is held to the end of the turn and a queued capture backs it. A time inside what the note
+  says ("that you'll call later", "to call her later") or that the thing is for ("for later") defers nothing.
+* **Paths.** Every brain turn passes `brain_streaming` / `brain_oneshot`; `expert_dispatch._run_expert` (the recall expert) calls the core
+  lane itself and guards its own answer. `tests/test_write_claim_truth_gaps.py` drives them and pins who may call a raw lane.
+* **What the brain can really remove:** a list item (`list_removed`) and a memory or note (`forget`); it can also switch a device off
+  (`device`). It has no tool to delete a calendar event, reminder, timer, alarm, routine or step, queue, playlist, scene, contact or journal
+  entry, so such a claim is always replaced (`routine_removed`, `music_removed`, `scene_removed` have no writer); the code
+  that does those answers in its own words, which this guard does not read, and records no receipt. A new brain tool that removes
+  something MUST record its `*_removed` receipt.
+* **Not covered.** A pronoun with no forget order ("I've removed it") is spoken; so is "I've removed the second step"
+  with no routine named. A passive with a long subject (10 words or more: "The reminder about
+  the ferns and the lawn and the shed has been deleted") is not read at all, as before. By rule, "the reminder about the ferns and the milk"
+  is one reminder, so a list removal meant by "the milk" is not checked there. False ABSENCE ("I don't have any notes about <name>") needs a store read on the reply path. "I've noted that ..." stays
+  an acknowledgement, not a claim. A contrast inside a passive SUBJECT ("The milk, not the bread, has been added") still cancels.
+
 ## Open (see `open-problems.md`, "False write claims")
 
 The brain still sometimes skips an offered write tool - the guard makes that visible and honest, it does not make the model
@@ -282,7 +407,7 @@ The first self-introduction ("Will you remember me?", a family intro) was answer
 landed ~70 s later: the brain's "I'll remember that" had no `memory` receipt because the save is the POST-turn capture (regex
 extractor, turn digest, person extractors), which runs after the reply. `write_claim_guard.note_pending_capture(user_id, text)` is
 called where the turn begins (`brain_dispatch._claim_guarded` / `_claim_guarded_text`) and records a `memory` receipt with source
-`pending_capture`, so a memory or note claim on a turn the capture will read is honest. Nothing is recorded for a guest or
+`pending_capture`, so a memory or note PROMISE on a turn the capture will read is honest (a completed claim is not: see "Written, not queued"). Nothing is recorded for a guest or
 unrecognised voice (no durable memory pass runs), an off-the-record turn, a forget turn (it gets the forget line), a recap question
 ("did you save ...", which asks about earlier writes) or words shorter than the digest reads (4). It never vouches for a list,
 calendar, reminder or forget claim. If the capture then fails it is counted and logged (`memory pass ... FAILED`), as before.

@@ -35,7 +35,7 @@ import write_receipts as wr
 import zoe_flue_client as zfc
 
 HONEST = "I didn't manage to add that; want me to try again?"
-FORGET_HONEST = "I haven't forgotten anything yet. Tell me what to forget, like \"forget what I said about the holiday\", and I'll do it."
+FORGET_HONEST = "I can't confirm that anything was forgotten. Tell me what to forget and I'll do it."
 UID = "test-member-poison"
 SID = "test-session-poison"
 

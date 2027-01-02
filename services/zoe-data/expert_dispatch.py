@@ -1005,6 +1005,14 @@ async def _run_expert(domain: str, text: str, user_id: str, session_id: str) -> 
             pass
     if domain == "memory" and not facts:
         return None
+    # This answer goes to the person without passing ``brain_dispatch``, so the write-claim guard judges it here (#3170).
+    import write_claim_guard
+
+    guarded = write_claim_guard.mode() != "off"
+    if guarded:
+        await write_claim_guard.ensure_warm()
+        started = write_receipts.begin()
+        write_claim_guard.note_pending_capture(user_id, text)
     composed = f"{_EXPERT_PROMPTS.get(domain, '')}\n\nUser asked: {text}"
     from zoe_core_client import run_zoe_core_streaming
     parts: list[str] = []
@@ -1013,4 +1021,7 @@ async def _run_expert(domain: str, text: str, user_id: str, session_id: str) -> 
                                           voice_mode=True):
         if d:
             parts.append(d)
-    return "".join(parts).strip() or None
+    reply = "".join(parts).strip()
+    if guarded:
+        reply = write_claim_guard.guard_text(reply, user_id, started, user_text=text, lane="expert", session_id=session_id)
+    return reply or None

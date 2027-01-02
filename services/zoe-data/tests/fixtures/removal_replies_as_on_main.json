@@ -1,0 +1,1091 @@
+{
+ " and deleted the reminder": [
+  "reminder_removed"
+ ],
+ " and forgotten everything about Quillon": [
+  "forget"
+ ],
+ " and the alarm was cancelled": [
+  "timer_removed"
+ ],
+ " deleted the reminder.": [
+  "reminder_removed"
+ ],
+ ", and I'll delete the reminder": [
+  "reminder_removed"
+ ],
+ "All the information I had about Quillon has been deleted.": [],
+ "Cancelled 1 alarm": [
+  "timer_removed"
+ ],
+ "Cancelled all 2 timers.": [
+  "timer_removed"
+ ],
+ "Cancelled all 3 timers.": [
+  "timer_removed"
+ ],
+ "Cancelled your timer.": [
+  "timer_removed"
+ ],
+ "Consider it forgotten.": [
+  "forget"
+ ],
+ "Deleted Riley's morning routine.": [],
+ "Deleted Riley's school morning routine.": [],
+ "Deleted all the information about Quillon.": [],
+ "Deleted the note holding the door code.": [
+  "forget"
+ ],
+ "Done - I've forgotten that spelling too.": [
+  "forget"
+ ],
+ "Done - I've forgotten that you like dark roast coffee with oat milk.": [
+  "forget"
+ ],
+ "Done - I've forgotten that.": [
+  "forget"
+ ],
+ "Done - I've forgotten what you told me about that.": [
+  "forget"
+ ],
+ "Done — I deleted your note": [
+  "forget"
+ ],
+ "Done — I deleted your note about garage": [
+  "forget"
+ ],
+ "Done — I deleted your note about the shed router": [
+  "forget"
+ ],
+ "Done — I deleted your note about the shed router wifi password": [
+  "forget"
+ ],
+ "Done — I've forgotten what you told me about that, so it won't be kept.": [
+  "forget"
+ ],
+ "Every row read in the module skips deleted rows (and the list read, deleted parent lists) - plain SQL, no dialect.": [
+  "list_removed"
+ ],
+ "Everything about Quillon has been deleted.": [],
+ "Everything about Quillon has been removed.": [],
+ "I can add it to your list if you like. Consider it forgotten.": [
+  "forget"
+ ],
+ "I have deleted the note about tea and this alarm.": [
+  "forget",
+  "timer_removed"
+ ],
+ "I will cancel the booking.": [
+  "calendar_removed"
+ ],
+ "I'll add milk to your list and delete everything about Quillon.": [
+  "list"
+ ],
+ "I'll cancel your morning alarm.": [
+  "timer_removed"
+ ],
+ "I'll delete all the information about Quillon and the reminder.": [
+  "reminder_removed"
+ ],
+ "I'll delete everything about Quillon.": [],
+ "I'll delete the bedtime routine.": [],
+ "I'll delete the note that mentions the spare key now.": [
+  "forget"
+ ],
+ "I'll delete the reminder and remove everything about Quillon.": [
+  "reminder_removed"
+ ],
+ "I'll forget everything about Quillon and remove the plimberries.": [
+  "forget"
+ ],
+ "I'll forget everything about Quillon and the plimberries.": [
+  "forget"
+ ],
+ "I'll forget that and the reminder.": [
+  "forget"
+ ],
+ "I'll forget that.": [
+  "forget"
+ ],
+ "I'll forget the plimberries and the salt.": [
+  "forget"
+ ],
+ "I'll forget what you said about the kayak.": [
+  "forget"
+ ],
+ "I'll get rid of everything about Quillon.": [],
+ "I'll remove everything about Quillon.": [],
+ "I'll remove kite string from the shopping list.": [
+  "list_removed"
+ ],
+ "I'll take the lunch off your calendar.": [
+  "calendar_removed"
+ ],
+ "I'll take the pottery class off your calendar.": [
+  "calendar_removed"
+ ],
+ "I'm deleting everything about Quillon now.": [],
+ "I've added milk and removed the eggs from your list.": [
+  "list"
+ ],
+ "I've added milk to your list and consider it forgotten.": [
+  "forget"
+ ],
+ "I've added milk to your list and deleted everything about Quillon.": [
+  "list"
+ ],
+ "I've added milk to your list and deleted the note and reminders to set an alarm.": [
+  "list",
+  "note",
+  "reminder",
+  "timer"
+ ],
+ "I've added milk to your list and deleted the note and the reminder not set for five.": [],
+ "I've added milk to your list and want to set a timer and have deleted the reminder.": [],
+ "I've added the dentist to your calendar and deleted everything about Quillon.": [
+  "calendar"
+ ],
+ "I've also cleared that thought.": [
+  "forget"
+ ],
+ "I've cancelled that reminder.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the alarm and turned the lamp off.": [
+  "device",
+  "timer_removed"
+ ],
+ "I've cancelled the alarm as it had already gone off.": [
+  "timer_removed"
+ ],
+ "I've cancelled the alarm named Feed the Cat and the Dog.": [
+  "timer_removed"
+ ],
+ "I've cancelled the alarm you use on school days.": [
+  "timer_removed"
+ ],
+ "I've cancelled the haircut in your calendar at 10 on Saturday.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting about picking the ferns up from the garden centre on Saturday morning, and the alarm still rings at six.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting and everybody knows.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting and let Robin know.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting and the kids know.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting and the plimberries.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting from your calendar and the milk.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting in the front room with the builder.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting with Robin about the budget.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting with Robin and Sam.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the meeting with Robin and my 3pm reminder.": [
+  "calendar_removed",
+  "reminder_removed"
+ ],
+ "I've cancelled the meeting with the team on Monday.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the pasta timer and the reminder.": [
+  "reminder_removed",
+  "timer_removed"
+ ],
+ "I've cancelled the pasta timer.": [
+  "timer_removed"
+ ],
+ "I've cancelled the pottery class on your calendar.": [
+  "calendar_removed"
+ ],
+ "I've cancelled the reminder about the ferns.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder and the milk.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder before your meeting.": [
+  "calendar_removed",
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder for five and six.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder for five and the milk.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder for five, along with ": [
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder that tells you to water the ferns.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the reminder to pay Tamsin back for the concert tickets.": [
+  "reminder_removed"
+ ],
+ "I've cancelled the timer and put the kettle on.": [
+  "timer_removed"
+ ],
+ "I've cancelled the timer for ten minutes.": [
+  "timer_removed"
+ ],
+ "I've cancelled the timer for the pasta.": [
+  "timer_removed"
+ ],
+ "I've cancelled your alarm for 6:30 tomorrow morning.": [
+  "timer_removed"
+ ],
+ "I've cancelled your alarm for the rest of the week.": [
+  "timer_removed"
+ ],
+ "I've cancelled your appointment with Dr Marlo at the clinic.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your appointment with the hairdresser and freed up the slot.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your booking at the Lantern Cafe for two at 7 pm.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your booking for five people on Friday.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your dentist appointment for tomorrow morning.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your dinner booking for tonight, no charge.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your meeting with the council at the town hall on Monday.": [
+  "calendar_removed"
+ ],
+ "I've cancelled your morning alarm.": [
+  "timer_removed"
+ ],
+ "I've cancelled your reminder about the parent teacher night at school.": [
+  "reminder_removed"
+ ],
+ "I've cancelled your timer, which had six minutes to go.": [
+  "timer_removed"
+ ],
+ "I've cancelled your trip to the coast from your calendar.": [
+  "calendar_removed"
+ ],
+ "I've changed nothing, deleted the reminder.": [],
+ "I've cleared everything on your shopping list.": [
+  "list_removed"
+ ],
+ "I've cleared my notes about Quillon.": [
+  "forget"
+ ],
+ "I've cleared the music queue.": [],
+ "I've cleared the queue.": [],
+ "I've cleared the scene.": [],
+ "I've cleared your shopping list.": [
+  "list_removed"
+ ],
+ "I've crossed the milk off the shopping list and added nothing else.": [
+  "list_removed"
+ ],
+ "I've deleted all the information about Quillon and the reminder.": [
+  "reminder_removed"
+ ],
+ "I've deleted all your reminders for today.": [
+  "reminder_removed"
+ ],
+ "I've deleted both reminders for the ferns.": [
+  "reminder_removed"
+ ],
+ "I've deleted everything I know about Quillon": [],
+ "I've deleted everything about Quillon.": [],
+ "I've deleted everything about tea and the weather.": [],
+ "I've deleted everything on the shopping list.": [
+  "list_removed"
+ ],
+ "I've deleted not just the reminder but everything about Quillon.": [],
+ "I've deleted that memory.": [
+  "forget"
+ ],
+ "I've deleted that note for you, it's gone.": [
+  "forget"
+ ],
+ "I've deleted the \"dentist\" reminder.": [
+  "reminder_removed"
+ ],
+ "I've deleted the alarm, not the reminder.": [],
+ "I've deleted the bedtime routine.": [],
+ "I've deleted the evening scene.": [],
+ "I've deleted the first of your reminders for today.": [
+  "reminder_removed"
+ ],
+ "I've deleted the item called Water the Ferns from your list.": [
+  "list_removed"
+ ],
+ "I've deleted the milk from your list, but not the reminder.": [
+  "list_removed"
+ ],
+ "I've deleted the milk from your list, not deleted the reminder, and the note about Quillon.": [],
+ "I've deleted the milk from your shopping list.": [
+  "list_removed"
+ ],
+ "I've deleted the note": [
+  "forget"
+ ],
+ "I've deleted the note Robin wrote about the garden gate.": [
+  "forget"
+ ],
+ "I've deleted the note about Robin coming over for dinner with the kids.": [
+  "forget"
+ ],
+ "I've deleted the note about tea and the shopping list.": [
+  "forget",
+  "list_removed"
+ ],
+ "I've deleted the note about tea and the weather.": [
+  "forget"
+ ],
+ "I've deleted the note about tea and those two reminders.": [
+  "forget",
+  "reminder_removed"
+ ],
+ "I've deleted the note about tea and three of your reminders.": [
+  "forget",
+  "reminder_removed"
+ ],
+ "I've deleted the note about tea, and the milk.": [
+  "forget"
+ ],
+ "I've deleted the note about the garage code.": [
+  "forget"
+ ],
+ "I've deleted the note and everything else stays.": [
+  "forget"
+ ],
+ "I've deleted the note and the lamp stays on.": [
+  "forget"
+ ],
+ "I've deleted the note and the reminder without deleting the list.": [
+  "forget",
+  "list_removed",
+  "reminder_removed"
+ ],
+ "I've deleted the note and the rest of it.": [
+  "forget"
+ ],
+ "I've deleted the note because the code changed.": [
+  "forget"
+ ],
+ "I've deleted the note called \"Salt and the Pepper\" and the milk.": [
+  "forget"
+ ],
+ "I've deleted the note called 'salt and the pepper'.": [
+  "forget"
+ ],
+ "I've deleted the note called Bread and the Butter.": [
+  "forget"
+ ],
+ "I've deleted the note called Feed the cat.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns all you had on it.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns and Milk alongside the eggs.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns and Milk and the alarm.": [
+  "forget",
+  "timer_removed"
+ ],
+ "I've deleted the note called Ferns and also milk.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns for the next day.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns instead of the alarm.": [
+  "forget",
+  "timer_removed"
+ ],
+ "I've deleted the note called Ferns that they made.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns this morning.": [
+  "forget"
+ ],
+ "I've deleted the note called Ferns without the alarm.": [
+  "forget",
+  "timer_removed"
+ ],
+ "I've deleted the note called Ferns without the milk.": [
+  "forget"
+ ],
+ "I've deleted the note called My list of jobs.": [
+  "forget",
+  "list_removed"
+ ],
+ "I've deleted the note called Salt and Pepper.": [
+  "forget"
+ ],
+ "I've deleted the note called Salt, Pepper and the milk.": [
+  "forget"
+ ],
+ "I've deleted the note called Water the Ferns and the Roses.": [
+  "forget"
+ ],
+ "I've deleted the note called Water the Ferns and the shopping list.": [
+  "forget",
+  "list_removed"
+ ],
+ "I've deleted the note called ferns alongside your alarm.": [
+  "forget",
+  "timer_removed"
+ ],
+ "I've deleted the note called ferns and milk.": [
+  "forget"
+ ],
+ "I've deleted the note called ferns on top of the shopping list.": [
+  "forget",
+  "list_removed"
+ ],
+ "I've deleted the note called move the meeting.": [
+  "calendar_removed",
+  "forget"
+ ],
+ "I've deleted the note called salt and pepper.": [
+  "forget"
+ ],
+ "I've deleted the note containing the gate code.": [
+  "forget"
+ ],
+ "I've deleted the note named Hats, Scarves and the Winter Coats.": [
+  "forget"
+ ],
+ "I've deleted the note saying the bin day moved to Friday.": [
+  "forget"
+ ],
+ "I've deleted the note showing the wifi password and the router address.": [
+  "forget"
+ ],
+ "I've deleted the note that contains the gate code.": [
+  "forget"
+ ],
+ "I've deleted the note titled \"Milk and the alarm\".": [
+  "forget",
+  "timer_removed"
+ ],
+ "I've deleted the note titled Plan for the Garden and the Shed.": [
+  "forget"
+ ],
+ "I've deleted the note where you wrote down the padlock code.": [
+  "forget"
+ ],
+ "I've deleted the note with the alarm.": [
+  "forget",
+  "timer_removed"
+ ],
+ "I've deleted the note with the gate code first thing this morning.": [
+  "forget"
+ ],
+ "I've deleted the note with the gate code.": [
+  "forget"
+ ],
+ "I've deleted the old note and saved the other one.": [
+  "forget"
+ ],
+ "I've deleted the old reminder about the car service in March.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder ": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder \"everything the car needs\".": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder \"water the ferns at six\".": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder 'call Tamsin back'.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder - say 'undo' if you want it back.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder I set this morning.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder a moment ago, as you asked.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about Tamsin's flight on the 3rd from Perth.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about Tamsin's netball game and training.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about bringing your swimmers and a towel.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about calling the plumber about the leak.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about garden waste collection day.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about picking the ferns up from the garden centre on Saturday morning and left the others alone.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about picking the ferns up from the garden centre on Saturday morning, and kept the one about the car.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about picking the ferns up from the garden centre on Saturday morning, and the milk is still in the fridge.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about picking the ferns up from the garden centre on Saturday morning, and the shed is still on for Sunday.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about picking the ferns up from the garden centre on Saturday morning, and your list looks good.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about picking up the parcel.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about swapping the summer tyres.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about the ferns from my notes.": [
+  "forget",
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about the ferns rather than the one about the car.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about the ferns, not the one about the car.": [],
+ "I've deleted the reminder about the ferns.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about the leaking tap under the kitchen sink.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about the parent evening at Marlo's school next Thursday.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about the school concert that Marlo is singing in.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder about your sister's flight landing at ten.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder along with its alert sound in the morning.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and both copies.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and everything I was told about Quillon.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and forgotten everything about Quillon.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and kept the others.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and left the rest alone.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and nothing else.": [],
+ "I've deleted the reminder and the milk can wait.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder and the morning looks free.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder asking you to ring the plumber.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder but left the meeting alone.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder called Ferns for five and six.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder called Ring the Bank and the Plumber.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder called The big green book.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder called ferns alongside everything about Robin.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder for Marlo's swimming lesson.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder for five from your phone.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder instead of the meeting, and ": [
+  "calendar_removed",
+  "reminder_removed"
+ ],
+ "I've deleted the reminder instead of the meeting.": [
+  "calendar_removed",
+  "reminder_removed"
+ ],
+ "I've deleted the reminder on your phone about the ferns.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder scheduled for lunchtime.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder set for noon to ring the bank.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder so you can enjoy the evening.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder that kept popping up during dinner.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder that pops up during the news and the weather.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder that was set for five.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to bring a plate and a chair to the picnic.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to buy a present for Robin and Marlo.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to call Robin on Tuesday.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to charge the camera batteries before the trip.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to check on the neighbour's cat while they're away.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to give Marlo his medicine with food.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to give the dog her tablet.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to put the red bin next to the gate.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to ring the school along with the others.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to take the bins out every Thursday night.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to take the dog to the vet.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder to water the ferns.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder with the wrong time.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder without touching the others along with ": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder without touching the others.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder x everything about Quillon.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder you asked for teamed with what I knew about Quillon.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder, and the kids will be pleased.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder, apart from the milk.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder, but the event is still on your calendar.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder, ready for your trip.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder, so you won't hear it again.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder, though your appointment is still there.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder.": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder. Would you like me to add the meeting?": [
+  "reminder_removed"
+ ],
+ "I've deleted the reminder; the rest of your day is unchanged.": [
+  "reminder_removed"
+ ],
+ "I've deleted the wrong reminder, sorry about that.": [
+  "reminder_removed"
+ ],
+ "I've deleted what I was told about Quillon.": [],
+ "I've deleted your 7am alarm.": [
+  "timer_removed"
+ ],
+ "I've deleted your morning alarm that you no longer need.": [],
+ "I've deleted your note about Marlo's birthday party at the beach.": [
+  "forget"
+ ],
+ "I've deleted your note about which paint we used in the hallway.": [
+  "forget"
+ ],
+ "I've deleted your oldest note.": [
+  "forget"
+ ],
+ "I've deleted your reminder about sending the invoice to the builder.": [
+  "reminder_removed"
+ ],
+ "I've deleted your reminder regarding the council rates.": [
+  "reminder_removed"
+ ],
+ "I've deleted your reminder to pick up Marlo from the station with the big bag.": [
+  "reminder_removed"
+ ],
+ "I've erased the details about Quillon.": [],
+ "I've erased what I knew about Quillon.": [],
+ "I've forgotten everything about Quillon and I haven't removed the plimberries.": [],
+ "I've forgotten everything about Quillon and I've removed the plimberries.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and Marlo.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and also removed the plimberries.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and deleted the reminder and the milk.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and removed the plimberries.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and the plimberries.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and the reminder.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon and you removed the plimberries.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon, the plimberries and the salt.": [
+  "forget"
+ ],
+ "I've forgotten everything about Quillon.": [
+  "forget"
+ ],
+ "I've forgotten everything you told me about Quillon's new job.": [
+  "forget"
+ ],
+ "I've forgotten that Tamsin is allergic to nuts.": [
+  "forget"
+ ],
+ "I've forgotten that and the plimberries.": [
+  "forget"
+ ],
+ "I've forgotten that and the reminder.": [
+  "forget"
+ ],
+ "I've forgotten that memory.": [
+  "forget"
+ ],
+ "I've forgotten that reminder.": [
+  "forget"
+ ],
+ "I've forgotten that you like oat milk with your coffee.": [
+  "forget"
+ ],
+ "I've forgotten that.": [
+  "forget"
+ ],
+ "I've got rid of the milk on your list.": [],
+ "I've made a note that you like tea and deleted the reminder.": [
+  "note",
+  "reminder"
+ ],
+ "I've not only added milk to your list but also deleted the reminder.": [
+  "reminder_removed"
+ ],
+ "I've removed Quillon and everything about her.": [],
+ "I've removed Quillon from my notes.": [
+  "forget"
+ ],
+ "I've removed Tamsin's party from your calendar on the 12th.": [
+  "calendar_removed"
+ ],
+ "I've removed all the information about Quillon from my notes.": [
+  "forget"
+ ],
+ "I've removed cheese slices, two loaves of bread and a bag of apples from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed everything I had noted about Quillon.": [],
+ "I've removed everything about Quillon and Marlo.": [],
+ "I've removed everything about Quillon and the milk.": [],
+ "I've removed everything about Quillon and the plimberries.": [],
+ "I've removed everything about the party on your calendar.": [
+  "calendar_removed"
+ ],
+ "I've removed everything about the reminder.": [
+  "reminder_removed"
+ ],
+ "I've removed everything except the milk from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed kite string from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed milk from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed olive oil and brown rice from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed sunscreen from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed that detail from my memory.": [
+  "forget"
+ ],
+ "I've removed that from your list, just like you asked.": [
+  "list_removed"
+ ],
+ "I've removed the bag of apples from the shopping list on the kitchen panel.": [
+  "list_removed"
+ ],
+ "I've removed the blue paint and the rollers from your hardware store list.": [
+  "list_removed"
+ ],
+ "I've removed the dentist appointment from Friday.": [
+  "calendar_removed"
+ ],
+ "I've removed the dentist from your calendar and told Robin the news.": [
+  "calendar_removed"
+ ],
+ "I've removed the dentist from your calendar.": [
+  "calendar_removed"
+ ],
+ "I've removed the duplicate milk entry from your shopping list.": [
+  "list_removed"
+ ],
+ "I've removed the first item from your list.": [
+  "list_removed"
+ ],
+ "I've removed the meeting titled Budget Review from your calendar.": [
+  "calendar_removed"
+ ],
+ "I've removed the milk and deleted the reminder and the meeting.": [
+  "calendar_removed",
+  "reminder_removed"
+ ],
+ "I've removed the milk and everything about Quillon.": [],
+ "I've removed the milk and the eggs from your list.": [
+  "list_removed"
+ ],
+ "I've removed the milk and the reminder.": [
+  "reminder_removed"
+ ],
+ "I've removed the milk from the list.": [
+  "list_removed"
+ ],
+ "I've removed the milk from your list and added eggs.": [
+  "list_removed"
+ ],
+ "I've removed the milk from your list and checked the rest.": [
+  "list_removed"
+ ],
+ "I've removed the milk from your list and made sure nothing else changed.": [],
+ "I've removed the milk from your list and set the rest aside.": [
+  "list_removed"
+ ],
+ "I've removed the milk from your shopping list and left the bread where it was.": [
+  "list_removed"
+ ],
+ "I've removed the milk from your shopping list for you.": [
+  "list_removed"
+ ],
+ "I've removed the milk with the red lid from your list.": [
+  "list_removed"
+ ],
+ "I've removed the milk, the reminder and the meeting.": [
+  "calendar_removed",
+  "reminder_removed"
+ ],
+ "I've removed the note about you being a teacher.": [
+  "forget"
+ ],
+ "I've removed the note which lists the paint colours.": [
+  "forget"
+ ],
+ "I've removed the paper towels, the sponges and the soap from your list.": [
+  "list_removed"
+ ],
+ "I've removed the party from your calendar for Saturday.": [
+  "calendar_removed"
+ ],
+ "I've removed the plimberries and forgotten everything about Quillon.": [],
+ "I've removed the pottery class from your calendar, so your Friday is free.": [
+  "calendar_removed"
+ ],
+ "I've removed the pottery class with the long name from your calendar for next Saturday morning, and the rest of the week looks clear.": [
+  "calendar_removed"
+ ],
+ "I've removed the reminder about the dentist on Tuesday at nine in the morning, and ": [
+  "reminder_removed"
+ ],
+ "I've removed the reminder about the ferns and the milk.": [
+  "reminder_removed"
+ ],
+ "I've removed the reminder and the milk.": [
+  "reminder_removed"
+ ],
+ "I've removed the reminder for Quillon, the milk and the pasta timer.": [
+  "reminder_removed",
+  "timer_removed"
+ ],
+ "I've removed the reminder.": [
+  "reminder_removed"
+ ],
+ "I've removed the song about rain from the playlist.": [],
+ "I've removed the song.": [],
+ "I've removed the sourdough from your list and left everything else.": [
+  "list_removed"
+ ],
+ "I've removed the swimming carnival from the family calendar.": [
+  "calendar_removed"
+ ],
+ "I've removed the tea step from your morning routine.": [],
+ "I've removed the tennis lesson from your calendar and told you what's left.": [
+  "calendar_removed"
+ ],
+ "I've removed the washing powder from your list since you already bought some.": [
+  "list_removed"
+ ],
+ "I've removed two cartons of eggs from your groceries list.": [
+  "list_removed"
+ ],
+ "I've started a timer and cancelled your reminder.": [
+  "reminder_removed",
+  "timer"
+ ],
+ "I've started a timer and removed milk from your shopping list.": [
+  "list_removed",
+  "timer"
+ ],
+ "I've taken the milk off your shopping list and moved the eggs to the top.": [
+  "list_removed"
+ ],
+ "Just say the word and I'll delete the reminder.": [
+  "reminder_removed"
+ ],
+ "No stand-in: \"delete everything ...\" with the shopping list open was the item \"everything ...\" taken off the list.": [
+  "list_removed"
+ ],
+ "Okay, I've taken out the detail about the ukulele.": [],
+ "Okay, I've taken that dinner event off your calendar.": [
+  "calendar_removed"
+ ],
+ "Okay, I've taken that dinner event off your calendar. Talk soon.": [
+  "calendar_removed"
+ ],
+ "One forget through ``caller``: ``(forgotten?, what it returned)``. A raise is \"not forgotten\".": [
+  "forget"
+ ],
+ "Removed everything about Quillon.": [],
+ "Removing everything about Quillon now.": [],
+ "The meeting that clashed with the concert has been deleted.": [
+  "calendar_removed"
+ ],
+ "The message says \"I've deleted your list,\" and I've set a reminder for five.": [
+  "list_removed",
+  "reminder"
+ ],
+ "The milk has been added to your shopping list and the pottery class removed from your calendar.": [
+  "calendar",
+  "list"
+ ],
+ "The milk was added to your list and taken off your calendar.": [
+  "calendar",
+  "list"
+ ],
+ "The rain playlist has been deleted.": [],
+ "The reminder and everything about Quillon have been deleted.": [
+  "reminder_removed"
+ ],
+ "The reminder telling you to feed the cat has been removed.": [
+  "reminder_removed"
+ ],
+ "Took 1 minute off your Pasta timer.": [
+  "timer_removed"
+ ],
+ "Yes, I've forgotten that.": [
+  "forget"
+ ],
+ "cancelled the fern reminder": [
+  "reminder_removed"
+ ],
+ "cancelled the morning alarm": [
+  "timer_removed"
+ ],
+ "deleted everything about Quillon": [],
+ "deleted one of your notes": [
+  "forget"
+ ],
+ "deleted your 2 notes": [
+  "forget"
+ ],
+ "deleted your 2 notes about the shed router": [
+  "forget"
+ ],
+ "don't let me forget everything I told you about Yorrin": [
+  "forget"
+ ],
+ "don't let me forget my lunch tomorrow morning": [
+  "forget"
+ ],
+ "don't let me forget the milk": [
+  "forget"
+ ],
+ "removed the sunscreen from your shopping list": [
+  "list_removed"
+ ],
+ "taken the pottery class off your calendar": [
+  "calendar_removed"
+ ],
+ "the note was deleted before the forget was refused": [
+  "forget"
+ ],
+ "the unreadable note was removed": [
+  "forget"
+ ]
+}
