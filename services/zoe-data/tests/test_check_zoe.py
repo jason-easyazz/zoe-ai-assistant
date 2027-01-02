@@ -214,6 +214,9 @@ def test_backup_age(monkeypatch, tmp_path):
     monkeypatch.setenv("ZOE_BACKUP_DIR", str(tmp_path))
     now = time.time()
     assert cz._backup_key(now) == "missing"
+    m = tmp_path / "mempalace" / "mempalace-20261101-023002.tar.gz"
+    m.parent.mkdir()
+    m.write_bytes(b"x")
     d = tmp_path / "postgres"
     d.mkdir()
     f = d / "zoe-20261101-023000.dump.gz"
@@ -231,6 +234,42 @@ def test_backup_age(monkeypatch, tmp_path):
     assert cz._backup_key(now) == "old"
     w = d / "zoe-weekly-2026-44.dump.gz"             # a weekly copy is not the nightly dump
     w.write_bytes(b"x")
+    assert cz._backup_key(now) == "old"
+
+
+def test_backup_needs_the_memory_store_archive_too(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_BACKUP_DIR", str(tmp_path))
+    now = time.time()
+    (tmp_path / "postgres").mkdir()
+    for db in cz.BACKUP_DATABASES:
+        (tmp_path / "postgres" / f"{db}-20261101-023000.dump.gz").write_bytes(b"x")
+    assert cz._backup_key(now) == "missing"          # fresh dumps, no memory-store folder
+    m = tmp_path / "mempalace"
+    m.mkdir()
+    (m / "mempalace-20261101-023000.tar.gz.partial").write_bytes(b"x")
+    assert cz._backup_key(now) == "missing"          # an unfinished archive is not a backup
+    a = m / "mempalace-20261031-023000.tar.gz"
+    a.write_bytes(b"x")
+    os.utime(a, (now - 40 * 3600, now - 40 * 3600))
+    assert cz._backup_key(now) == "old"              # fresh dumps, old archive
+    (m / "mempalace-20261101-023000.tar.gz").write_bytes(b"x")
+    assert cz._backup_key(now) == "ok"
+
+
+@pytest.mark.parametrize("stale", ["postgres/zoe", "postgres/multica", "mempalace/mempalace"])
+def test_one_failed_night_shows_by_morning(monkeypatch, tmp_path, stale):
+    """25 h is a healthy box just before tonight's run has finished; 27 h means a run was missed. Same limit for every part."""
+    monkeypatch.setenv("ZOE_BACKUP_DIR", str(tmp_path))
+    now = time.time()
+    files = {"postgres/zoe": ".dump.gz", "postgres/multica": ".dump.gz", "mempalace/mempalace": ".tar.gz"}
+    for name, ext in files.items():
+        p = tmp_path / f"{name}-20261101-023000{ext}"
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes(b"x")
+        files[name] = p
+    os.utime(files[stale], (now - 25 * 3600, now - 25 * 3600))
+    assert cz._backup_key(now) == "ok"
+    os.utime(files[stale], (now - 27 * 3600, now - 27 * 3600))
     assert cz._backup_key(now) == "old"
 
 

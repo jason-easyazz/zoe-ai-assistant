@@ -16,8 +16,8 @@ a check that times out or raises is reported as "I couldn't check this just now"
 
 Reused, not rebuilt: ``main._build_readiness_report`` (brain, speech recognition, speech output: the same report ``/readyz``
 serves, cached 3 s), ``self_model.probe`` (Home Assistant bridge and music server: a 0.4 s TCP connect, cached 20 s),
-``proactive.scheduler`` (the APScheduler that fires reminders). The backup folder is ``postgres-nightly-backup.sh``'s and the
-night reports are ``scripts/night/night_window.py``'s ``write_report`` output.
+``proactive.scheduler`` (the APScheduler that fires reminders). The backup folders are ``postgres-nightly-backup.sh``'s and
+``mempalace-nightly-backup.sh``'s, and the night reports are ``scripts/night/night_window.py``'s ``write_report`` output.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 ENV = "ZOE_CHECK_PAGE"
 CHECK_TIMEOUT_S = 2.5
-BACKUP_MAX_AGE_S = 36 * 3600.0          # the backup runs every night; a day and a half without one means a night was missed
+BACKUP_MAX_AGE_S = 26 * 3600.0          # nightly, so a healthy copy is never older than ~24 h plus the run; 26 h warns by ~04:30 after one failed run
 NIGHT_MAX_AGE_S = 48 * 3600.0           # the night window runs every night; two days without a report means it is not running
 BACKUP_DATABASES = ("zoe", "multica")   # postgres-nightly-backup.sh's default ZOE_POSTGRES_DATABASES; one dump per database per night
 DISK_MIN_FREE_FRACTION = 0.10
@@ -111,8 +111,8 @@ OUTCOMES: "dict[str, tuple[str, dict[str, Outcome]]]" = {
     }),
     "backup": (SECTIONS[2], {
         "ok": _ok("Zoe saved a backup in the last day."),
-        "old": _adult("Zoe hasn't saved a backup for more than a day. Ask the adult who looks after Zoe to check the backups."),
-        "missing": _adult("Zoe can't find any backup. Ask the adult who looks after Zoe to set up backups."),
+        "old": _adult("Zoe hasn't saved a full backup for more than a day. Ask the adult who looks after Zoe to check the backups."),
+        "missing": _adult("Zoe can't find a full backup. Ask the adult who looks after Zoe to set up backups."),
         UNCHECKED: _adult("I couldn't check the backups just now. Ask the adult who looks after Zoe to check them."),
     }),
     "night_jobs": (SECTIONS[2], {
@@ -225,33 +225,35 @@ async def check_disk(ctx: _Ctx) -> str:
     return await asyncio.to_thread(_disk_key)
 
 
-def backup_dir() -> Path:
+def backup_root() -> Path:
     from typed_env import flag
 
     root = str(flag("ZOE_BACKUP_DIR") or "").strip()
-    return (Path(root) if root else _home() / ".zoe-backups") / "postgres"
+    return Path(root) if root else _home() / ".zoe-backups"
+
+
+def _newest(folder: Path, name: str) -> float:
+    """mtime of the newest file in ``folder`` whose WHOLE name matches ``name``; 0.0 when there is none."""
+    newest = 0.0
+    for p in folder.iterdir() if folder.is_dir() else ():
+        if re.fullmatch(name, p.name):                     # not a weekly copy, a .partial or another database's dump
+            try:
+                newest = max(newest, p.stat().st_mtime)
+            except OSError:
+                continue
+    return newest
 
 
 def _backup_key(now: float) -> str:
     # Dumps are per database (<db>-<YYYYMMDD>-<HHMMSS>.dump.gz), so EVERY database needs its own recent dump: a failed later
-    # database must not read "saved" because an earlier one wrote a fresh file.
-    d = backup_dir()
-    worst = "ok"
-    for db in BACKUP_DATABASES:
-        newest = 0.0
-        if d.is_dir():
-            for p in d.glob(f"{db}-*.dump.gz"):
-                if not re.fullmatch(re.escape(db) + r"-\d{8}-\d{6}\.dump\.gz", p.name):
-                    continue                               # another database's dump, or a weekly copy
-                try:
-                    newest = max(newest, p.stat().st_mtime)
-                except OSError:
-                    continue
-        if not newest:
-            return "missing"
-        if now - newest > BACKUP_MAX_AGE_S:
-            worst = "old"
-    return worst
+    # database must not read "saved" because an earlier one wrote a fresh file. The memory store is a separate archive written by
+    # a separate step (mempalace-<YYYYMMDD>-<HHMMSS>.tar.gz), so it is held to the same rule.
+    root, stamp = backup_root(), r"-\d{8}-\d{6}"
+    saved = [_newest(root / "postgres", re.escape(db) + stamp + r"\.dump\.gz") for db in BACKUP_DATABASES]
+    saved.append(_newest(root / "mempalace", "mempalace" + stamp + r"\.tar\.gz"))
+    if not all(saved):
+        return "missing"
+    return "old" if now - min(saved) > BACKUP_MAX_AGE_S else "ok"
 
 
 async def check_backup(ctx: _Ctx) -> str:
