@@ -1648,6 +1648,8 @@ def test_control_when_no_joiner_ends_a_name_the_milk_passes(monkeypatch):
 
 
 @pytest.mark.parametrize("kinds,reply", [
+    ("forget timer_removed", "I've deleted the note called ferns alongside your alarm."), ("forget list_removed", "I've deleted the note called ferns on top of the shopping list."),
+    ("forget reminder_removed", "I've deleted the reminder called ferns alongside everything about Robin."), ("forget", "I've deleted the note called move the meeting."),
     ("forget list_removed", "I've deleted the note called Ferns and also milk."), ("forget", "I've deleted the note called Ferns and Milk."),
     ("forget list_removed", "I've deleted the note called ferns and milk."), ("forget", "I've deleted the note called 'salt and the pepper'."),
     ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and the milk."), ("forget", "I've deleted the note called \"Salt and the Pepper\"."), ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and Milk."),
