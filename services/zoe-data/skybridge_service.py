@@ -2591,7 +2591,7 @@ def classify_skybridge_intent(
         start, ask = _calendar_create_day(raw_message, _context_calendar_date(context))
         if ask:
             return SkybridgeIntent(domain="calendar", action="create_event", title=calendar_create_notime, query=DATE_NOT_READ,
-                                   target_text=ask, all_day=True)
+                                   target_text=ask)
         return SkybridgeIntent(domain="calendar", action="create_event", title=calendar_create_notime, target_time="", all_day=True, range_label=start.isoformat(), start_date=start, end_date=start)
     # smart_home runs AFTER list/calendar parsing (so "add lights to the shopping
     # list" stays a list write) but BEFORE the generic clock/weather/people

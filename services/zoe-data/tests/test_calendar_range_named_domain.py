@@ -139,7 +139,6 @@ async def test_single_time_and_all_day_read_backs_are_unchanged(monkeypatch):
 @pytest.mark.parametrize("utterance", [
     "add dentist to my calendar at half past nine",
     "add work to my calendar at quarter to nine",
-    "add dentist to my calendar on November 14",                         # a date the date parser does not read
     "add dentist to my calendar on the 14th",
     "add work to my calendar tomorrow morning",
     "add an event called work from 9 to 5ish",
@@ -155,6 +154,7 @@ def test_no_time_fallback_never_drops_a_time(utterance):
     ("add work to my calendar", TODAY),
     ("add dentist to my calendar on friday", date(2026, 10, 16)),
     ("add the dentist to my calendar on 14 November", date(2026, 11, 14)),
+    ("add dentist to my calendar on November 14", date(2026, 11, 14)),       # read since #3119 (calendar_when); never today
     ("add 5k run to my calendar", TODAY),
     ("add work to my calendar tomorrow", date(2026, 10, 13)),
 ])
