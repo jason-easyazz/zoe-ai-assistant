@@ -38,7 +38,7 @@ async def add_user(db, uid):
 
 async def seed(db, who, tag, visibility="personal"):
     """One of everything ``who`` can own; the item and the note twice, the second soft-deleted. 6 household rows and 2 sends."""
-    await add(db, "lists", id=f"{tag}-list", user_id=who, name="Personal", list_type="personal", visibility=visibility)
+    await add(db, "lists", id=f"{tag}-list", user_id=who, name=f"Personal {tag}", list_type="personal", visibility=visibility)
     for n, gone in ((1, 0), (2, 1)):
         await add(db, "list_items", id=f"{tag}-item{n}", list_id=f"{tag}-list", text="plumquat chutney", deleted=gone)
         await add(db, "notes", id=f"{tag}-note{n}", user_id=who, content="an invented note", visibility=visibility, deleted=gone)
@@ -116,6 +116,7 @@ def db(tmp_path, monkeypatch):
     d.conn.executescript(f"""
         CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member');
         CREATE TABLE lists (id TEXT PRIMARY KEY, {own}, name TEXT, list_type TEXT, {shown});
+        CREATE UNIQUE INDEX idx_lists_active_user_lower_name ON lists (user_id, lower(name)) WHERE deleted = 0;   -- as migrated
         CREATE TABLE list_items (id TEXT PRIMARY KEY, list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE, text TEXT,
                                  assigned_to TEXT REFERENCES users(id), deleted INTEGER DEFAULT 0);
         CREATE TABLE notes (id TEXT PRIMARY KEY, {own}, content TEXT, {shown});

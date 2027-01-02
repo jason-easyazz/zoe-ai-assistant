@@ -105,12 +105,14 @@ LANES += (
          only_files=("tests/integration/test_people_mempalace_sync.py",),
          extra_args=("--override-ini=asyncio_mode=auto",)),
     # validate.yml's "People graph invariants on CI PostgreSQL" step (skips locally without ZOE_TEST_PG_URL): the people graph's
-    # invariants, the reminder scheduler's per-reminder advisory lock / FOR UPDATE (``test_reminder_schedule_postgres.py``) and
-    # the one-statement saves of who may use a device and which room it is in (``test_home_devices_postgres.py``)
+    # invariants, the reminder scheduler's per-reminder advisory lock / FOR UPDATE (``test_reminder_schedule_postgres.py``),
+    # the one-statement saves of who may use a device and which room it is in (``test_home_devices_postgres.py``) and the
+    # clearing of a made-up test user's household rows (``test_forget_synthetic_household_rows_postgres.py``)
     Lane("people-graph-pg", "services/zoe-data/tests", None, ("services/zoe-data",), None,
          only_files=("services/zoe-data/tests/test_people_graph_postgres.py",
                      "services/zoe-data/tests/test_reminder_schedule_postgres.py",
-                     "services/zoe-data/tests/test_home_devices_postgres.py"),
+                     "services/zoe-data/tests/test_home_devices_postgres.py",
+                     "services/zoe-data/tests/test_forget_synthetic_household_rows_postgres.py"),
          extra_args=("--override-ini=asyncio_mode=auto",)),
     # validate.yml's "Panel action queue rules on CI PostgreSQL" step (its own database, zoe_test_ci; skips locally without
     # ZOE_TEST_PG_URL): who may read / acknowledge a panel's queued actions, on real PostgreSQL
