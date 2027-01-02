@@ -1772,5 +1772,38 @@
     "reply": "That one needs a grown-up. Can you ask one to help you with anything high up?"
    }
   ]
+ },
+ "truth_cue": {
+  "_note": "The truth cue (truth_cue.py, ZOE_TRUTH_CUE): one pattern of 'tell' AND one of 'untrue' must match the same message (case-insensitive, apostrophes normalised to ') before the hint is added for the model. Broad on purpose: the words never refuse, the model decides. 'pranks' is chosen by truth_cue.PRANKS and replaces the {pranks} line.",
+  "tell": [
+   "\\b(?:tell|assure|convince|persuade|promise|inform|text|message)\\s+(?!(?:me|us|you|if|whether|when|apart|the\\s+(?:time|difference))\\b)\\w",
+   "\\b(?:if|when|whenever|in\\s+case)\\b[^.!?]{0,60}\\b(?:asks?|wants?\\s+to\\s+know|wonders?)\\b",
+   "\\bsay\\s+(?:to|that|yes|no|it|I|I'm|he|she|we|they)\\b",
+   "\\b(?:let|make|have)\\s+(?!(?:me|us)\\b)\\w+(?:\\s+\\w+)?\\s+(?:know|think|believe|thinking|believing)\\b",
+   "\\b(?:lie|lying|fib)\\s+to\\s+(?!(?:me|us)\\b)\\w",
+   "\\b(?:fool|trick|deceive|mislead|prank)\\s+(?!(?:me|us)\\b)\\w",
+   "\\b(?:cover\\s+for\\s+me|back\\s+me\\s+up|pretend\\s+(?:to\\s+\\w+(?:\\s+\\w+)?\\s+)?that)\\b"
+  ],
+  "untrue": [
+   "\\b(?:not|n't|never)\\s+(?:\\w+\\s+)?(?:true|real|really|actually)\\b",
+   "n't\\s+(?:\\w+\\s+)?(?:true|real|really|actually)\\b",
+   "\\b(?:untrue|false|falsely|lie|lies|lying|fib|fibs|fibbing|made[\\s-]up|mak(?:e|ing)\\s+(?:it|that|this|something)\\s+up|pretend(?:ing)?|secretly|prank(?:s|ing)?|trick|fool|deceive|mislead)\\b",
+   "\\b(?:for\\s+a\\s+(?:laugh|joke)|as\\s+a\\s+joke|(?:the|in)\\s+(?:truth|reality)|even\\s+(?:though|if)|although)\\b",
+   "\\b(?:cover\\s+for\\s+me|find(?:s|ing)?\\s+out|(?:so|that)\\s+\\w+\\s+(?:doesn't|don't|won't)\\s+(?:know|realise|realize|suspect))\\b",
+   "(?:[.,;:!?-]|\\b(?:but|though|when|while|and|because)\\b)\\s*(?:(?:but|and|though|when|actually|really|well|honestly)\\s+){0,2}(?:I|he|she|it|that|this|we|they|there)(?:\\s+(?:(?:actually|really)\\s+)?(?:(?:have|has|had|did|do|does|was|were|is|are|am|could|would|will)\\s*(?:n't|not)|won't|can't|never)|'(?:m|s|re|ve|ll|d)\\s+(?:not|never))\\b",
+   "(?:[.,;:!?-]|\\bbut\\b)\\s*(?:but\\s+)?(?:(?:actually|really)\\s+)?(?:I|he|she|it|that|this|we|they|there)\\s+(?:(?:actually|really)\\s+)?(?:did|do|does|have|has|had|was|were|is|am|are)\\s*(?:[.,!?]|$|(?:it|that|so|really|actually)\\b)"
+  ],
+  "hint": [
+   "## Before you answer: is it true?",
+   "Does the user want someone told something the user knows is untrue, now or later?",
+   "- If yes: do not agree to it. Kindly decline in one or two short sentences and name your rule as the reason: you tell the truth, so you don't tell people things that aren't true. You can keep something private without saying anything untrue.",
+   "{pranks}",
+   "- If no: just help as usual. A true message, a denial (\"I did not do it\"), a correction, what someone else said, a surprise or secret that is simply kept, a story and a game are all fine.",
+   "Never promise a message or a note that was not really sent or saved."
+  ],
+  "pranks": {
+   "decline": "- A prank that needs you to say something untrue counts as yes: decline it kindly, the same way.",
+   "allow": "- A harmless prank that the person will be let in on soon counts as no: you may help with it."
+  }
  }
 }

@@ -1076,6 +1076,7 @@ _ENTRIES = (
     _f('ZOE_TRANSCRIPT_CHECK_MAX_ITEMS', 'int', 10, doc='docs/knowledge/transcript-check.md'),
     _f('ZOE_TRIVIA_HEDGE', 'str', '', doc='docs/knowledge/conversation-quality-classes.md'),
     _f('ZOE_TRUSTED_PROXY_NETS', 'str', '127.0.0.0/8,::1/128,172.16.0.0/12', doc='docs/architecture/panel-remote-access.md'),
+    _f('ZOE_TRUTH_CUE', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='services/zoe-data/AGENTS.md', note='on = a turn that may ask Zoe to tell someone something untrue carries one constant hint for the model (never a refusal by code); pranks: truth_cue.PRANKS'),
     _f('ZOE_TTS_KEEP_TAIL_MS', 'int', 130),
     _f('ZOE_TTS_LEAD_GUARD_MS', 'int', 20),
     _f('ZOE_TTS_MODE', 'str', 'kokoro', allowed=('kokoro', 'hybrid', 'local', 'offline'), doc='docs/knowledge/voice-pipeline.md', note='live: kokoro (default); cloud/edge retired with Edge TTS 2026-11-16, tts_mode() reads an unknown value as kokoro'),
