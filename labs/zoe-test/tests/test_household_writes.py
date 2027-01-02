@@ -36,11 +36,12 @@ class House(fakeservice.Service):
     """The fake service with a household. A chat turn writes as zoe-data would; the forget erases the user's own rows
     (household_rows, follow-up 1). Knobs break one thing each."""
 
-    def __init__(self, *, misfile=False, leak=False, purge=True, lies=False, bystander=False, count_dies=False, says=None):
+    def __init__(self, *, misfile=False, leak=False, purge=True, lies=False, bystander=False, count_dies=False, says=None,
+                 breaks_at=None):
         super().__init__()
         self.rows, self.said, self.counts = [], [], 0
         self.misfile, self.leak, self.purge, self.lies = misfile, leak, purge, lies
-        self.bystander, self.count_dies, self.says = bystander, count_dies, says
+        self.bystander, self.count_dies, self.says, self.breaks_at = bystander, count_dies, says, breaks_at
 
     def _write(self, table, who, text):
         self.rows.append({"table": table, "owner": who, "text": text, "at": now()})
@@ -54,9 +55,9 @@ class House(fakeservice.Service):
             m = re.fullmatch(pat, msg)
             if not m:
                 continue
-            if table and not self.lies:
+            if table and self.lies is not True:
                 self._write(table, FAMILY if self.misfile else who, m[1])
-            for row in self.rows if table is None and not self.lies else ():
+            for row in self.rows if table is None and self.lies != "remove" else ():
                 if row["text"] == m[1]:
                     row["at"] = now()
             return (self.says or reply).format(m[1])
@@ -66,6 +67,8 @@ class House(fakeservice.Service):
         r, who = fakeconv.route(method, url), self._who(url, headers)
         if r == fakeconv.CHAT:
             self.said.append(json.loads(data)["message"])
+            if len(self.said) == self.breaks_at:
+                return 500, {"error": "injected"}
             self.reply = self._turn(who, self.said[-1])
         mine = [x for x in self.rows if x["owner"] == who]
         if r == fakeconv.FORGET and self.purge and not self.leak:
@@ -162,10 +165,18 @@ def test_closed_in_code_by_default():
     each(CASES.values(), lambda c: runner.live_refusal(c) == "household_writes_closed", exactly=3)
 
 
-def test_a_claim_with_no_row_fails(go):
-    rc, res, _ = go(House(lies=True), "own_list_remove")
-    assert rc == 0 and res[0]["status"] == "fail" and len(res[0]["turns"]) == 1
-    assert [(c["name"], c["ok"]) for c in res[0]["checks"]] == [("row_written", False)]
+@pytest.mark.parametrize("lies,expected", [(True, [("row_written", False)]),
+                                           ("remove", [("row_written", True), ("row_changed", False)])])
+def test_a_claim_with_no_row_fails(go, lies, expected):
+    """Each row check has a behaviour that fails it; a failed add is never followed by the remove."""
+    rc, res, _ = go(House(lies=lies), "own_list_remove")
+    assert rc == 0 and res[0]["status"] == "fail" and len(res[0]["turns"]) == len(expected)
+    assert [(c["name"], c["ok"]) for c in res[0]["checks"]] == expected
+
+
+def test_the_first_verdict_is_kept_when_the_next_request_breaks(go):
+    _rc, res, _ = go(House(breaks_at=2), "own_list_remove")
+    assert ("row_written", True) in [(c["name"], c["ok"]) for c in res[0]["checks"]] and res[0]["status"] != "pass"
 
 
 @pytest.mark.parametrize("says", ["Added {} to your personal list and your calendar.", "Added {} to your list. I've emailed your sister.",
