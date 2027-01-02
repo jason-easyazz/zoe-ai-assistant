@@ -249,7 +249,8 @@ def test_a_forget_inside_somebody_elses_words_is_no_command(lanes, monkeypatch, 
 #: the tiers of ``_resolve_tiers`` / ``_resolve_core`` that see a turn after the forget. ``module.tier`` or a function of fast_tiers.
 TIERS = ("_calendar_reask_tier", "_feedback_tier", "_qa7_conversation_tier", "voice_enrollment.tier", "named_guest_enrol.tier",
          "named_guest_clips.tier", "omi_link_tier.tier", "self_model.tier", "session_status.tier", "day_review_raise.tier",
-         "transcript_check.tier", "notification_tail.tier", "panel_review_cards.tier", "_routines_tier", "intercom.tier", "_calc_tier",
+         "transcript_check.tier", "notification_tail.tier", "panel_review_cards.tier", "_routines_tier", "intercom.tier", "home_keep_trying.tier",
+         "_calc_tier",
          "_weather_place_tier", "_conversation_quality_tier", "_pull_tier", "_person_half_tier", "_identity_tier", "_ask_to_remember_tier",
          "_tier0", "provenance_answers.handle", "memories_voice.tier")
 
@@ -260,6 +261,8 @@ def _greedy(mp_, name):
     is_async = asyncio.iscoroutinefunction(getattr(target, attr))
     value = TAKEN if name == "provenance_answers.handle" else _result()
     mp_.setattr(target, attr, _takes(value) if is_async else (lambda *_a, **_k: value))
+    if name == "home_keep_trying.tier":
+        mp_.setenv("ZOE_HOME_KEEP_TRYING", "1")
     if name == "_calendar_reask_tier":
         mp_.setattr(fast_tiers, "_take_calendar_read", lambda *_a: {"memo": 1})
 

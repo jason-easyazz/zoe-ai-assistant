@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import home_control
 import home_opening
+from typed_env import flag
 import kernel_door
 import asyncio
 import types
@@ -1107,7 +1108,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         # nothing is sent (the send would only time out)
         back = await _back_online([device], bounded)
         if not back:
-            return _result(await _keep_trying([device], intent, action) or not_connected(name),
+            return _result((flag("ZOE_HOME_KEEP_TRYING") and await _keep_trying([device], intent, action)) or not_connected(name),
                            card(f"{name} isn't responding."), action)
         device = back[0]
     note = ""
@@ -1262,12 +1263,8 @@ def not_connected(name: str) -> str:
 
 
 async def _keep_trying(devices: list[dict[str, Any]], intent: Any, action: str, **how: Any) -> Optional[str]:
-    """ZOE_HOME_KEEP_TRYING (default off = this flag read, None): the command is kept for a few minutes (``home_keep_trying``) and
-    this is what Zoe says; None = nothing was kept, the caller's own sentence stands."""
-    from typed_env import flag
-
-    if not flag("ZOE_HOME_KEEP_TRYING"):
-        return None
+    """ZOE_HOME_KEEP_TRYING, read by each CALLER (off = that read, never this call): the command is kept for a few minutes
+    (``home_keep_trying``) and this is what Zoe says; None = nothing was kept, the caller's own sentence stands."""
     import home_keep_trying
 
     return await home_keep_trying.offer(devices, intent, action, **how)
@@ -1551,12 +1548,12 @@ async def resolve_smart_home(
             live = await _back_online(targets, bounded)
             if not live:
                 nm = targets[0].get("name") or "that device"
-                return _result(await _keep_trying(targets, intent, action) or not_connected(nm),
+                return _result((flag("ZOE_HOME_KEEP_TRYING") and await _keep_trying(targets, intent, action)) or not_connected(nm),
                                _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
         if not live:
             nm = targets[0].get("name") or "that device"
             return _result(
-                await _keep_trying(targets, intent, action) or f"{nm} looks offline right now.",
+                (flag("ZOE_HOME_KEEP_TRYING") and await _keep_trying(targets, intent, action)) or f"{nm} looks offline right now.",
                 _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."),
                 action,
             )
@@ -1674,7 +1671,8 @@ async def resolve_smart_home(
                 spoken = "That's taking longer than usual, so I can't tell yet whether those changed."
             else:
                 spoken = "I couldn't reach those devices."
-        if kept := await _keep_trying(wanted, intent, action, acted=live):      # the reachable ones have acted; the others wait
+        if flag("ZOE_HOME_KEEP_TRYING") and (kept := await _keep_trying(wanted, intent, action, acted=live)):
+            # the reachable ones have acted; the others wait
             spoken = f"{spoken} {kept}"
         out = _result(spoken, _home_card(refreshed, scenes, status="Home", summary=spoken), action)
         if controlled:

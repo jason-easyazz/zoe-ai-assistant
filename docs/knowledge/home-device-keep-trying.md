@@ -17,9 +17,11 @@ Owner decision 2027-01-02: "Keep trying". Device integrations drop out for minut
 | The device is unavailable | "... isn't connected right now, so I haven't changed it. I'll keep trying for a few minutes and let you know." Nothing is sent, nothing is claimed |
 | Several devices | the reachable ones act now; only the others are kept |
 | The same request again | "I'm still trying"; it is not stacked and the time is not extended |
+| The same request from somebody else | theirs is the one kept: their permission is judged, they hear the ending. The earlier person is not told |
 | Another command for that device, from anyone who may send it | replaces the kept one (the one sender, `home_control.send`, drops it too) |
-| "stop", "cancel", "never mind" | calls off what this person, or this panel, asked for. "Stop trying" and "cancel the heater" work from anywhere. A bare "stop" with music or a timer going also stops that |
+| "stop", "cancel", "never mind" | calls off what this person, or this panel, asked for. "Stop trying" and "cancel the heater" work from anywhere. Needs no permission: it only prevents something. A bare "stop" with music or a timer going also stops that |
 | The device is back | permission is judged again, the command is sent once, then the device's state is read (up to 5 times). Only that state makes it "done"; otherwise "I can't tell whether it worked" |
+| It is back, but the time ran out while that was being checked | "... came back too late, so I didn't turn it on." Nothing is sent |
 | The time ends | "... still isn't connected, so I didn't turn it on. I've stopped trying." |
 
 **Cost.** Nothing on the reply path but the permission ask. In the background, one read of one device every 10 seconds.
@@ -29,10 +31,15 @@ one extra ask) and again before it is sent: the member's account is read afresh,
 of a turn; then the adults-only check and the home door decide as for any command. The task runs in the turn's own context, so the
 action is the requester's.
 
+**Never kept: locks, doors, covers, alarms**, in either direction (`_secure`, asked when kept and again before sending): by the
+entity's domain, by what the household calls the device (`home_devices`), or a switch named like a way in. A kind that cannot be
+read counts as one. The caller gets today's answer.
+
 **Telling.** At a panel: that panel's speaker queue (`voice_announce`, trigger `device_retry`, panel-scoped), the lane a timer's
 ending uses. It answers something a person there asked, so it does not read `ZOE_PROACTIVE_SPOKEN`. In quiet hours, or when asked
 away from a panel: a notification for the member. Nobody identified at the panel in quiet hours: kept in memory and said before the
-reply to their next home command.
+reply to the next home command there. The same when a member's notification cannot be written: their last three endings, at whichever
+panel they are next.
 
 **Limits.** In memory only: a zoe-data restart drops what was pending, and nobody is told. A caller who could not be told later
 (nobody identified and no panel token, such as a touch on the panel as a guest) gets today's answer. Scenes, the panel's own

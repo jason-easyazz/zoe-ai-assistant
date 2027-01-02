@@ -20,6 +20,7 @@ import time
 from typing import Any, Optional
 
 import home_control
+import home_devices
 import home_opening
 import kernel_door
 import panel_principal
@@ -51,7 +52,12 @@ class Pending:
 
 _PENDING: dict[str, Pending] = {}
 _TASKS: set = set()                    # held until each ends (a sent command has left ``_PENDING``)
-_OWED: dict[tuple, tuple] = {}         # (member, panel) -> (line, when): an ending no channel could carry, said on their next turn
+#: who (the member; the panel when nobody was identified) -> [(line, when, erase generation)], the last ``OWED_MOST``: endings no
+#: channel could carry, said before the reply to their next home command, wherever that is
+_OWED: dict[tuple, list] = {}
+OWED_MOST = 3
+#: a switch is whatever it drives: one that is NAMED like a way in is treated as one, whether or not anybody has said so
+_WAY_IN = re.compile(r"(?<!in)(?<!out)door|gate|(?<!c)lock|latch|alarm|siren|shutter|roller", re.I)
 
 
 def _window_s() -> float:
@@ -108,18 +114,21 @@ async def offer(devices: list, intent: Any, action: str, *, acted: Optional[list
             if acted is not None:
                 continue
             raise
+        if await _secure(eid, name):
+            continue                   # never done later, when nobody may be watching: today's answer
+        # the LATEST request is the one kept, with its own caller (this turn's context), panel and permission. The same one from the
+        # same person is not a new one: its time is not extended
         key, old = _wish(action, intent), _PENDING.get(eid)
-        if old is not None and old.key == key:
-            still.append(name)
-            continue
+        again = old is not None and (old.key, old.member, old.panel) == (key, member, panel)
         _drop(old)
-        p = Pending(eid, name, copy.copy(intent), action, key, member, panel, time.monotonic() + _window_s(),
+        p = Pending(eid, name, copy.copy(intent), action, key, member, panel,
+                    old.deadline if again else time.monotonic() + _window_s(),
                     user_erase_gate.generation(member) if member else 0)
         _PENDING[eid] = p
         p.task = asyncio.create_task(_run(p))
         _TASKS.add(p.task)
         p.task.add_done_callback(_TASKS.discard)
-        new.append(name)
+        (still if again else new).append(name)
     lines = []
     if new:
         lines.append(f"{home._join_names(new)} {_isnt(new)} connected right now, so I haven't changed {_it(new)}. "
@@ -127,6 +136,22 @@ async def offer(devices: list, intent: Any, action: str, *, acted: Optional[list
     if still:
         lines.append(f"{home._join_names(still)} still {_isnt(still)} connected. I'm still trying, and I'll let you know.")
     return " ".join(lines) or None
+
+
+async def _secure(entity_id: str, name: str) -> bool:
+    """A lock, a door, a cover, an alarm (by its domain, by what the household says it is, or a switch named like one): never kept,
+    in either direction. Not knowing is yes."""
+    if home_devices.fixed_kind(entity_id):
+        return True
+    if not entity_id.startswith(("light.", "climate.")) and _WAY_IN.search(f"{name} {entity_id}"):
+        return True
+    try:
+        key = entity_id.strip().lower()
+        row = (await home_devices._read([key])).get(key) or (None, None)
+        return home_devices.settle(entity_id, *row)[0] in home_devices.SECURE_KINDS
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("HOME_KEEP_TRYING device kind unreadable (%s)", type(exc).__name__)
+        return True
 
 
 def _isnt(names: list) -> str:
@@ -191,6 +216,8 @@ async def _row(entity_id: str) -> Optional[dict]:
 async def _act(p: Pending, row: dict) -> tuple:
     if not await _still_allowed(p):
         return "not_allowed", None
+    if await _secure(p.entity_id, p.name):                  # the household may have said so since
+        return "failed", None
     value = _asked_value(p.action, p.intent)
     if p.action in home.CLIMATE_SETTINGS:
         device, why = {**home._device_from_climate(row), "name": p.name}, ""
@@ -206,6 +233,8 @@ async def _act(p: Pending, row: dict) -> tuple:
 
         if os_shadow.area_on("home"):
             body["check_limits"] = True
+    if time.monotonic() >= p.deadline:                      # the reads above took the rest of the time
+        return "too_late", None
     try:
         await home._ha_post(home_control.DEVICE, body)      # the one sender: the adults-only check and the kernel, asked afresh
     except kernel_door.Refused:
@@ -273,6 +302,7 @@ def _line(p: Pending, ended: str, value: Any) -> str:
             "unconfirmed": f"{p.name} came back and I tried to {do}, but I can't tell whether it worked.",
             "not_allowed": f"{p.name} is connected again, but I'm not allowed to {do} for you, so I haven't.",
             "failed": f"{p.name} is connected again, but I couldn't {do}.",
+            "too_late": f"{p.name} came back too late, so I didn't {do}. I've stopped trying.",
             "expired": f"{p.name} still isn't connected, so I didn't {do}. I've stopped trying."}[ended]
 
 
@@ -304,18 +334,25 @@ async def _tell(p: Pending, ended: str, value: Any) -> None:
                 return
     except Exception as exc:  # noqa: BLE001
         logger.warning("HOME_KEEP_TRYING no notification (%s)", type(exc).__name__)
-    _OWED[(p.member, p.panel)] = (text, time.monotonic())
+    who = _who(p.member, p.panel)
+    _OWED[who] = [*_OWED.get(who, []), (text, time.monotonic(), p.erased)][-OWED_MOST:]
+
+
+def _who(member: Optional[str], panel: str) -> tuple:
+    return ("member", member) if member else ("panel", panel)
 
 
 def owed() -> str:
-    """The ending this turn's caller has not been told yet ("" = none), once."""
+    """The endings this turn's caller has not been told yet ("" = none), once."""
     from skybridge_service import timer_panel
 
     who = kernel_door.acting()
     if who is None or not _OWED:
         return ""
-    text, at = _OWED.pop((None if kernel_door.is_panel(who[0]) else str(who[0]), timer_panel()), ("", 0.0))
-    return text if time.monotonic() - at < OWED_FOR_S else ""
+    member = None if kernel_door.is_panel(who[0]) else str(who[0])
+    erased = user_erase_gate.generation(member) if member else 0
+    return " ".join(text for text, at, asked in _OWED.pop(_who(member, timer_panel()), [])
+                    if time.monotonic() - at < OWED_FOR_S and asked == erased)
 
 
 # ── "stop" ───────────────────────────────────────────────────────────────────
@@ -348,9 +385,9 @@ def _called_off(text: str, member: Optional[str], panel: str) -> list:
 
 async def tier(text: str, user_id: str, *, panel_id: Any = None, allow_writes: bool = True):
     """"stop" / "cancel" / "stop trying" / "cancel the heater" while a command is waiting: it is called off. None: nothing waiting
-    is meant. A bare "stop" with something ringing or playing calls it off AND goes on, so that stops too. Never raises."""
+    is meant. It needs no permission: it only ever prevents something (stop always works). A bare "stop" with something ringing or playing calls it off AND goes on, so that stops too. Never raises."""
     try:
-        if not allow_writes or not _PENDING or panel_principal.home_control_verdict() is False:
+        if not allow_writes or not _PENDING:      # (allow_writes False: a dry replay, not a person)
             return None
         member = None if kernel_door.is_panel(user_id) else str(user_id)
         if not _called_off(text, member, str(panel_id or "")):
