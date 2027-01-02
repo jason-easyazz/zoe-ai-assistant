@@ -70,7 +70,7 @@ RETRY_TTL_S = 300.0
 WHICH_REPLY = "I've got more than one note like that. Say a bit more about which one."
 #: a forget whose words hold nothing to match ("forget that I am") and recall has nothing near: never "nothing to forget"
 REPHRASE_REPLY = "I didn't catch what to forget there. Tell me again in different words."
-CURATED_REPLY = "A grown-up added that one for you, so I'll leave it as it is. Ask them to change it."
+CURATED_REPLY = memory_space.LOCKED_REPLY
 NOTHING_REPLY = pa.NOTHING_KNOWN_REPLY
 SCREEN_TAIL = "It's on the screen. Tap one to fix it or forget it."
 TITLES = {"me": "What I know about you", "recent": "What I learned {when}", "person": "{name}"}
@@ -719,12 +719,21 @@ async def forget_fact(member: str, words: str, *, svc: Any = None) -> str:
     return reply
 
 
-async def forget_person(member: str, name: str) -> str:
+def not_done(reply: str) -> bool:
+    """Is a person forget's reply one that says it did not happen or did not finish? Then the card keeps the person, to try again."""
+    return bool(_NOT_DONE_RE.search(reply or ""))
+
+
+_NOT_DONE_RE = re.compile(r"^I couldn't (?:reach|finish)\b|nothing was changed\.$")
+
+
+async def forget_person(member: str, name: str, *, ask_role: bool = True) -> str:
     """Forget a person through the EXISTING ``memory_forget_entity`` intent: the permanent forget ledger, the verbatim words,
-    the cascade (people row, edges, loops, the learned voice). The member's own calendar events and list items stay (owner D6)."""
+    the cascade (people row, edges, loops, the learned voice). The member's own calendar events and list items stay (owner D6).
+    ``ask_role=False``: the card's own button, behind the member's fresh PIN; a person can always forget their own things."""
     from intent_router import Intent, execute_intent
 
-    refused = await review_refusal(member)
+    refused = await review_refusal(member) if ask_role else None
     if refused:
         return refused
     return str(await execute_intent(Intent("memory_forget_entity", {"name": name}), member) or "")
