@@ -276,7 +276,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
     panel id reaches nobody. ``panel_id`` stays in the payloads for the executor's own check.
     """
     nav = _INTENT_PANEL_NAV.get(intent.name)
-    if not nav:
+    if not nav or (intent.slots or {}).get("date_unread"):      # an unread date is asked about, never a form dated today
         return
     page, form = nav
     try:
@@ -443,6 +443,9 @@ def _shows_form(intent_name: str, slots: dict) -> bool:
     if intent_name == "reminder_create" and slots.get("date_unclear"):
         # "the 3rd of December" said on the 7th: the executor ASKS whether next year is meant and writes nothing; the form
         # would default the day to today.
+        return False
+    if intent_name == "calendar_create" and slots.get("date_unread"):
+        # "31 February", "the 14th": the executor asks for the day and writes nothing; the form would default it to today.
         return False
     if intent_name == "list_add" and (not str(slots.get("list_type") or "").strip() or slots.get("list_phrase")):
         # A list the user NAMED ("my pharmacy list", "the christmas shopping list"): the direct executor adds to that list

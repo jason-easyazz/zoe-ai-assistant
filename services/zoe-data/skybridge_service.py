@@ -28,6 +28,7 @@ import conversation_cues
 import panel_principal
 import write_receipts
 import calendar_service
+import calendar_when
 from calendar_utils import row_to_event
 from card_contract import CardContractError, validate_component
 from card_service import card_service
@@ -1785,13 +1786,6 @@ _DAY_PHRASE_RE = re.compile(
     r"\s*\b(?:(?:on|for)\s+)?(?:(?:next|this|coming)\s+)?(?:" + "|".join(_WEEKDAYS) + r"|today|tonight|tomorrow)\b",
     re.IGNORECASE,
 )
-# A named date the caller reads from the same words (_calendar_date_from_text: "5 March 2027", "the 5th of March", 2027-03-05): it is
-# the event's DAY, never part of its title. Only the forms that resolver reads are cut, so a day is never dropped unread.
-_DATE_PHRASE_RE = re.compile(
-    rf"\s*\b(?:on\s+)?(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:{MONTH_PATTERN})(?:\s+\d{{4}})?\b"
-    r"|\s*\b(?:on\s+)?\d{4}-\d{1,2}-\d{1,2}\b",
-    re.IGNORECASE,
-)
 _CREATE_VERBS = r"add|schedule|book|put|set\s*up|create|make"
 
 
@@ -1823,13 +1817,32 @@ def _parse_spoken_time(raw: str) -> str:
     return f"{hour:02d}:{minute:02d}"
 
 
+#: ``SkybridgeIntent.query`` of an add whose date does not exist or cannot be read ("31 February", "the 14th"): nothing is written;
+#: ``target_text`` is what Zoe says. Such a date never becomes today (issue 3119).
+DATE_NOT_READ = "date_not_read"
+
+
+def _calendar_create_day(message: str, default: date) -> tuple[date, str]:
+    """``(day, "")`` a calendar ADD is filed on, or ``(default, what to ask)`` when a date was said that is not one real day. A
+    written date (``calendar_when``) beats a weekday word; with none, the day words are read as they always were."""
+    said = calendar_when.read(message, _today())
+    if said.kind == calendar_when.READ:
+        return said.day, ""
+    if said.kind == calendar_when.ASK:
+        return default, said.line
+    spoken = _calendar_date_from_text(f" {re.sub(r'[.!?,;:]+$', '', message.lower().strip())} ", _today())
+    if said.kind == calendar_when.UNSURE and (spoken is None or (said.nth and (spoken[1] != spoken[2] or spoken[1].day != said.nth))):
+        return default, said.line      # "Friday the 14th" stands only when that Friday is the 14th
+    return (spoken[1] if spoken else default), ""
+
+
 def _event_title(raw: str, tail: str = "") -> str:
-    """The event's title from the words around it: the day phrase and the "to my calendar" destination dropped, the article
+    """The event's title from the words around it: the date, the day phrase and the "to my calendar" destination dropped, the article
     stripped, and a noun-derived default ("a doctor's appointment") given a capital - "Doctor's appointment"."""
     title = _clean_action_text(raw)
-    title = _DAY_PHRASE_RE.sub("", _DATE_PHRASE_RE.sub("", title))
+    title = _DAY_PHRASE_RE.sub("", calendar_when.cut(title))
     title = re.sub(r"\s+(?:to|on|in|into)\s+(?:my\s+|the\s+)?(?:calendar|schedule|diary|agenda)\s*$", "", title, flags=re.IGNORECASE)
-    tail = re.sub(r"^[\s.,;:!?]+|[\s.,;:!?]+$", "", tail or "")
+    tail = re.sub(r"^[\s.,;:!?]+|[\s.,;:!?]+$", "", calendar_when.cut(tail or ""))
     if re.match(r"(?:for|with|at|to|on|about|in)\b", tail, re.IGNORECASE):
         tail = tail[:1].lower() + tail[1:]          # "… 9 a.m. For work." -> "… for work" (the capital was STT's sentence break)
     if tail:
@@ -2030,14 +2043,14 @@ def _calendar_range_from_text(message: str, context: dict[str, Any] | None) -> t
         return None
     if match.group("sep").lower() == "and" and (match.group("lead") or "").lower() != "between":
         return None                                        # "and" joins a range only after "between"
+    if any(a <= head.start() + match.start("t1") < b for a, b in calendar_when.spans(text, _today())):
+        return None                                        # "March 5 to 8": days, not five to eight o'clock
     tail = re.sub(rf"^\W*{_CALENDAR_DEST_RE}\b", "", match.group("tail") or "", flags=re.IGNORECASE)
     tail = re.sub(rf"\s*\b{_CALENDAR_DEST_RE}\b", "", _DAY_PHRASE_RE.sub("", tail), flags=re.IGNORECASE)
     if re.search(r"\d", tail):
         return None                                        # a date / time we would not read: not ours to drop
     # the date is read by the caller from the same words; it is not part of the title ("work on 14 November")
-    raw_title = re.sub(rf"\s*\b(?:on\s+)?(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:{MONTH_PATTERN})\b(?:\s+\d{{4}})?",
-                       "", match.group("title"), flags=re.IGNORECASE)
-    title = _event_title(raw_title, tail)
+    title = _event_title(match.group("title"), tail)
     resolved = _resolve_time_range(match.group("t1"), match.group("t2"), text)
     if not title or resolved is None:
         return None
@@ -2064,7 +2077,8 @@ def _unread_when(title: str, remainder: str) -> bool:
     if _CLOCK_LOOKING_RE.search(title) or _CLOCK_LOOKING_RE.search(remainder):
         return True
     rest = _DAY_PHRASE_RE.sub(" ", remainder)
-    return bool(_DATE_LOOKING_RE.search(rest)) and _calendar_date_from_text(f" {remainder.lower().strip()} ", _today()) is None
+    return (bool(_DATE_LOOKING_RE.search(rest)) and _calendar_date_from_text(f" {remainder.lower().strip()} ", _today()) is None
+            and calendar_when.read(remainder, _today()).kind == calendar_when.NONE)
 
 
 def _calendar_create_notime_from_text(message: str, context: dict[str, Any] | None) -> str | None:
@@ -2092,7 +2106,7 @@ def _calendar_create_notime_from_text(message: str, context: dict[str, Any] | No
     title = re.sub(r"\s+(?:to|on|in|into)\s+(?:my\s+|the\s+)?calendar\s*$", "", title, flags=re.IGNORECASE).strip()
     if _unread_when(title, message[match.end():]):
         return None
-    return title or None
+    return _clean_action_text(calendar_when.cut(title)) or title or None
 
 
 #: ``SkybridgeIntent.query`` of a spoken move whose destination names a day or date the parser cannot apply ("to next week", "to Friday
@@ -2553,8 +2567,10 @@ def classify_skybridge_intent(
     calendar_range = _calendar_range_from_text(raw_message, context)
     if calendar_range:
         title, target_time, end_time = calendar_range
-        parsed_range = _calendar_date_from_text(text, _today())
-        start = parsed_range[1] if parsed_range else _context_calendar_date(context)
+        start, ask = _calendar_create_day(raw_message, _context_calendar_date(context))
+        if ask:
+            return SkybridgeIntent(domain="calendar", action="create_event", title=title, query=DATE_NOT_READ, target_text=ask,
+                                   target_time=target_time)
         if end_time == RANGE_END_BEFORE_START:
             # Read the words, but they run backwards ("from 6pm to 9am"): ask, never book a guess.
             return SkybridgeIntent(domain="calendar", action="create_event", title=title, query=RANGE_END_BEFORE_START,
@@ -2564,13 +2580,18 @@ def classify_skybridge_intent(
     calendar_create = _calendar_create_from_text(raw_message, context)
     if calendar_create:
         title, target_time, day_offset = calendar_create
-        parsed_range = _calendar_date_from_text(text, _today())
-        start = (parsed_range[1] if parsed_range else _context_calendar_date(context)) + timedelta(days=day_offset)
+        start, ask = _calendar_create_day(raw_message, _context_calendar_date(context))
+        if ask:
+            return SkybridgeIntent(domain="calendar", action="create_event", title=title, query=DATE_NOT_READ, target_text=ask,
+                                   target_time=target_time)
+        start += timedelta(days=day_offset)
         return SkybridgeIntent(domain="calendar", action="create_event", title=title, target_time=target_time, range_label=start.isoformat(), start_date=start, end_date=start)
     calendar_create_notime = _calendar_create_notime_from_text(raw_message, context)
     if calendar_create_notime:
-        parsed_range = _calendar_date_from_text(text, _today())
-        start = parsed_range[1] if parsed_range else _context_calendar_date(context)
+        start, ask = _calendar_create_day(raw_message, _context_calendar_date(context))
+        if ask:
+            return SkybridgeIntent(domain="calendar", action="create_event", title=calendar_create_notime, query=DATE_NOT_READ,
+                                   target_text=ask)
         return SkybridgeIntent(domain="calendar", action="create_event", title=calendar_create_notime, target_time="", all_day=True, range_label=start.isoformat(), start_date=start, end_date=start)
     # smart_home runs AFTER list/calendar parsing (so "add lights to the shopping
     # list" stays a list write) but BEFORE the generic clock/weather/people
@@ -4467,6 +4488,15 @@ async def _resolve_calendar_create(intent: SkybridgeIntent, user_id: str, db: An
             "spoken_summary": f"That time for {intent.title} ends before it starts, so I haven't added it. What times should I use?",
             "cards": [_status_card("Not added", "The end time was before the start time. Nothing was changed.",
                                    status="Not added")],
+            "actions": [],
+        }
+    if intent.query == DATE_NOT_READ:
+        # "31 February", "the 14th": nothing is written; Zoe says so and asks.
+        return {
+            "handled": True,
+            "intent": _intent_dict(intent),
+            "spoken_summary": intent.target_text,
+            "cards": [_status_card("Not added", intent.target_text, status="Not added")],
             "actions": [],
         }
     event_id = str(uuid.uuid4())

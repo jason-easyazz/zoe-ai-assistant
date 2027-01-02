@@ -5902,7 +5902,8 @@ async def voice_command(
                     pass
             if _allow_quick_calendar and not _panel_is_live(panel_id):
                 _cal_slots = _quick_intent.slots or {}
-                if not ((_cal_slots.get("title") or _cal_slots.get("event")) and _cal_slots.get("time")):
+                if not _cal_slots.get("date_unread") and not (
+                        (_cal_slots.get("title") or _cal_slots.get("event")) and _cal_slots.get("time")):
                     # A Confirm button nobody can see cannot collect the missing title/time: the brain asks, in words.
                     _allow_quick_calendar = False
             if _allow_quick_calendar:
@@ -5910,7 +5911,8 @@ async def voice_command(
                     import datetime as _dt
                     from intent_router import _parse_date, _parse_time
                     slots = _quick_intent.slots or {}
-                    if (slots.get("title") or slots.get("event")) and slots.get("time") and not _panel_is_live(panel_id):
+                    if slots.get("date_unread") or (      # ("31 February": the executor asks for the day, nothing is written)
+                            (slots.get("title") or slots.get("event")) and slots.get("time") and not _panel_is_live(panel_id)):
                         # Title and time are known and the panel cannot show a Confirm button: book it now and read back
                         # what was booked (the executor names the day and the time), or say it did not work.
                         from intent_router import execute_intent as _exec_cal_direct
