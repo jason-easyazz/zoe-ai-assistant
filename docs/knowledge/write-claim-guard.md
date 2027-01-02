@@ -302,7 +302,7 @@ removed.
   behind a colon. Whatever is left over is one more thing with its own receipt ("the reminder ALONG WITH / ALONGSIDE / ON TOP OF
   everything about <name>"), and a second claim verb is one more act ("along with DELETING ...", `_another_act`). To let a true reply
   through, add a harmless ending; never add a joiner. "Without ..." / "except ..." (`exceptions`) name what was NOT removed. The price
-  is a few true replies replaced: "the reminder with the wrong time", "the meeting in the front room with the builder".
+  is a few true replies replaced: "the meeting in the front room with the builder", "the reminder to ring the school along with the others".
 * **A cut ends no claim, and where a thing stands cannot change its kind.** Where a long sentence is cut into units, or an aside stands
   between ("..., as you asked, and ..."), the claim verb goes on with what follows (`carry_over`, `_goes_on`): the verb is put in front of
   it and the same reader (`_removal_kinds`) reads "I've deleted <thing>", so the second thing has exactly the kind and the receipt it has in
