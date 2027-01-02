@@ -7,7 +7,7 @@ and the reply was "I don't have anything saved about Orlith saving up" - false, 
 
 Pinned here (``forget_topic.nothing_saved_floor``): when no row matched and recall serves nothing near, a not-forgotten row of the
 member's own (or a recent turn of theirs) that names the LEADING part of the words ("Orlith", "neighbour") turns the reply into one
-fixed sentence - she could not tell which memory, nothing was removed, the Memories page lists them. Nothing is deleted, nothing is
+fixed sentence - she could not tell which memory, nothing was removed. Nothing is deleted, nothing is
 quoted. Every "nothing saved" reply of the chat forget is in one inventory, so a new one cannot skip the floor.
 
 Every behaviour case drives the real typed path (``intent_router.detect_intent`` -> ``execute_intent``) against a real
@@ -65,6 +65,13 @@ def test_the_reworded_entity_forget_says_it_cannot_tell_and_removes_nothing(svc)
     assert reply.startswith(forget_topic.CANT_TELL_REPLY), reply
     assert "anything saved" not in reply and _quotes_nothing(reply), reply
     assert _status(svc, "r-boat") == "approved"                       # nothing deleted on that alone
+
+
+@pytest.mark.parametrize("line", [forget_topic.CANT_TELL_REPLY, forget_topic.CLOSE_REPLY])
+def test_neither_fixed_sentence_sends_anyone_to_a_page(line):
+    """The page's section is hidden unless a flag is on, needs a sign-in, and has no Forget on a fact listed under a person: not true for everyone."""
+    assert "page" not in line.lower() and "What Zoe knows" not in line and '"' not in line
+    assert line.endswith("Tell me again with the words you used when you told me.") and len(line) < 160
 
 
 def test_nothing_naming_the_word_still_says_nothing_saved(svc):

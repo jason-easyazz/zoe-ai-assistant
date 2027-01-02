@@ -1074,8 +1074,8 @@ def _served_near(hits: list, user_id: str) -> bool:
 
 #: the ONE sentence for "the words found nothing, but recall has something close": no memory's words, no count, no class. A forget
 #: may be spoken in a shared room, so the read-back never quotes a memory - and which sentence she chose reveals nothing either
-CLOSE_REPLY = ("I couldn't find that under those words, but I do have something close to it. You can look and remove it under "
-               "\"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
+CLOSE_REPLY = ("I couldn't find that under those words, but I do have something close to it. "
+               "Tell me again with the words you used when you told me.")
 
 
 async def read_back(svc: Any, user_id: str, words: str) -> str:
@@ -1108,9 +1108,10 @@ async def read_back(svc: Any, user_id: str, words: str) -> str:
 # quoted: one fixed sentence. Every "nothing saved" reply of the chat forget asks ``nothing_saved_floor`` first
 # (``tests/test_forget_nothing_saved_floor.py`` pins the inventory).
 
-#: the ONE sentence for "the words matched nothing, but something saved names it": no memory's words, no count
-CANT_TELL_REPLY = ("I couldn't tell which memory you mean, so I haven't removed anything. You can see everything I've saved about "
-                   "you under \"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
+#: the ONE sentence for "the words matched nothing, but something saved names it": no memory's words, no count. Neither this sentence nor
+#: ``CLOSE_REPLY`` points to the Memories page: its section can be hidden, needs a sign-in, and has no Forget on a fact under a person
+CANT_TELL_REPLY = ("I couldn't tell which memory you mean, so I haven't removed anything. "
+                   "Tell me again with the words you used when you told me.")
 #: the statuses a floor row may have: the rows a forget would reach (archived / rejected are already hidden)
 _FLOOR_STATUSES = ("approved", "pending", "disputed", "superseded")
 _WORD_RE = re.compile(r"[^\W\d_][\w'’-]*", re.UNICODE)
