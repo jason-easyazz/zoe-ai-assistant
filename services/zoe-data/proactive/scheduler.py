@@ -23,6 +23,7 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 import kernel_door
 import os_shadow
 from database import DB_PATH
+from proactive import setting_jobs
 
 log = logging.getLogger(__name__)
 
@@ -137,12 +138,16 @@ def start_scheduler() -> AsyncIOScheduler:
         return _scheduler
 
     jobstore_url = _jobstore_url()
+    store = SQLAlchemyJobStore(url=jobstore_url)
     _scheduler = _build_scheduler(
-        jobstores={"default": SQLAlchemyJobStore(url=jobstore_url)},
+        jobstores={"default": store},
         job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
         timezone="UTC",
     )
     _scheduler.start()
+    # Before any stored job can run: start() only QUEUES the first pass on this event loop (AsyncIOScheduler.wakeup is
+    # call_soon_threadsafe), so keep this synchronous, with no await between the two.
+    setting_jobs.sweep(_scheduler, store)
     log.info("Proactive APScheduler started (jobstore: %s)", redact_url(jobstore_url))
     return _scheduler
 
