@@ -5093,6 +5093,45 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
+def _own_rows_naming(rows: list, user_id: str, named: Any, seen: set) -> list:
+    """The rows of ``rows`` that are ``user_id``'s own (a search can surface a family-visible row of another member: a sweep only ever takes
+    the caller's) and name the entity, in their text or in the owner's sentence they CITE ("I gave up the cello", ``memory_retire``: a
+    forgotten name must leave no byte of it either). ``named``: ``memory_forgotten.ForgetName``, the lock check's own test. Each id once: ``seen`` is read and added to. Pure otherwise; run in a worker thread."""
+    out = []
+    for r in rows:
+        rid = getattr(r, "id", "") or ""
+        md = getattr(r, "metadata", {}) or {}
+        if not rid or rid in seen or (md.get("user_id") != user_id and md.get("wing") != user_id):
+            continue
+        if named.takes(getattr(r, "text", "") or "") or named.takes(str(md.get("retire_quote") or "")):
+            seen.add(rid)
+            out.append(r)
+    return out
+
+
+async def _record_entity_forget(user_id: str, name: str, *, alias_confirmed: bool = False) -> None:
+    """The record of a forget of ``name``: the tombstone and the durable ledger. Never raises; the caller has checked the locks."""
+    # Tombstone FIRST — before the lookup — so every exit path is covered:
+    # a forget typed before the async extractor has even written the row
+    # ("no matches") is exactly the in-flight race the tombstone exists
+    # for (Greptile P1). Best-effort; an explicit re-teach clears it.
+    try:
+        from memory_tombstones import add as _tombstone_add
+        _tombstone_add(user_id, name)
+    except Exception as exc:
+        logger.warning("memory_forget_entity: tombstone failed (%s)", type(exc).__name__)
+    # ... and the DURABLE half: the hashed ledger (memory_forgotten) that the nightly digest, the idle
+    # pass and every other writer honour after the tombstone's 300 s have gone (ZMB F3). Written for
+    # every exit path too; best-effort (the tombstone above still shields the in-flight race).
+    try:
+        import memory_forgotten
+        await memory_forgotten.add(user_id, name, actor=user_id,
+                                   scope=memory_forgotten.SCOPE_ALIAS if alias_confirmed
+                                   else memory_forgotten.SCOPE_ENTITY)
+    except Exception as exc:
+        logger.warning("memory_forget_entity: forgotten ledger failed (%s)", type(exc).__name__)
+
+
 async def _note_forget_session(user_id: str) -> None:
     """A forget is about to run: the brain's own session history of this conversation still holds what is being forgotten, so the
     member's next brain turn starts a fresh sidecar session (forget_session; QA round 7). The epoch file is written on
@@ -5315,7 +5354,6 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         name = str(intent.slots.get("name", "")).strip()
         if not name:
             return "Who should I forget about? Give me the name and I'll do it."
-        await _note_forget_session(user_id)
         # an alias the owner CONFIRMED ("Did you also mean ...?" -> yes) takes this same path once; it never sweeps for aliases of an alias
         alias_confirmed = bool(intent.slots.get("alias_confirmed"))
         try:
@@ -5327,25 +5365,22 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             # Fail closed: guests have no memory store and must not be able to
             # trigger archive sweeps.
             return "I don't keep memories in guest sessions, so there's nothing for me to forget."
-        # Tombstone FIRST — before the lookup — so every exit path is covered:
-        # a forget typed before the async extractor has even written the row
-        # ("no matches") is exactly the in-flight race the tombstone exists
-        # for (Greptile P1). Best-effort; an explicit re-teach clears it.
+        # DECIDE before anything is recorded: a note a grown-up added for this member that names it is not theirs to forget, and the
+        # tombstone and the ledger below would hide it (and stop the grown-up adding it again) whatever the archive then refused.
+        # The member's curation lock is held from the check until the ledger is written, so no such note lands in between.
+        import memory_curation
+        import memory_space
+        _curation_lock = memory_curation._member_lock(user_id)
+        await _curation_lock.acquire()
         try:
-            from memory_tombstones import add as _tombstone_add
-            _tombstone_add(user_id, name)
-        except Exception as exc:
-            logger.warning("memory_forget_entity: tombstone failed (%s)", type(exc).__name__)
-        # ... and the DURABLE half: the hashed ledger (memory_forgotten) that the nightly digest, the idle
-        # pass and every other writer honour after the tombstone's 300 s have gone (ZMB F3). Written for
-        # every exit path too; best-effort (the tombstone above still shields the in-flight race).
-        try:
-            import memory_forgotten
-            await memory_forgotten.add(user_id, name, actor=user_id,
-                                       scope=memory_forgotten.SCOPE_ALIAS if alias_confirmed
-                                       else memory_forgotten.SCOPE_ENTITY)
-        except Exception as exc:
-            logger.warning("memory_forget_entity: forgotten ledger failed (%s)", type(exc).__name__)
+            refused = await memory_space.name_locked(user_id, name)
+            if refused:
+                logger.info("memory_forget_entity: user=%s refused before anything was written", user_id)
+                return refused
+            await _note_forget_session(user_id)
+            await _record_entity_forget(user_id, name, alias_confirmed=alias_confirmed)
+        finally:
+            _curation_lock.release()
         # The Zoe OS shadow's record naming the entity (os_shadow.py) goes BEFORE the first erase below: when the kernel cannot confirm,
         # nothing here is erased and the forget is not confirmed (the tombstone and the ledger above shield the name meanwhile; the
         # kernel forget is parked and saying it again redoes the whole forget). A no-op with no shadow state at all.
@@ -5448,26 +5483,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             logger.info("memory_forget_entity: lookup failed: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so nothing was changed."
         # Strict name anchoring: the row's text must contain the entity name as
-        # a whole word/phrase (case-insensitive). No stemming, no similarity.
-        from memory_forgotten import name_pattern as _forget_name_pattern
-        name_re = _forget_name_pattern(name)   # separator-blind between the words, like the ledger's tokens
+        # a whole word/phrase (as the ledger reads it). No stemming, no similarity.
+        from memory_forgotten import ForgetName
+        named = ForgetName(name)
         seen_ids: set[str] = set()
-        matches = []
-        for r in rows:
-            rid = getattr(r, "id", "") or ""
-            if not rid or rid in seen_ids:
-                continue
-            seen_ids.add(rid)
-            # Ownership guard: search can surface family-visible rows owned by
-            # another user; a forget sweep must only ever archive the CALLER's
-            # own rows.
-            _md = getattr(r, "metadata", {}) or {}
-            if _md.get("user_id") != user_id and _md.get("wing") != user_id:
-                continue
-            # ... or CITES the entity: a row retired by the owner's own sentence ("I gave up the cello") carries that
-            # sentence (memory_retire), and a forgotten name must leave no byte of it either
-            if name_re.search(getattr(r, "text", "") or "") or name_re.search(str(_md.get("retire_quote") or "")):
-                matches.append(r)
+        matches = await asyncio.to_thread(_own_rows_naming, rows, user_id, named, seen_ids)      # a regex per row: never on the loop
         # "Forgotten means forever" (owner, 2026-10-06): an archived row still holds the text and the name
         # (the document, ``review_note`` = "forget_entity:<name>", the audit trail's before/after). Erase
         # those rows for real - drawers, audit trail, and the bytes Chroma leaves in SQLite free pages, the
@@ -5498,14 +5518,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                         page = await svc.list_by_status(user_id=user_id, status=st, limit=1000, offset=off, strict=True)
                         if not page:
                             break
-                        for r in page:
-                            _md = getattr(r, "metadata", {}) or {}
-                            if (getattr(r, "id", "") and r.id not in seen_ids
-                                    and (_md.get("user_id") == user_id or _md.get("wing") == user_id)
-                                    and (name_re.search(getattr(r, "text", "") or "")
-                                         or name_re.search(str(_md.get("retire_quote") or "")))):
-                                erase_ids.append(r.id)
-                                seen_ids.add(r.id)
+                        erase_ids.extend(r.id for r in await asyncio.to_thread(_own_rows_naming, page, user_id, named, seen_ids))
                         if len(page) < 1000:
                             break
                         off += len(page)
