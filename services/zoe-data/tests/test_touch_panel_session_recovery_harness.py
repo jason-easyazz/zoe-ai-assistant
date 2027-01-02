@@ -65,7 +65,7 @@ def test_form_done_refusal_is_not_toasted_as_saved_and_boot_guard_stamps_the_han
     ex = (ROOT / "zoe-ui" / "dist" / "js" / "touch-ui-executor.js").read_text()
     i = ex.index("const confirmRes = await api('/api/ui/panel/form/confirm'")
     j = ex.index("showToast((confirmSaid && confirmSaid.result)", i)
-    assert "!confirmRes.ok" in ex[i:j] and "throw new Error" in ex[i:j], "a refused Done must throw before the 'saved' toast"
+    assert "!confirmRes.ok" in ex[i:j] and "throw refused;" in ex[i:j], "a refused Done must throw before the 'saved' toast"
     assert "'List saved'" not in ex and "'Event saved'" not in ex, "the page never words a save itself: the server says what happened"
     home = (ROOT / "zoe-ui" / "dist" / "touch" / "home.html").read_text()
     guard = home[: home.index("<style>")]
