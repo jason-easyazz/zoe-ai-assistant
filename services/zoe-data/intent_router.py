@@ -2975,6 +2975,8 @@ async def _detect_and_extract_intent(
             if structured:
                 if recurrence:
                     structured["recurrence"] = recurrence
+                if intent.name == "calendar_create":
+                    _settle_said_date(structured, intent.slots["raw"])
                 intent.slots = structured
                 _schedule_pi_shadow(
                     intent,
@@ -3022,20 +3024,38 @@ def _extract_simple_calendar_slots(text: str) -> Optional[dict]:
     try:
         import skybridge_service as _sky
 
-        parsed = _sky._calendar_create_from_text(str(text or ""), None)
+        text = str(text or "")
+        parsed = _sky._calendar_create_from_text(text, None)
+        day, ask = _sky._calendar_create_day(text, None)
+        if ask and (parsed or _sky._command_shaped(text, _sky._CREATE_VERBS)):
+            # a date was said that is not one real day: asked about here, never handed to the model to guess
+            return {"title": parsed[0] if parsed else "", "date_unread": ask}
         if not parsed:
             return None
         title, hhmm, day_offset = parsed
         slots: dict = {"title": title, "time": hhmm}
-        rng = _sky._calendar_date_from_text(f" {str(text).lower()} ", _sky._today())
-        if rng or day_offset:        # the small hours of "2 tonight" belong to the NEXT date
+        if day or day_offset:        # the small hours of "2 tonight" belong to the NEXT date
             from datetime import timedelta as _td
 
-            slots["date"] = ((rng[1] if rng else _sky._today()) + _td(days=day_offset)).isoformat()
+            slots["date"] = ((day or _sky._today()) + _td(days=day_offset)).isoformat()
         return slots
     except Exception as exc:  # noqa: BLE001 - the NLU path still follows
         logger.debug("simple calendar slots unavailable: %s", _exc_tag(exc))
         return None
+
+
+def _settle_said_date(slots: dict, text: str) -> None:
+    """The date in the member's own words decides, not the model's reading of it: a written date replaces the ``date`` slot; one
+    that does not exist, or a slot that is no real day, becomes ``date_unread`` (asked about) instead of today."""
+    import calendar_when
+
+    said = calendar_when.read(text, _zoe_now().date())
+    if said.kind == calendar_when.READ:
+        slots["date"] = said.day.isoformat()
+    elif said.kind == calendar_when.ASK:
+        slots["date_unread"] = said.line
+    elif slots.get("date") and not _parse_date(str(slots["date"]), today=_zoe_now().date()):
+        slots["date_unread"] = calendar_when.NOT_ONE_DAY
 
 
 _EXPLICIT_LIST_CMD_RE = re.compile(r"^(?:(?:can|could) you |please )?(?:add|put)\b")
@@ -4123,6 +4143,8 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     omitting it. Returns a confirming string on success; None only on genuine
     failure (so ok:false still means real failure)."""
     slots = intent.slots or {}
+    if slots.get("date_unread"):      # a date was said that is not one real day: nothing is written, she asks
+        return str(slots["date_unread"])
     title = str(slots.get("title") or "").strip()
     try:
         from calendar_service import BareTitle, is_bare_title
@@ -8032,6 +8054,10 @@ def _parse_date(raw: str, today: Optional["date"] = None) -> Optional[str]:
     explicit = _parse_explicit_date(re.sub(_LEADING_WEEKDAY_RE, "", raw), today)
     if explicit:
         return explicit
+    import calendar_when
+
+    if calendar_when.read(raw, today).kind == calendar_when.ASK:
+        return None      # "friday 31 february": a date that does not exist is not "the coming Friday"
 
     day_names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
     for i, name in enumerate(day_names):
@@ -8052,8 +8078,20 @@ _LEADING_WEEKDAY_RE = (
 
 def _parse_explicit_date(raw: str, today: "date") -> Optional[str]:
     """ISO for an explicit month+day ("october 3", "3rd of october", optional
-    year) or ISO date in `raw`, else None. A year-less date stays in `today`'s
+    year) or ISO date in `raw`, else None - also for a day that does not exist
+    ("february 31", "2027-02-31"). A year-less date stays in `today`'s
     year (callers such as reminders roll a past one forward)."""
+    from datetime import date as _date
+
+    iso = _explicit_date_words(raw, today)
+    try:
+        return _date.fromisoformat(iso).isoformat() if iso else None
+    except ValueError:
+        return None
+
+
+def _explicit_date_words(raw: str, today: "date") -> Optional[str]:
+    """The year, month and day the words give, as YYYY-MM-DD, NOT checked to be a real day."""
     raw = re.sub(r"^the\s+", "", raw)
     # "26/10", "7/8/2026", "7-8-26": numeric dates are household day-first (date_locale.py).
     # ISO (2026-10-05) is not a numeric-slash date and falls through to its own branch.
@@ -8071,7 +8109,7 @@ def _parse_explicit_date(raw: str, today: "date") -> Optional[str]:
         "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
     }
 
-    m = re.match(r"(\w+)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?", raw)
+    m = re.match(r"(\w+)\s+(\d{1,2})(?!\d)(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?", raw)
     if m:
         month_name, day, year = m.group(1), int(m.group(2)), m.group(3)
         month = months.get(month_name)
@@ -8089,7 +8127,7 @@ def _parse_explicit_date(raw: str, today: "date") -> Optional[str]:
 
     m = re.match(r"(\d{4})-(\d{2})-(\d{2})", raw)
     if m:
-        return raw
+        return m.group(0)
 
     return None
 
