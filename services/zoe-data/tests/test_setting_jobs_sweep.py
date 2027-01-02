@@ -51,6 +51,11 @@ def store_url(monkeypatch, tmp_path):
     scheduler.stop_scheduler()
 
 
+def _lines(caplog) -> list[str]:
+    """The sweep's own log lines (stopping a scheduler logs unrelated asyncio noise)."""
+    return [r.getMessage() for r in caplog.records if r.name == setting_jobs.__name__]
+
+
 def _start(add: tuple[str, ...] = (), *, due: bool = False, settle: float = 0.0) -> set[str]:
     """One life of the service: start, add jobs, stop. Returns the ids left in the store."""
     async def main():
@@ -86,11 +91,11 @@ def test_on_restart_off_restart_removes_only_that_job(store_url, monkeypatch, ca
     monkeypatch.setenv(name, off)
     caplog.set_level(logging.INFO, logger=setting_jobs.__name__)
     assert _start() == others
-    assert [r.getMessage().split(" (")[0] for r in caplog.records] == [
+    assert [line.split(" (")[0] for line in _lines(caplog)] == [
         f"setting_jobs: removed job(s) whose setting is off: {job_id}"]
 
     caplog.clear()
-    assert _start() == others and not caplog.records, "nothing left to remove: silent"
+    assert _start() == others and not _lines(caplog), "nothing left to remove: silent"
 
 
 @pytest.mark.parametrize("setting,fires", [("on", True), ("off", False)])
@@ -105,8 +110,7 @@ def test_a_job_already_due_does_not_fire_once_more_after_its_setting_went_off(st
 def test_an_unclaimed_job_is_kept_and_named_in_one_line(store_url, caplog):
     _start(("retired_feature_job", "ytmusic_cookie_refresh_2"))
     assert _start() == {"retired_feature_job", "ytmusic_cookie_refresh_2"}
-    lines = [r.getMessage() for r in caplog.records if r.name == setting_jobs.__name__]
-    assert lines == ["setting_jobs: 2 job(s) with no known owner, kept: retired_feature_job, ytmusic_cookie_refresh_2"]
+    assert _lines(caplog) == ["setting_jobs: 2 job(s) with no known owner, kept: retired_feature_job, ytmusic_cookie_refresh_2"]
 
 
 def test_a_setting_that_cannot_be_read_keeps_its_job_and_the_rest_are_still_swept(store_url, monkeypatch, caplog):
@@ -127,7 +131,7 @@ def test_a_store_error_is_one_line_and_startup_continues(store_url, monkeypatch,
     monkeypatch.setattr(setting_jobs, "select", broken)
     monkeypatch.setenv("ZOE_MUSIC_HISTORY", "off")
     assert _start(("music_history_observe",)) == {"music_history_observe"}
-    assert [r.getMessage() for r in caplog.records if r.name == setting_jobs.__name__] == [
+    assert _lines(caplog) == [
         "setting_jobs: sweep skipped (RuntimeError)"]
 
 
