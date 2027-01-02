@@ -1,7 +1,7 @@
 """Unit tests for the channel-agnostic deterministic core (fast_tiers.resolve).
 
 Pure logic — expert_dispatch / semantic_router / intent_router are monkeypatched,
-so no DB, no embeddings, no network. Mirrors tests/test_fast_path.py.
+so no DB, no embeddings, no network.
 """
 import asyncio
 import types
@@ -10,11 +10,10 @@ import pytest
 
 pytestmark = pytest.mark.ci_safe
 
-fast_tiers = pytest.importorskip("fast_tiers")
-fast_path = pytest.importorskip("fast_path")
-expert_dispatch = pytest.importorskip("expert_dispatch")
-semantic_router = pytest.importorskip("semantic_router")
-intent_router = pytest.importorskip("intent_router")
+import expert_dispatch  # noqa: E402 - a plain import: a module that is gone must fail this file, never skip it
+import fast_tiers  # noqa: E402
+import intent_router  # noqa: E402
+import semantic_router  # noqa: E402
 
 
 def _run(coro):
@@ -159,8 +158,8 @@ def test_explicit_kwargs_override_profile(monkeypatch):
     assert seen["write_ok"] is True
 
 
-def test_run_tier0_override_enables_tier0_on_voice(monkeypatch):
-    # voice defaults run_tier0=False; explicit run_tier0=True must enable Tier-0.
+def test_run_tier0_override_enables_tier0_without_a_profile(monkeypatch):
+    # No channel profile = Tier-0 off; an explicit run_tier0=True must enable it.
     _enable(monkeypatch)
     _stub_detect(monkeypatch, _fake_intent("time_query"))
 
@@ -168,8 +167,10 @@ def test_run_tier0_override_enables_tier0_on_voice(monkeypatch):
         return "It's 5 PM"
 
     monkeypatch.setattr(intent_router, "execute_intent", _fake_exec)
-    out = _run(fast_tiers.resolve("what time is it", "u", "s", channel="voice",
-                                  run_tier0=True))
+    off = _run(fast_tiers.resolve("what time is it", "u", "s",
+                                  router_decision={"domain": "chat", "score": 0.9}))
+    assert off is None
+    out = _run(fast_tiers.resolve("what time is it", "u", "s", run_tier0=True))
     assert out is not None and out.tier == "tier0" and out.reply == "It's 5 PM"
 
 
@@ -486,12 +487,8 @@ def test_tier0_error_swallowed_falls_through(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# 12: back-compat shim.                                                       #
+# 12: the outcome type callers read.                                          #
 # --------------------------------------------------------------------------- #
-def test_fast_path_resolve_is_fast_tiers_resolve():
-    assert fast_path.resolve is fast_tiers.resolve
-
-
 def test_turn_outcome_alias_is_dispatch_result():
     assert fast_tiers.TurnOutcome is expert_dispatch.DispatchResult
 
@@ -501,7 +498,8 @@ def test_turn_outcome_alias_is_dispatch_result():
 # --------------------------------------------------------------------------- #
 def test_profile_for_returns_copy():
     p = fast_tiers.profile_for("chat")
-    assert p == {"run_tier0": True, "allow_writes": False}
+    assert p == fast_tiers.CHANNEL_PROFILES["chat"]
+    assert p["run_tier0"] is True and p["allow_writes"] is False
     p["allow_writes"] = True
     assert fast_tiers.CHANNEL_PROFILES["chat"]["allow_writes"] is False  # copy, not ref
 
@@ -509,3 +507,22 @@ def test_profile_for_returns_copy():
 def test_profile_for_unknown_channel_empty():
     assert fast_tiers.profile_for("nope") == {}
     assert fast_tiers.profile_for(None) == {}
+
+
+# --------------------------------------------------------------------------- #
+# The dispatch context: extra keys pass through, the base fields always win.  #
+# --------------------------------------------------------------------------- #
+def test_extra_ctx_passes_through_but_cannot_overwrite_base_fields(monkeypatch):
+    _enable(monkeypatch)
+    seen = {}
+
+    async def _fake_dispatch(domain, text, ctx, *, write_ok=True):
+        seen.update(domain=domain, text=text, ctx=ctx)
+        return expert_dispatch.DispatchResult(domain=domain, reply="OK")
+
+    monkeypatch.setattr(expert_dispatch, "dispatch", _fake_dispatch)
+    _run(fast_tiers.resolve("what's the weather", "user-1", "sess",
+                            router_decision={"domain": "weather", "score": 0.95},
+                            extra_ctx={"user_id": "someone-else", "score": 0.0, "db": None, "panel_id": "p1"}))
+    assert (seen["domain"], seen["text"]) == ("weather", "what's the weather")
+    assert seen["ctx"] == {"user_id": "user-1", "session_id": "sess", "score": 0.95, "db": None, "panel_id": "p1"}

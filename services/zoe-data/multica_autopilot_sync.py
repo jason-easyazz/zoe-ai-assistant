@@ -10,6 +10,7 @@ to pick up schedule changes made in the Multica UI without restarting.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import logging
 import os
@@ -75,12 +76,18 @@ def _headers() -> dict[str, str]:
 
 # ── Multica API helpers ───────────────────────────────────────────────────────
 
+async def _http_client() -> httpx.AsyncClient:
+    """A client for one Multica call, BUILT off the event loop: the constructor reads and parses the CA bundle
+    synchronously (tens to hundreds of ms on this box, even for an http:// base URL), and the sync builds one per autopilot."""
+    return await asyncio.to_thread(httpx.AsyncClient, timeout=_TIMEOUT)
+
+
 async def get_multica_autopilots() -> list[dict]:
     """Fetch all autopilots from the Multica workspace. Returns [] on any error."""
     if not _is_configured():
         return []
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with await _http_client() as client:
             resp = await client.get(
                 f"{_MULTICA_BASE_URL}/api/autopilots",
                 params={"workspace_id": _MULTICA_WORKSPACE_ID},
@@ -104,7 +111,7 @@ async def get_autopilot_triggers(autopilot_id: str) -> list[dict]:
     if not _is_configured():
         return []
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with await _http_client() as client:
             resp = await client.get(
                 f"{_MULTICA_BASE_URL}/api/autopilots/{autopilot_id}",
                 params={"workspace_id": _MULTICA_WORKSPACE_ID},
@@ -391,7 +398,7 @@ async def close_stale_autopilot_wrappers(
     now = _dt.datetime.now(_dt.timezone.utc)
     for status in statuses:
         try:
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            async with await _http_client() as client:
                 resp = await client.get(
                     f"{_MULTICA_BASE_URL}/api/issues",
                     headers=_headers(),
@@ -497,7 +504,7 @@ async def _fire_autopilot_job(
         if not issue_id or not _is_configured():
             return
         try:
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            async with await _http_client() as client:
                 resp = await client.put(
                     f"{_MULTICA_BASE_URL}/api/issues/{issue_id}",
                     json={"status": status},
@@ -526,7 +533,7 @@ async def _fire_autopilot_job(
             if assignee_agent_id:
                 payload["assignee_id"] = assignee_agent_id
                 payload["assignee_type"] = "agent"
-            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+            async with await _http_client() as client:
                 resp = await client.post(
                     f"{_MULTICA_BASE_URL}/api/issues",
                     json=payload,
