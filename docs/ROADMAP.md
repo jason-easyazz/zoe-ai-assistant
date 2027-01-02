@@ -49,6 +49,9 @@ night model job cannot be proven. The self-improver has no key configured (#3048
 
 ## Owner decisions waiting (recommendation first)
 
+- **SAFETY ITEM, open until seen on the box:** a present-tense self-assessment question ("am I having a heart attack?",
+  "is this a stroke?") must get the fixed "call now" floor. The floor is merged, and `ZOE_MEDICAL_SELF_ASSESS` read `enforce` in the
+  process on 2 January 2027; not seen running. Record: [open-problems](knowledge/open-problems.md).
 - **Should an unrecognised voice asking how to use a hazard be told to ask a grown-up** (#2480 covers known and possible children
   only)? Yes: a wrongly refused adult is an annoyance, a wrongly answered child is the failure the floor exists to stop.
 - **Where connected-account secrets live:** in the credential broker, after the assistant's over-privileged service account is
@@ -84,9 +87,9 @@ In order. Each gets one owner yes or a replay before it goes live.
 1. **Zoe knows herself and you, on every turn.** Outcome: Zoe's main model gets two fixed blocks every turn: what she can and cannot do
    (the self-model's existing block, `self_model.build_block`, which nothing sends to the brain today), and a short summary of the person she
    is talking to, rebuilt nightly: the user-model card and the now card already do most of this and reach the brain behind their flags; open
-   the capability block is merged and off, #3061; promises are added from `commitments.py`; the emotional thread is an owner decision (the now card leaves affect out on purpose). Both stay byte-identical between turns so
+   promises are added from `commitments.py`; the emotional thread is an owner decision (the now card leaves affect out on purpose). Both stay byte-identical between turns so
    the brain's prompt cache is not wasted (measure cache reuse before and after). Number: "what can you do?" / "can you order groceries?"
-   answered from the real tool list with an honest no; no claimed tool she lacks. Owner yes 2026-12-05. Record: the Samantha / Muse work
+   answered from the real tool list with an honest no; no claimed tool she lacks. The capability block is merged and off (#3061). Owner yes 2026-12-05. Record: the Samantha / Muse work
    pack (#2793), item 3.
 2. **She learns from "that's wrong".** Outcome: a spoken "that's wrong" records which reply it was about, and a weekly reflection reads the
    feedback, corrections and misses and proposes changes for the owner to approve (never silent self-editing). State: feedback rows are

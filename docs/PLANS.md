@@ -29,8 +29,9 @@ Read from the running zoe-data process on 2 January. Only the flags named here a
 `scripts/maintenance/zoe_ground_truth.sh` before trusting any other line on this page about a flag. Switched on is not seen running.
 - **On:** `ZOE_FIRST_CLAUSE_RELEASE`, `ZOE_FIRST_SOUND_TOOL_ACK`, `ZOE_MEMORY_NOW_CARD`, `ZOE_MEMORY_IMPLICIT_SUPERSEDE`,
   `ZOE_MEDICAL_SELF_ASSESS` (`enforce`).
-- **Not set, so the code default applies:** `ZOE_ACK_CHAT`, `ZOE_ACK_CACHED`, `ZOE_SPECULATIVE_TURN`, `ZOE_STT_SNAP` (default
-  `shadow`), `ZOE_CAPABILITY_BLOCK`, `ZOE_COMMITMENTS` (default `shadow`), `ZOE_CHECK_PAGE`.
+- **Not set in that process:** `ZOE_ACK_CHAT`, `ZOE_ACK_CACHED`, `ZOE_SPECULATIVE_TURN`, `ZOE_CAPABILITY_BLOCK`,
+  `ZOE_CHECK_PAGE`.
+- **Not set, and running in shadow as the code ships them:** `ZOE_STT_SNAP`, `ZOE_COMMITMENTS`.
 - **Night:** the scheduled night window is uninstalled (owner, 2026-12-21; #3112). It is merged, not scheduled, so the jobs inside
   it ([night-mind](knowledge/night-mind.md), the 12B pass, struggle proposals) are not running on a timer.
 
