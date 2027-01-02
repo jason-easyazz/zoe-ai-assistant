@@ -21,7 +21,7 @@ pytestmark = pytest.mark.ci_safe
 REPO = Path(__file__).resolve().parents[2]
 SCOPE = REPO / "tools" / "ci" / "changed_scope.py"
 GATE = "needs.changes.outputs.docs_only != 'true'"
-HEAVY = ("zoe-auth", "zoe-data-shard", "unit-shard", "collect", "zoe-data-py312")
+HEAVY = ("zoe-auth", "zoe-data-shard", "unit-shard", "collect", "zoe-data-py312-shard")
 
 
 def _spec() -> dict:
@@ -92,6 +92,15 @@ def test_every_heavy_job_gates_each_step_on_changes():
         for s in jobs[j]["steps"]:
             cond = str(s.get("if", ""))
             assert GATE in cond or "steps.deps.outcome == 'success'" in cond, (j, s.get("name") or s.get("uses"))
+
+
+def test_the_py312_verdict_job_does_no_work_on_a_docs_pr_but_still_concludes():
+    job = _spec()["jobs"]["zoe-data-py312"]
+    *work, verdict = job["steps"]
+    for s in work:
+        cond = str(s.get("if", ""))
+        assert GATE in cond or "steps.deps.outcome == 'success'" in cond, s.get("name") or s.get("uses")
+    assert str(verdict["if"]).replace(" ", "") == "${{always()}}"
 
 
 def test_docs_prs_still_run_structure_checks_and_the_canary():

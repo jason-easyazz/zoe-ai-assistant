@@ -486,7 +486,7 @@ def test_shell_wrapper_is_the_entrypoint(repo):
 def test_lanes_mirror_validate_workflow():
     """The lanes must stay what validate.yml runs (dir, marker, PYTHONPATH), or local selection drifts from CI."""
     wf = (REPO / ".github/workflows/validate.yml").read_text()
-    job = wf.split("\n  zoe-data-py312:")[0]
+    job = wf.split("\n  zoe-data-py312-shard:")[0]
     lanes = {ln.name: ln for ln in at.LANES}
     assert set(lanes) == {"zoe-data", "tests-unit", "zoe-auth", "ha-bridge", "people-mempalace", "people-graph-pg",
                           "panel-queue-pg"}

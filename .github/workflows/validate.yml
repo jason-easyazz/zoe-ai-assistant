@@ -19,7 +19,7 @@ jobs:
   #
   # `changes` decides whether a pull request touches only plain documentation (tools/ci/changed_scope.py: .md files under
   # docs/ or at the repo root that no test or tool names, never AGENTS.md/CLAUDE.md, never docs/research/). When it does,
-  # the heavy lanes - zoe-auth, the zoe-data and tests/unit shards, the collect proof and the informational py312 job - skip
+  # the heavy lanes - zoe-auth, the zoe-data and tests/unit shards, the collect proof and the informational py312 shards - skip
   # their install and test STEPS (the jobs still run and conclude `success` in seconds, so `validate`'s rule that every
   # needed job must SUCCEED is unchanged and not weakened), and `validate` skips the shard-ledger proof (there is nothing to
   # partition). What still runs on a docs PR: `checks` (validate_structure, critical files, actionlint, Alembic), the
@@ -606,15 +606,24 @@ jobs:
   # required only after it has shown itself stable (the same path `deps-resolvable` is on). Adding a required
   # context is a branch-protection change, which is the owner's.
   #
-  # Deliberately NOT sharded (2026-11-10): it is informational, so its ~25 min never holds a merge, and four more
-  # runners per PR would push concurrent PRs past the account's parallel-job limit and queue the REQUIRED shards.
+  # SHARDED like the required lane (2027-01-02): unsharded it took 35-41 min against a 40-min step limit and timed out on
+  # most runs with no failing test, so a red here said nothing. Same plugin, weights and count as `zoe-data-shard`
+  # (tests/unit/test_ci_instrument_honesty.py asserts the lane commands are equal). `max-parallel: 2` keeps the reason it
+  # was once left unsharded: in a burst of PRs the account's parallel-job limit queues jobs for minutes, and this lane
+  # must not take four runners from the REQUIRED shards.
   #
-  # Same deps action and lane command as the zoe-data shards minus the split (tests/unit/test_ci_instrument_honesty.py
-  # asserts it). NO Postgres service and no migrations: the ci_safe zoe-data lane is database-free by contract.
-  zoe-data-py312:
+  # Its ledgers are named `py312-*`, in `py312-shard-ledger-*` artifacts, so `validate`'s `shard-ledger-*` download never
+  # picks them up. NO Postgres service and no migrations: the ci_safe zoe-data lane is database-free by contract.
+  zoe-data-py312-shard:
+    name: zoe-data py312 (${{ matrix.group }}/4)
     runs-on: ubuntu-latest
     needs: [changes]
-    timeout-minutes: 70
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        group: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@v7
@@ -627,9 +636,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Lane — zoe-data (ci_safe) on Python 3.12
+      - name: Lane — zoe-data (ci_safe) on Python 3.12 shard
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        timeout-minutes: 40
+        timeout-minutes: 25
         run: |
           python3 --version
           pytest services/zoe-data/tests -m ci_safe \
@@ -637,13 +646,86 @@ jobs:
             --ignore=services/zoe-data/tests/samantha_live \
             --maxfail=200 -q \
             --override-ini="asyncio_mode=auto" \
+            -p pytest_shard_ledger \
+            --shard-count 4 --shard-index ${{ matrix.group }} --shard-weights=tools/ci/shard_weights.json \
             --durations=50 --durations-min=1.0
         env:
-          PYTHONPATH: ${{ github.workspace }}/services/zoe-data
+          PYTHONPATH: ${{ github.workspace }}/services/zoe-data:${{ github.workspace }}/tools/ci
           ZOE_DATA_DB: ":memory:"
           ZOE_MEMORY_STARTUP_STRICT: "false"
-          # Same env as the required shards minus the shard plumbing (tests/unit/test_ci_instrument_honesty.py pins it).
+          # Same env as the required shards, ledger path aside (tests/unit/test_ci_instrument_honesty.py pins it).
           ZOE_PRIVACY_CANARY_KEY: ${{ secrets.ZOE_PRIVACY_CANARY_KEY }}
+          PYTEST_SHARD_LEDGER: ${{ runner.temp }}/ledger/py312-${{ matrix.group }}.json
+
+      - name: Upload shard ledger
+        if: ${{ always() && needs.changes.outputs.docs_only != 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: py312-shard-ledger-${{ matrix.group }}
+          path: ${{ runner.temp }}/ledger/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+  # The 3.12 lane's ONE conclusion, under the name it always had. Like `validate` it is `always()` and red unless the
+  # shards SUCCEEDED and their ledgers partition the full selection, collected here on 3.12 itself (not borrowed from the
+  # 3.10 `collect` job, whose tree could differ by interpreter).
+  zoe-data-py312:
+    needs: [changes, zoe-data-py312-shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+        if: ${{ needs.changes.outputs.docs_only != 'true' }}
+
+      - name: Install CI deps (slim list + lane deps)
+        if: ${{ needs.changes.outputs.docs_only != 'true' }}
+        id: deps
+        uses: ./.github/actions/ci-deps
+        with:
+          python-version: '3.12'
+
+      - name: Collect — zoe-data (ci_safe) on Python 3.12, full selection
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          pytest services/zoe-data/tests -m ci_safe \
+            --ignore=services/zoe-data/tests/samantha_live \
+            -q --collect-only \
+            --override-ini="asyncio_mode=auto" \
+            -p pytest_shard_ledger | tail -n 3
+        env:
+          PYTHONPATH: ${{ github.workspace }}/services/zoe-data:${{ github.workspace }}/tools/ci
+          ZOE_DATA_DB: ":memory:"
+          ZOE_MEMORY_STARTUP_STRICT: "false"
+          ZOE_PRIVACY_CANARY_KEY: ${{ secrets.ZOE_PRIVACY_CANARY_KEY }}
+          PYTEST_SHARD_LEDGER: ${{ runner.temp }}/ledger/full-py312.json
+
+      - name: Download shard ledgers
+        if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: py312-shard-ledger-*
+          path: ledgers
+          merge-multiple: true
+
+      - name: Every collected test ran in exactly one shard
+        if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+        run: |
+          python3 tools/ci/shard_ledger.py verify --lane zoe-data-py312 --full "$RUNNER_TEMP/ledger/full-py312.json" \
+            --expect-shards 4 ledgers/py312-*.json
+
+      - name: The shards must have SUCCEEDED (skipped / cancelled / failed = red)
+        if: ${{ always() }}
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          SHARDS: ${{ needs.zoe-data-py312-shard.result }}
+        run: |
+          echo "changes: $CHANGES, shards: $SHARDS"
+          [ "$CHANGES" = "success" ] && [ "$SHARDS" = "success" ]
 
   # Are the dependency manifests still SATISFIABLE, and do their load-bearing
   # ceilings still hold?
