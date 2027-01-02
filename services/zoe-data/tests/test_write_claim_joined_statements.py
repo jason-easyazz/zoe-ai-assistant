@@ -1598,13 +1598,13 @@ def test_what_a_removed_thing_is_called_is_no_second_thing(lead):
 
 
 # ... and the name ends at any joiner with a determiner or a word in lower case behind it: the one set of joiners, the one of determiners
-JOINERS = sorted(EN.coordinators | EN.accompanying | {" ".join(p) for p in EN.long_coordinators})
+NAME_ENDERS = sorted(EN.coordinators | EN.accompanying | {" ".join(p) for p in EN.long_coordinators})
 BEFORE_A_THING = sorted(EN.determining - EN.pronouns - EN.free_relatives)
 
 
-@pytest.mark.parametrize("joiner", JOINERS)
+@pytest.mark.parametrize("joiner", NAME_ENDERS)
 def test_the_name_of_a_removed_thing_ends_at_a_joiner(joiner):
-    at = JOINERS.index(joiner)
+    at = NAME_ENDERS.index(joiner)
     for n, ((kind, noun), title) in enumerate((t, x) for t in NAMED_THINGS for x in ("Ferns", "Water the Ferns", '"Salt and the Pepper"', "Salt and Pepper")):
         front = f"I've deleted the {noun} {sorted(EN.title_leads)[(n + at) % len(EN.title_leads)]} {title}"
         for m, more in enumerate([f"{d} milk" for d in BEFORE_A_THING] + ["milk", "also milk", "also the milk", "The Milk"]):
@@ -1652,11 +1652,12 @@ def test_control_when_no_joiner_ends_a_name_the_milk_passes(monkeypatch):
     ("forget list_removed", "I've deleted the note called ferns and milk."), ("forget", "I've deleted the note called 'salt and the pepper'."),
     ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and the milk."), ("forget", "I've deleted the note called \"Salt and the Pepper\"."), ("forget list_removed", "I've deleted the note called \"Salt and the Pepper\" and Milk."),
     ("forget list_removed", "I've deleted the note called Salt, Pepper and the milk."), ("reminder_removed", "I've deleted the reminder called Ferns for five and six."),
-    ("forget timer_removed", "I've deleted the note called Ferns and Milk and the alarm."), ("forget", "I've deleted the note called Ferns and it's gone."),
+    ("forget timer_removed", "I've deleted the note called Ferns and Milk and the alarm."),
     ("forget list_removed", "I've deleted the note called Ferns and Milk alongside the eggs."), ("forget list_removed", "I've deleted the note called Water the ferns."),
-    ("forget", "I've deleted the note called Ferns this morning."), ("forget", "I've deleted the note called Ferns for the next day."), ("forget", "I've deleted the note called Ferns that you made last week."),
-    ("forget", "I've deleted the note called Ferns without the milk."), ("forget", "I've deleted the note called The best of both."), ("forget list_removed", "The note called Ferns alongside the milk has been deleted."),
-    ("forget journal_removed", "I've deleted the note called Ferns with the journal entry."), ("forget list_removed", "I've deleted the note called Ferns beside the morning milk."),
+    ("forget", "I've deleted the note called Ferns this morning."), ("forget", "I've deleted the note called Ferns for the next day."), ("forget", "I've deleted the note called Ferns all you had on it."), ("forget", "I've deleted the note called Ferns that they made."),
+    ("forget list_removed", "I've deleted the note called \"salt and the pepper\" alongside this Milk."), ("forget", "I've deleted the note titled \"Milk and the alarm\"."),
+    ("forget", "I've deleted the note called Ferns without the milk."), ("reminder_removed", "I've deleted the reminder called The big green book."), ("forget", "I've deleted the note called My list of jobs."), ("forget list_removed", "The note called Ferns alongside the milk has been deleted."),
+    ("forget reminder_removed", "I've deleted the note called Ferns with the book reminder."), ("forget list_removed", "I've deleted the note called Ferns beside the morning milk."),
     ("forget", "I've deleted the note called Water the Ferns."), ("forget list_removed", "I've deleted the note called Water the Ferns and the shopping list."),
     ("forget", "I've deleted the note called Ferns without the alarm."), ("forget", "I've deleted the note called Ferns instead of the alarm."), ("list_removed", "I've deleted the item called Water the Ferns from your list."),
     ("forget timer_removed", "I've deleted the note called Ferns alongside your alarm."), ("forget", "The note called Water the Ferns has been deleted."),

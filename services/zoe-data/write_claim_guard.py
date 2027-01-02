@@ -1052,8 +1052,6 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             if not (set(toks[k:end]) & lang.universals and _has_topic(toks[k:end], lang)):
                 region = [(t, m) for t, m in region if not k - called <= m < end]       # (the name, and the "called" in front of it)
     behind = _behind_a_name(toks, titles, capitals, lang)
-    joining = {m for k in behind if " ".join(toks[k - 2:k]) in lang.accompanying for m in (k - 2, k - 1)}
-    region = [(min(lang.coordinators) if k in joining else t, k) for t, k in region]         # "called Ferns ALONG WITH the milk": one more "and"
     parts, joins, commas, fresh = [[]], [""], [False], {0: False}
     for t, k in region:
         if t in lang.coordinators or (k in breaks | behind and parts[-1]):
@@ -1148,7 +1146,7 @@ def _behind_a_name(toks: list, titles: frozenset, capitals: frozenset, lang: "_L
                 ends = (quoted or t in lang.determining or lower) and not (_is_time(toks, k, lang) and _is_time(toks, k - 2, lang))      # "for five AND SIX"
             else:
                 ends = (quoted or lead + 1 in capitals) and t in lang.determining - lang.pronouns and k + 1 < len(toks) and (quoted or k + 1 not in capitals) \
-                    and not (toks[k + 1] in lang.subjects | lang.second_person | lang.auxiliaries or time_(k + 1) or set(toks[max(lead + 1, k - 2):k]) & lang.exceptions)
+                    and not (toks[k + 1] in lang.subjects | lang.second_person | lang.relative_subjects | lang.auxiliaries or time_(k + 1) or set(toks[max(lead + 1, k - 2):k]) & lang.exceptions)
             if ends:
                 out.add(k)
                 lead = -1
