@@ -603,6 +603,7 @@ class _Unit:
     padded: str
     names: frozenset            # the capitalised words, folded
     titles: frozenset           # the words in quotes or behind a colon
+    capitals: frozenset         # the indexes of the capitalised words
     breaks: frozenset
     assured: bool
     standing: bool
@@ -617,7 +618,7 @@ def _unit(text: str, lang: "_Lang", carried, *, standing, **turn) -> _Unit:
     padded = " " + " ".join(toks) + " "
     while toks and toks[0] in lang.discourse:
         toks = toks[1:]
-    return _Unit(lang=lang, text=text, parts=_parts(text, lang, carried, turn["forget_turn"])[0], padded=padded, names=_names(text), titles=_titles(text), breaks=_breaks(text),
+    return _Unit(lang=lang, text=text, parts=_parts(text, lang, carried, turn["forget_turn"])[0], padded=padded, names=_names(text), titles=_titles(text), capitals=frozenset(_capitals(text)), breaks=_breaks(text),
                  assured=any(_has_phrase(padded, w) for w in lang.assurance_words),
                  # a leading temporal clause makes the whole unit a plan ("After I've added milk, I'll set a reminder")
                  standing=bool(standing and lang.standing_promises and not (toks and toks[0] in lang.temporal_firsts)), **turn)
@@ -729,7 +730,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
                 # promise into a list / calendar write that needs a different receipt.
                 removal = p_action == "remove" or p_kind == "forget"
                 kinds = _removal_kinds(toks, i, lang, breaks=local, forget_turn=forget_turn, beside=beside, names=ctx.names,
-                                    titles=frozenset(k - offset for k in ctx.titles)) if removal \
+                                    titles=frozenset(k - offset for k in ctx.titles), capitals=frozenset(k - offset for k in ctx.capitals)) if removal \
                     else (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
                     else _named_kinds(_own_words(toks, i, local, lang, after), lang, tok)
                 if not kinds:
@@ -788,7 +789,7 @@ def _read_part(ctx: _Unit, n: int, prev_claimed: bool, *, beside: frozenset = fr
             # description; only "now" / "for you" (or a first-person subject: "I'm adding") makes it Zoe's own write.
             continue
         kinds = _removal_kinds(toks, i, lang, breaks=local, passive=not active, forget_turn=forget_turn, beside=beside, names=ctx.names,
-                                    titles=frozenset(k - offset for k in ctx.titles)) if removal \
+                                    titles=frozenset(k - offset for k in ctx.titles), capitals=frozenset(k - offset for k in ctx.capitals)) if removal \
             else (verb_kind,) if own else _named_kinds(_own_words(toks, i, local, lang, after), lang, tok)
         # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
         implied = bool(progressive and implied_kind and cued)
@@ -1024,7 +1025,7 @@ def _negates_object(toks: list, i: int, lang: "_Lang") -> bool:
 
 
 def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), passive: bool = False, forget_turn=False,
-                   beside: frozenset = frozenset(), names: frozenset = frozenset(), titles: frozenset = frozenset()) -> tuple:
+                   beside: frozenset = frozenset(), names: frozenset = frozenset(), titles: frozenset = frozenset(), capitals: frozenset = frozenset()) -> tuple:
     """THE classifier of a removal: the RECEIPT kinds the removal verb at ``toks[i]`` claims, () when it claims none of Zoe's. Every
     removal judgement calls this one and none reads the object itself. The object (or passive subject) is split on "and" / commas;
     each conjunct is read by its OWN head noun (``_conjunct_kind``) and every kind needs its own receipt. ``breaks``: the indexes in
@@ -1045,21 +1046,26 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
         aux -= bool(aux and toks[aux - 1] in lang.auxiliaries | {"have", "has"})
         region = [(t, k) for k, t in enumerate(toks) if k < aux] + region
     for k in sorted(titles):                                # 'the reminder "WATER THE FERNS"', "the reminder: WATER THE FERNS": what it says
-        if k - 1 not in titles and k > i + 1 and any(_store_run(toks, m, toks[i], lang) == k for m in range(i + 1, k)):
+        called = i + 1 < k <= len(toks) and toks[k - 1] in lang.title_leads
+        if k - 1 not in titles and k > i + 1 and (called or any(_store_run(toks, m, toks[i], lang) == k for m in range(i + 1, k))):
             end = next((m for m in range(k, len(toks)) if m not in titles), len(toks))
             if not (set(toks[k:end]) & lang.universals and _has_topic(toks[k:end], lang)):
-                region = [(t, m) for t, m in region if not k <= m < end]
-    parts, joins, commas = [[]], [""], [False]
+                region = [(t, m) for t, m in region if not k - called <= m < end]       # (the name, and the "called" in front of it)
+    behind = _behind_a_name(toks, titles, capitals, lang)
+    joining = {m for k in behind if " ".join(toks[k - 2:k]) in lang.accompanying for m in (k - 2, k - 1)}
+    region = [(min(lang.coordinators) if k in joining else t, k) for t, k in region]         # "called Ferns ALONG WITH the milk": one more "and"
+    parts, joins, commas, fresh = [[]], [""], [False], {0: False}
     for t, k in region:
-        if t in lang.coordinators or (k in breaks and parts[-1]):
+        if t in lang.coordinators or (k in breaks | behind and parts[-1]):
             if parts[-1]:
                 parts.append([])
                 joins.append("")
                 commas.append(False)
             commas[-1] = commas[-1] or k in breaks
-            joins[-1] = "and" if t in lang.coordinators else (joins[-1] or ",")
+            joins[-1] = "and" if t in lang.coordinators or k in behind else (joins[-1] or ",")
             if t in lang.coordinators:
                 continue
+        fresh[len(parts) - 1] = k in behind if not parts[-1] else fresh[len(parts) - 1]
         parts[-1].append(t)
     for n, part in enumerate(parts):
         if n and joins[n] == ",":
@@ -1068,6 +1074,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
     whole = [_things_in(part, toks[i], lang, names) if part else [part] for part in parts]        # "the reminder ALONG WITH everything about ..."
     straight = [n and joins[n] == "and" and not m for n, things in enumerate(whole) for m in range(len(things))]      # the "and" itself, not "along with"
     commas = [c for c, things in zip(commas, whole) for _ in things]
+    renewed = [fresh.get(n, False) and not m for n, things in enumerate(whole) for m in range(len(things))]
     joins = [j if not m else "and" for j, things in zip(joins, whole) for m in range(len(things))]
     parts = [thing for things in whole for thing in things]
     copulas = lang.passive_state | lang.passive_past | lang.passive_done
@@ -1082,7 +1089,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             break                                          # a new statement, or a contrast ("not the other one")
         kind, contained = _conjunct_kind(part, toks[i], lang, forget_turn)
         determined = part[0] in lang.determining
-        if item and not contained and not (kind not in (BARE, None, "") and _singled_out(part, lang)):
+        if item and not contained and not renewed[n] and not (kind not in (BARE, None, "") and _singled_out(part, lang)):
             more = n + 1 < len(parts) and parts[n + 1] and straight[n + 1]
             if straight[n] and (listing or not commas[n]) and _same_sort(item, part, lang):
                 listing = False
@@ -1098,7 +1105,7 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
             listed = joins[n] == "and" or (determined and "and" in joins[n + 1:])
             if not listed or all(lang.is_modifier(t, by_suffix=True) or t in lang.when_words for t in part):
                 continue                                   # an aside (", as you asked", "and now")
-        read.append((kind, contained, determined))
+        read.append((kind, contained, determined or renewed[n]))
     for n in range(len(read) - 2, -1, -1):
         if read[n][0] == BARE and read[n + 1][1]:
             read[n] = (read[n + 1][0], True, read[n][2])
@@ -1122,6 +1129,32 @@ def _removal_kinds(toks: list, i: int, lang: "_Lang", *, breaks=frozenset(), pas
         if kind and kind not in out:
             out.append(kind)
     return tuple(out)
+
+
+def _behind_a_name(toks: list, titles: frozenset, capitals: frozenset, lang: "_Lang") -> frozenset:
+    """The indexes where the name a thing is CALLED has ended: behind any joiner with a determiner or a word in lower case next ("called Ferns
+    along with THE MILK", "... and MILK"), and in a name that opens with a capital at a determiner with a word in lower case next, whatever joins
+    it ("called Ferns alongside THE MILK"). "Salt and PEPPER" goes on, so does "Water THE FERNS"; a name in quotes ends with them. What was left
+    alone ("without the milk"), a time ("this morning") and a clause about the thing ("that you made") name nothing more."""
+    def time_(k: int) -> bool:
+        k += toks[k] in lang.time_openers
+        return k < len(toks) and toks[k] in lang.when_words | lang.time_units and (
+            k + 1 == len(toks) or toks[k + 1] in lang.attaching | lang.coordinators | lang.auxiliaries)
+    out, lead, quoted = set(), -1, False                    # ``lead``: where the "called" of the name being read stands
+    for k, t in enumerate(toks):
+        if lead >= 0 and k not in titles and k > lead + 1:
+            lower = k not in capitals
+            if toks[k - 1] in lang.coordinators or " ".join(toks[k - 2:k]) in lang.accompanying:
+                ends = (quoted or t in lang.determining or lower) and not (_is_time(toks, k, lang) and _is_time(toks, k - 2, lang))      # "for five AND SIX"
+            else:
+                ends = (quoted or lead + 1 in capitals) and t in lang.determining - lang.pronouns and k + 1 < len(toks) and (quoted or k + 1 not in capitals) \
+                    and not (toks[k + 1] in lang.subjects | lang.second_person | lang.auxiliaries or time_(k + 1) or set(toks[max(lead + 1, k - 2):k]) & lang.exceptions)
+            if ends:
+                out.add(k)
+                lead = -1
+        if t in lang.title_leads:
+            lead, quoted = k, k + 1 in titles
+    return frozenset(out)
 
 
 def _description(part: list, lang: "_Lang") -> tuple:

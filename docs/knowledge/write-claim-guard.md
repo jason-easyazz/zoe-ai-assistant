@@ -262,7 +262,11 @@ removed.
   receipt only. The denials are the rows `negations` and `joined_denials`; one ends with its own store, so "not to your list BUT TO YOUR
   DIARY" needs the diary's.
 * **What a removed thing is called belongs to it** (row `title_leads`, `_unaccounted`). "I've deleted the note CALLED Water the Ferns" is one
-  removal. The name ends at a store's noun with a determiner of its own ("... and the shopping list", "... alongside your alarm").
+  removal. The name ends (`_behind_a_name`) at any
+  joiner (`coordinators`, `long_coordinators`, `accompanying`) with a determiner or a word in lower case behind it ("... along with THE
+  MILK", "... and MILK": a list removal too); in a name that opens with a capital, at any determiner with a word in lower case behind it
+  ("... alongside THE MILK"); at its closing quote; and at a store's noun with a determiner of its own ("... next to your alarm"). "Salt and
+  PEPPER" and "Water THE FERNS" go on with it. "Without the milk", "this morning" and "that you made" name no further thing.
 * **Evidence of a completed write is a row written this turn.** A queued capture (`pending_capture`) backs a PROMISE ("I'll remember
   that") and never a completed clause (`Claim.done_kinds`). The capture runs after the reply, up to about a minute later, so no path
   can wait for it: the claim becomes `honest_pending`, which is true whether the capture then stores something or nothing. It is not
