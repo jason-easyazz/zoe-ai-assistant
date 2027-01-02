@@ -14,7 +14,8 @@
   it. NO resolves it and counts ``forget_alias|owner_declined`` in the reject ledger. Unanswered, the alias stays exactly as it is.
 * PRIVACY: a question row holds the candidate, never the forgotten name, and is scrubbed once answered. Counts only are logged.
 
-Flag ``ZOE_FORGET_ALIAS_SWEEP``: ``on`` (default) | ``shadow`` (find and count, never ask) | ``off``. Best-effort: never raises into a forget.
+Flag ``ZOE_FORGET_ALIAS_SWEEP``: ``on`` (default) | ``shadow`` (find and count, never ask) | ``off`` | ``offer`` (``on``, and a forget whose
+words matched nothing asks about what it found: ``forget_offer``). Best-effort: never raises into a forget.
 """
 from __future__ import annotations
 

@@ -183,6 +183,10 @@ nothing removed, say it with the words you used), never "nothing saved"; a read 
 alone: the reach is unchanged, a reworded description is still not forgotten by those words (the one-row forget follows in its own
 pull request). Pinned by `tests/test_forget_nothing_saved_floor.py`.
 
+**Asking about what it found (#3163, `ZOE_FORGET_ALIAS_SWEEP=offer`, off by default).** With that value the same candidates become a question
+to their owner: "I found this: ... Shall I forget it?" (or "which one"), and a clear yes in the next turn forgets that row through the
+Memories page's own forget (`memory_space.forget_row`). The reach of a forget's words is unchanged. Rules: `services/zoe-data/forget_offer.py`.
+
 A topic forget retracts only turns that said the fact, never a forget request (chat notes the request before the forget runs), and
 when only turns match while a row written from one of them is stored in words the topic lacks, nothing is changed and the same
 "couldn't tell" sentence is the reply: "it won't be kept" is said only when no such row is left. A row with no link to its turn (no

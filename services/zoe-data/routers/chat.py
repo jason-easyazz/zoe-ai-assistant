@@ -9,6 +9,7 @@ Tiered architecture (Jetson + Pi):
   Always active; the OpenClaw / Hermes lanes are retired and removed.
 """
 import asyncio
+import contextlib
 import concurrent.futures
 import contextvars
 import json
@@ -1143,12 +1144,24 @@ async def _forget_first(message: str, user_id: str, session_id: str, channel: st
     try:
         import forget_route
 
-        if untrusted_content.untrusted_source_in(message) or forget_route.decide(message) is None:
+        fenced = untrusted_content.untrusted_source_in(message)
+        offers = forget_route.offers_on()
+        if offers:      # the yes, no or "the second one" to what a forget just asked; any other turn ends that question
+            import forget_offer
+
+            if fenced:
+                forget_offer.drop(session_id)
+            elif await forget_offer.heard(session_id, message):
+                answered = await forget_offer.answer(session_id, message, user_id, session_id=session_id)
+                if answered is not None:
+                    return answered
+        if fenced or forget_route.decide(message) is None:
             return None
         import fast_tiers
 
-        return (await fast_tiers.resolve(message, user_id, session_id, channel=channel)
-                or await forget_route.answer(message, user_id, lane=channel))
+        with forget_offer.may_ask(session_id, spoken=False) if offers else contextlib.nullcontext():
+            return (await fast_tiers.resolve(message, user_id, session_id, channel=channel)
+                    or await forget_route.answer(message, user_id, lane=channel))
     except Exception as exc:  # noqa: BLE001 - never breaks a turn
         logger.warning("chat forget route failed (non-fatal): %s", type(exc).__name__)
         return None

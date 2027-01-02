@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import random
 import base64
 import contextvars
@@ -4799,9 +4800,9 @@ async def voice_command(
     async def _answer_from_tier(_xresult, intent: Optional[str] = None) -> dict:
         """Speak, save and return a deterministic tier's reply (the shared core's `DispatchResult`)."""
         reply_text = _xresult.reply
-        if getattr(_xresult, "tier", "") != "transcript_check":     # the ask's own answer never carries a second ask
+        if getattr(_xresult, "tier", "") not in ("transcript_check", "forget_offer"):     # an ask, or its answer, never carries a second ask
             reply_text = await _transcript_check.append_to_reply(reply_text, text, effective_user, session_id)
-        if getattr(_xresult, "tier", "") not in ("transcript_check", "pull", _notification_tail.TIER):   # one line per reply; the pull says it
+        if getattr(_xresult, "tier", "") not in ("transcript_check", "forget_offer", "pull", _notification_tail.TIER):   # one line per reply; the pull says it
             # never on a replay instrument's turn (the ``replay-`` panel ids the harness uses): the streaming path's replay_isolation rule
             reply_text = await _notification_tail.append_to_reply(reply_text, text, effective_user, session_id,
                                                                   replay=_suppress_ui_broadcast(panel_id))
@@ -4842,10 +4843,11 @@ async def voice_command(
     # ── Pass 3 B3/B4: scope gate + PIN challenge ─────────────────────────────
     _UNREAD_INTENT = object()
 
-    async def _scope_gate(scope_intent: Any = _UNREAD_INTENT, *, forget: str = "") -> Optional[dict]:
+    async def _scope_gate(scope_intent: Any = _UNREAD_INTENT, *, forget: str = "", proven: bool = False) -> Optional[dict]:
         """The reply that ends the turn when its speaker may not have what it asks for (blocked role, PIN challenge), else None.
         ``forget``: the intent the forget route has claimed the turn as. WHO is asking is settled as for anything personal (nobody known = the PIN
         challenge), but no role setting is asked: a person can always forget their own things, and that is all the route reaches.
+        ``proven``: a sign-in at the panel does not say who spoke; this turn's own voice, PIN replay or session must.
         DECIDE, then record, then act: a record or a step of the answer that fails never changes what was decided."""
         # Check if this utterance needs a known user. If so, and we have none,
         # challenge via panel_auth rather than leaking personal data to guest.
@@ -4858,7 +4860,7 @@ async def voice_command(
         _known = "auth_ok" if _scope_identity_user else "guest_allowed"
         if forget:                       # nothing is looked up, so nothing can fail: who is asking is the whole question
             _scope_name, _scope_action, _scope_allowed = "user_scoped", forget, True
-            _verdict = _known if _scope_identity_user else "auth_required"
+            _verdict = _known if (_voice_principal.proven if proven else _scope_identity_user) else "auth_required"
         else:
             try:
                 from voice_scope import classify as _vscope
@@ -4942,6 +4944,24 @@ async def voice_command(
     async def _claimed_forget() -> Optional[dict]:
         """The answer when these words are a forget instruction (``forget_route.decide``), else None."""
         claim = _forget_route.decide(text)
+        offers = _forget_route.offers_on()
+        if offers:
+            # the yes, no or "the second one" to what a forget just asked here (forget_offer); any other turn ends that question. Only the
+            # member the fact belongs to may say yes, by this turn's own voice: a voice nobody placed gets the PIN, which replays it
+            import forget_offer
+
+            place = panel_id or session_id
+            speaker = _voice_principal.member if _voice_principal.proven and _voice_principal.member == _scope_identity_user else ""
+            kind = await forget_offer.heard(place, text)
+            if kind:
+                out = await _scope_gate(forget="memory_forget_entity", proven=True) if kind != "no" and _speaker_verified is not False else None
+                if out is None:
+                    said = await forget_offer.answer(place, text, speaker, session_id=session_id,
+                                                     speaker_verified=None if kind == "no" else _speaker_verified)
+                    out = await _answer_from_tier(said) if said is not None else None
+                if out is not None:
+                    await _show_words()
+                    return out
         if claim is None:
             return None
         waiting = _PENDING_CONFIRMATIONS.get(panel_id)
@@ -4956,10 +4976,11 @@ async def voice_command(
         if answered is not None:
             return answered
         member = _scope_identity_user or "guest"
-        done = await _fp_conv.resolve(
-            text, member, session_id, channel="voice", phase="forget",
-            extra_ctx={"db": db, "panel_id": panel_id, "speaker_verified": _speaker_verified, "scope_user": _scope_identity_user},
-        ) or await _forget_route.answer(text, member, speaker_verified=_speaker_verified, lane="voice")
+        with forget_offer.may_ask(place if speaker else "", spoken=True) if offers else contextlib.nullcontext():
+            done = await _fp_conv.resolve(
+                text, member, session_id, channel="voice", phase="forget",
+                extra_ctx={"db": db, "panel_id": panel_id, "speaker_verified": _speaker_verified, "scope_user": _scope_identity_user},
+            ) or await _forget_route.answer(text, member, speaker_verified=_speaker_verified, lane="voice")
         return await _answer_from_tier(done)
 
     # A forget instruction is the forget route's (forget_route): never the brain's, and never the ANSWER to something open on this

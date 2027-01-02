@@ -370,7 +370,7 @@ _ENTRIES = (
     _f('ZOE_FLUE_WIRE', 'str', '', doc='docs/knowledge/feature-audit-2026-09-25.md'),
     _f('ZOE_FOLLOWUP_ADDRESSED', 'str', 'off', allowed=('off', 'on', 'strict'), doc='docs/knowledge/voice-pipeline.md', note='live: unset (code default in force)'),
     _f('ZOE_FOLLOWUP_SKIP_WHILE_MEDIA', 'str', '', doc='docs/knowledge/voice-verified-session.md'),
-    _f('ZOE_FORGET_ALIAS_SWEEP', 'str', '', doc='services/zoe-data/AGENTS.md'),
+    _f('ZOE_FORGET_ALIAS_SWEEP', 'str', '', doc='services/zoe-data/AGENTS.md', note='unset = on | shadow | off | offer (on, plus: a forget whose words matched nothing asks about what it found, forget_offer.py)'),
     _f('ZOE_FORGET_LEDGER_SALT', 'str', '', doc='docs/knowledge/live-acceptance-2026-10.md'),
     _f('ZOE_FORGET_NEAR', 'str', '', doc='docs/knowledge/memory-authority.md'),
     _f('ZOE_FORGET_REACH_EXTRA', 'str', 'off', allowed=('off', 'on'), doc='docs/knowledge/household-text-inventory.md', note='on: the voice STT log and the opt-in Telegram STT capture join retention, the entity forget and the member erase'),

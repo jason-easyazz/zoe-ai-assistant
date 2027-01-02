@@ -27,6 +27,7 @@ import asyncio
 import collections
 import logging
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -66,9 +67,12 @@ def _remember(key: tuple, known: list, walked: set, entry: Optional[dict] = None
 
 
 def forget_user(user_id: str) -> None:
-    """A member delete: drop every topic-forget resume entry of ``user_id``. Never raises."""
+    """A member delete: drop every topic-forget resume entry and open forget question of ``user_id``. Never raises."""
     for key in [k for k in list(_RESUME) if k[0] == user_id]:
         _RESUME.pop(key, None)
+    offers = sys.modules.get("forget_offer")      # not loaded: it has asked nothing
+    if offers is not None:
+        offers.drop_user(user_id)
 
 
 def _same_turn_twins(ref: Any, twins: list) -> list:
@@ -1098,7 +1102,7 @@ async def read_back(svc: Any, user_id: str, words: str) -> str:
     if not near:
         return ""
     logger.info("forget_topic: user=%s nothing_matched recall_near=1", user_id)
-    return CLOSE_REPLY
+    return await _ask_or(CLOSE_REPLY, svc, user_id, words)
 
 
 # -- the truth floor under "nothing saved" (#3156) ----------------------------------------------------------------------------------
@@ -1198,6 +1202,17 @@ async def _floor_rows(svc: Any, user_id: str) -> list:
     return out
 
 
+async def _ask_or(fixed: str, svc: Any, user_id: str, words: str, rows: Optional[list] = None) -> str:
+    """``fixed``, or the question naming what was found (``forget_offer.ask``, ``ZOE_FORGET_ALIAS_SWEEP=offer``). Removes nothing."""
+    import forget_route
+
+    if not forget_route.offers_on():
+        return fixed
+    import forget_offer
+
+    return await forget_offer.ask(svc, user_id, words, rows) or fixed
+
+
 async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: int = 0, known: bool = False) -> str:
     """May a forget of ``words`` that matched nothing (and whose recall read-back found nothing near) say "nothing saved"? ``""``: it
     may. ``CANT_TELL_REPLY``: one of the member's recent turns, or one of their own not-forgotten rows in ANY status a forget
@@ -1218,14 +1233,14 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, removed: in
         if memory_forgotten.configured():           # ... and the forget ledger, whether or not anything below matches (with no
             await memory_forgotten.active_hashes(user_id, strict=True)      # salt there is no ledger to read, as every reader has it)
         if known:
-            return CANT_TELL_REPLY
+            return await _ask_or(CANT_TELL_REPLY, svc, user_id, words, rows)
         lead = lead_words(words)
         if not lead:
             return ""
         named = await _spend(None, len(rows), rows_naming, user_id, lead, list(rows))
         if named and await pa.any_unforgotten(user_id, named, pa._row_words):      # off the loop: a member may have hundreds
             logger.info("forget_topic: user=%s nothing_matched lead_named=%d", user_id, len(named))
-            return CANT_TELL_REPLY
+            return await _ask_or(CANT_TELL_REPLY, svc, user_id, words, rows)
         turns = _turns_naming(user_id, lead)
         if turns and await pa.any_unforgotten(user_id, turns, lambda t: t.text):
             logger.info("forget_topic: user=%s nothing_matched lead_named=turn", user_id)
