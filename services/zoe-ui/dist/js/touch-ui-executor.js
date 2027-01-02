@@ -2634,18 +2634,22 @@ body.light-mode .zaf-btn-cancel { background: rgba(0,0,0,0.07); color: rgba(26,2
                         data: confirmPayload,
                     }),
                 });
-                // api() is a bare fetch: a refusal (403 = a guest Done for a member's form after the
-                // PIN session expired; 401 = dead session) must NOT toast "saved" and close the form.
+                // api() is a bare fetch: a refusal (403 = not this person's form to save, or a guest Done after the
+                // PIN session expired; 401 = dead session; 500 = the write failed) must NOT toast "saved" and close the form.
+                const confirmSaid = confirmRes ? await confirmRes.json().catch(() => ({})) : {};
                 if (!confirmRes || !confirmRes.ok) {
                     if (confirmRes && confirmRes.status === 401) recoverPanelSession('form confirm refused: HTTP 401', { refusedSessionId: confirmRes.zoeSentSessionId }).catch(() => {});
-                    throw new Error('form confirm refused: HTTP ' + (confirmRes ? confirmRes.status : 'none'));
+                    const refused = new Error('form confirm refused: HTTP ' + (confirmRes ? confirmRes.status : 'none'));
+                    if (confirmRes && confirmRes.status !== 401 && confirmSaid && typeof confirmSaid.detail === 'string') refused.said = confirmSaid.detail;
+                    throw refused;
                 }
-                showToast(panelType === 'shopping_list' ? 'List saved' : 'Event saved');
+                // The server's own words: a 200 can also carry "I need to know who you are", which is not "saved".
+                showToast((confirmSaid && confirmSaid.result) || 'Sent to Zoe');
                 _closeActionForm();
             } catch (err) {
                 confirmBtn.disabled = false;
                 confirmBtn.textContent = panelType === 'shopping_list' ? 'Done' : 'Confirm';
-                showToast(/HTTP 403/.test(String(err && err.message)) ? 'Sign in on the panel to save this' : 'Could not save — please try again');
+                showToast((err && err.said) || 'Could not save — please try again');
             }
         };
 

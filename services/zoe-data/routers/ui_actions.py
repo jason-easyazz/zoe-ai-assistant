@@ -805,77 +805,21 @@ async def confirm_action_form(
         logger.warning("form/confirm refused: panel=%s type=%s guest session for a member's form", panel_id, panel_type)
         raise HTTPException(status_code=403, detail="Sign in on the panel to save this")
 
-    result_text = ""
-    try:
-        if panel_type == "calendar_event":
-            try:
-                from intent_router import execute_intent, detect_and_extract_intent
-                from dataclasses import dataclass
+    import panel_form_save
+    from typed_env import flag
 
-                @dataclass
-                class _SynthIntent:
-                    name: str
-                    slots: dict
+    if flag("ZOE_FORM_OWNER_ONLY") and await panel_form_save.refusal(panel_id, user, db=db):
+        logger.warning("form/confirm refused: panel=%s type=%s made for another member", panel_id, panel_type)
+        raise HTTPException(status_code=403, detail=panel_form_save.NOT_YOURS)
 
-                synth = _SynthIntent(
-                    name="calendar_create",
-                    slots={
-                        "title": data.get("title", ""),
-                        "date": data.get("date", ""),
-                        "time": data.get("time", ""),
-                        "duration": data.get("duration", ""),
-                        "category": data.get("category", "general"),
-                        "location": data.get("location", ""),
-                        "notes": data.get("notes", ""),
-                    },
-                )
-                result_text = await execute_intent(synth, user_id) or "Calendar event created."
-            except Exception as exc:
-                logger.warning("form/confirm calendar_create failed: %s", exc)
-                result_text = f"Could not save event: {exc}"
-
-        elif panel_type == "shopping_list":
-            try:
-                from intent_router import execute_intent
-                from dataclasses import dataclass
-
-                # If a specific new_item is flagged (panel pre-filled with existing items),
-                # only submit that item to avoid duplicating items already in the list.
-                new_item = data.get("new_item") or ""
-                if new_item:
-                    items_to_add = [new_item]
-                else:
-                    items_to_add = data.get("items") or []
-
-                @dataclass
-                class _SynthIntent:
-                    name: str
-                    slots: dict
-
-                results = []
-                list_name = data.get("list_name", "shopping")
-                for item in items_to_add:
-                    item_str = str(item).strip()
-                    if not item_str:
-                        continue
-                    synth = _SynthIntent(
-                        name="list_add",
-                        slots={"item": item_str, "list_name": list_name, "list_type": list_name},
-                    )
-                    r = await execute_intent(synth, user_id)
-                    if r:
-                        results.append(r)
-                result_text = "; ".join(results) if results else "Shopping list saved."
-            except Exception as exc:
-                logger.warning("form/confirm shopping_list failed: %s", exc)
-                result_text = f"Could not save list: {exc}"
-
-        else:
-            result_text = f"Form confirmed (panel_type={panel_type!r}). No specific handler registered."
-
-    except Exception as exc:
-        logger.exception("form/confirm unhandled error: %s", exc)
-        raise HTTPException(status_code=500, detail="Form submission failed")
+    if panel_type == "calendar_event":
+        data = {**{k: data.get(k, "") for k in ("title", "date", "time", "duration", "location", "notes")},
+                "category": data.get("category", "general")}
+    saved, result_text = await panel_form_save.save(panel_type, data, user_id)
+    if not saved:
+        # Never a 200: the page would say "saved" and close. The form stays open (and live) so they can try again.
+        logger.warning("form/confirm NOT saved: panel=%s type=%s", panel_id, panel_type)
+        raise HTTPException(status_code=500, detail=result_text)
 
     # Broadcast panel_close_action_form so the overlay dismisses on the panel.
     try:

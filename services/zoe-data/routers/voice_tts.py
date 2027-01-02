@@ -5030,64 +5030,29 @@ async def voice_command(
             # Confirm words: submit the active form without requiring a tap on the button.
             _is_form_confirm = "?" not in text and _is_form_confirm_command(_lc_voice)  # "sure?" is a question
             if _is_form_confirm:
-                _form_data = _active_form.get("slots") or {}
-                _confirm_reply = "Event saved." if _form_panel_type == "calendar_event" else "List saved."
-                try:
-                    if _form_panel_type == "calendar_event":
-                        from intent_router import execute_intent as _exec_cal_confirm
-                        from dataclasses import dataclass as _dc_cal
+                import panel_form_save as _form_save
+                from typed_env import flag as _flag_form
 
-                        @_dc_cal
-                        class _SynthIntentVCal:
-                            name: str
-                            slots: dict
-
-                        _synth_cal = _SynthIntentVCal(name="calendar_create", slots=_form_data)
-                        _cal_result = await _exec_cal_confirm(_synth_cal, effective_user)
-                        _confirm_reply = _cal_result or "Event saved."
-                    elif _form_panel_type == "shopping_list":
-                        from intent_router import execute_intent as _exec_list_confirm
-                        from dataclasses import dataclass as _dc_list
-
-                        @_dc_list
-                        class _SynthIntentVList:
-                            name: str
-                            slots: dict
-
-                        # Prefer new_item when panel was prefilled with existing list.
-                        _new_item_save = _form_data.get("new_item") or ""
-                        if _new_item_save:
-                            _items_to_save = [_new_item_save]
-                        else:
-                            _items_to_save = _form_data.get("items") or (
-                                [_form_data["item"]] if _form_data.get("item") else []
-                            )
-                        _list_name_save = _form_data.get("list_name", "shopping")
-                        _save_results = []
-                        for _it_save in _items_to_save:
-                            _sy = _SynthIntentVList(
-                                name="list_add",
-                                slots={"item": str(_it_save), "list_name": _list_name_save,
-                                       "list_type": _list_name_save},
-                            )
-                            _r_save = await _exec_list_confirm(_sy, effective_user)
-                            if _r_save:
-                                _save_results.append(_r_save)
-                        _confirm_reply = "; ".join(_save_results) if _save_results else "List saved."
-                except Exception as _conf_exc:
-                    logger.warning("voice form voice-confirm failed: %s", _conf_exc)
-                clear_active_form(panel_id)
-                try:
-                    from push import broadcaster as _bc_conf
-                    await _bc_conf.broadcast(_panel_channel(panel_id), "ui_action", {
-                        "action": {
-                            "id": f"voice_form_close_{panel_id}_{_turn_key}",
-                            "action_type": "panel_close_action_form",
-                            "payload": {"panel_id": panel_id},
-                        }
-                    })
-                except Exception:
-                    pass
+                _form_saved, _confirm_reply = False, None
+                if _flag_form("ZOE_FORM_OWNER_ONLY"):      # only the person it was made for (#3148); off = not asked
+                    _confirm_reply = await _form_save.spoken_refusal(
+                        panel_id, effective_user, unknown_voice=_speaker_verified is False and not _voice_principal.member)
+                if _confirm_reply is None:
+                    _form_saved, _confirm_reply = await _form_save.save(
+                        _form_panel_type, _active_form.get("slots") or {}, effective_user)
+                if _form_saved:      # refused or failed: the form stays open
+                    clear_active_form(panel_id)
+                    try:
+                        from push import broadcaster as _bc_conf
+                        await _bc_conf.broadcast(_panel_channel(panel_id), "ui_action", {
+                            "action": {
+                                "id": f"voice_form_close_{panel_id}_{_turn_key}",
+                                "action_type": "panel_close_action_form",
+                                "payload": {"panel_id": panel_id},
+                            }
+                        })
+                    except Exception:
+                        pass
                 _confirm_audio = await synthesize({"text": _confirm_reply}, caller=caller)
                 return {
                     "ok": True, "panel_id": panel_id, "reply": _confirm_reply,

@@ -64,8 +64,9 @@ def test_form_done_refusal_is_not_toasted_as_saved_and_boot_guard_stamps_the_han
     """PR #1999 review pins (the behaviour itself is in the node harness + test_panel_form_confirm_owner.py)."""
     ex = (ROOT / "zoe-ui" / "dist" / "js" / "touch-ui-executor.js").read_text()
     i = ex.index("const confirmRes = await api('/api/ui/panel/form/confirm'")
-    j = ex.index("showToast(panelType === 'shopping_list' ? 'List saved'", i)
+    j = ex.index("showToast((confirmSaid && confirmSaid.result)", i)
     assert "!confirmRes.ok" in ex[i:j] and "throw new Error" in ex[i:j], "a refused Done must throw before the 'saved' toast"
+    assert "'List saved'" not in ex and "'Event saved'" not in ex, "the page never words a save itself: the server says what happened"
     home = (ROOT / "zoe-ui" / "dist" / "touch" / "home.html").read_text()
     guard = home[: home.index("<style>")]
     assert "zoe_member_handover_at" in guard and guard.index("zoe_member_handover_at") < guard.index("removeItem('zoe_session')"), \
