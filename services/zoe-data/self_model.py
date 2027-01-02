@@ -394,12 +394,11 @@ def facts() -> Facts:
 def _reads_on(spec: dict) -> bool:
     """Is this flag on as the code BEHIND it reads it (``tests/test_self_model.py`` compares it with every real reader)? ``on`` in the
     neutral file = the values that reader accepts where they are not the usual four: ``ZOE_ALARMS=1`` leaves alarms OFF."""
-    default_on = spec.get("default", "off") == "on"
-    raw = os.environ.get(spec["flag"])
-    if raw is None:
-        return default_on
-    v = raw.strip().lower()
-    return v in spec.get("on", ("1", "true", "yes", "on")) or (default_on and v not in ("", "0", "false", "no", "off"))
+    from typed_env import env_bool, env_str
+
+    if "on" in spec:
+        return env_str(spec["flag"]).lower() in spec["on"]
+    return env_bool(spec["flag"], spec.get("default", "off") == "on")
 
 
 def _brain_facts() -> Facts:
