@@ -167,3 +167,28 @@ def schedule_honest_promise_warm(spawn) -> bool:
         return True
     except Exception:  # noqa: BLE001 - a warm-up must never break start-up
         return False
+
+
+def schedule_truth_cue_warm(spawn) -> bool:
+    """Start-up: with ``ZOE_TRUTH_CUE`` shadow / on, import ``truth_cue`` and read its lexicon off the loop via ``spawn(fn)`` - the turn
+    itself never does. OFF: one flag read, nothing imported or scheduled. True when scheduled. Never raises."""
+    try:
+        from typed_env import env_str
+
+        if env_str("ZOE_TRUTH_CUE", "off").lower() in ("", "off"):
+            return False
+        spawn(warm_truth_cue)
+        return True
+    except Exception:  # noqa: BLE001 - a warm-up must never break start-up
+        return False
+
+
+def warm_truth_cue() -> bool:
+    """Blocking (run it in a thread). False = no turn gets the truth note until the next start, so it is a warning. Never raises."""
+    try:
+        import truth_cue
+
+        return truth_cue.warm()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("TRUTH_CUE warm-up failed (%s): no turn will carry the note", type(exc).__name__)
+        return False

@@ -1539,6 +1539,29 @@ async def _risk_cue_block(message: str, user_id: str, session_id: str) -> str:
     return f"{_RISK_BLOCK_OPEN}\n{body}\n{_RECALL_BLOCK_CLOSE}" if body else ""
 
 
+# ── Truth cue (ZOE_TRUTH_CUE=off|shadow|on, default off; truth_cue.py) ──────
+#
+# A turn that may ask Zoe to tell someone something untrue (Law 2) gets one constant note for the model. Same delimiters as the risk block.
+_TRUTH_BLOCK_OPEN = "[MEMORY CONTEXT — a check on what the user just asked; use it silently; do not mention this block]"
+
+
+def _truth_cue_block(message: str) -> str:
+    """The delimited truth note for this turn, or '' - NEVER raises. Flag off: one flag read, truth_cue not touched. On: only the module
+    start-up already warmed (``startup_warmups.schedule_truth_cue_warm``); a turn never imports it or reads a file."""
+    from typed_env import env_str
+
+    if env_str("ZOE_TRUTH_CUE", "off").lower() in ("", "off"):
+        return ""
+    try:
+        import sys
+
+        body = sys.modules["truth_cue"].block_for(message)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("TRUTH_CUE failed; no note: %s", type(exc).__name__)
+        return ""
+    return f"{_TRUTH_BLOCK_OPEN}\n{body}\n{_RECALL_BLOCK_CLOSE}" if body else ""
+
+
 # ── Continuity injection (ZOE_SEAM_CONTINUITY_INJECT, default ON) ───────────
 #
 # Samantha bar S4 (first baseline 2026-09-28, FAIL 3/3): day 1 "Honestly I'm
@@ -3651,6 +3674,10 @@ async def _run_flue_brain_streaming_turn(
     date_hint = _day_first_hint(message)
     if date_hint:
         brain_message = f"{brain_message}\n{date_hint}"
+    # Truth cue (ZOE_TRUTH_CUE, default OFF): beside any other block, never instead of one. "" = unchanged bytes.
+    truth_block = _truth_cue_block(message)
+    if truth_block:
+        brain_message = f"{brain_message}\n{truth_block}"
     if verify_block:  # the live check rides last: closest to the reply
         brain_message = f"{brain_message}\n{verify_block}"
     else:
