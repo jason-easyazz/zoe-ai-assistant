@@ -34,7 +34,7 @@ import { requireBrainToken } from './auth.ts';
 import { activeHarness, harnessHealth, initHarness } from './harness.ts';
 import { installEarlyTextTap } from './early-text.ts';
 import { createZoeProvider } from './providers/capped-completions.ts';
-import { capabilityEnabled, prefetchCapability } from './capability-block.ts';
+import { capabilityEnabled, capabilitySyncMiddleware, prefetchCapability } from './capability-block.ts';
 import { acceptStampMiddleware, seamAStreamingMiddleware } from './streaming.ts';
 import { TurnGuard, turnGuardMiddleware } from './turn-guard.ts';
 import { optionalZoeTools } from './tools/zoe-tools.ts';
@@ -106,6 +106,8 @@ export function createApp(): Hono {
   // agent router so nothing (not admission, not payload validation) runs for an
   // unauthorized caller. See src/auth.ts for the trust model.
   app.use('/agents/*', requireBrainToken());
+  // The "about me" block must be the one zoe-data serves now, before the turn renders. Flag off: not mounted.
+  if (capabilityEnabled()) app.use('/agents/*', capabilitySyncMiddleware());
 
   // Seam-A sentinel streaming (content-negotiated): a POST with
   // `Accept: application/x-ndjson` gets the live text-delta + __TOOL__/__THINKING__

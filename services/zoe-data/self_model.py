@@ -41,7 +41,7 @@ import re
 import string
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
@@ -391,6 +391,25 @@ def facts() -> Facts:
                  ambient_on=flag_state(nf["ambient"]["flag"], nf["ambient"].get("default", "off")) == "on")
 
 
+def _reads_on(spec: dict) -> bool:
+    """Is this flag on as the code BEHIND it reads it (``tests/test_self_model.py`` compares it with every real reader)? ``on`` in the
+    neutral file = the values that reader accepts where they are not the usual four: ``ZOE_ALARMS=1`` leaves alarms OFF."""
+    from typed_env import env_bool, env_str
+
+    if "on" in spec:
+        return env_str(spec["flag"]).lower() in spec["on"]
+    return env_bool(spec["flag"], spec.get("default", "off") == "on")
+
+
+def _brain_facts() -> Facts:
+    """``facts()`` with the on/off lists read as the real readers read them, for the brain's block only. Needs no flag inventory
+    (a deploy deletes and regenerates that file, and ``_inventory`` would keep a missing one for the life of the process)."""
+    nf = neutral()
+    dark = tuple((d["key"], "off") for d in nf["dark_flags"] if not _reads_on(d))
+    return replace(facts(), dark=dark, web_on="web_lookup" not in dict(dark),
+                   memory_rules=tuple(r["key"] for r in nf["memory_rules"] if not r.get("flag") or _reads_on(r)))
+
+
 def reset() -> None:
     """Drop every cache (tests; a config reload)."""
     for fn in (registry, lex, neutral, facts, _cues, _unsupported_res, _inventory, _action_res, _verb_res, _object_end_re,
@@ -413,13 +432,13 @@ def tool_count() -> int:
     return len(names)
 
 
-def _enabled_ungrouped() -> list:
+def _enabled_ungrouped(f: Facts) -> list:
     """Registered tools outside every group (ungrouped + core) that are ON in this process (web search only when its flag is on)."""
-    reg = facts().registry
+    reg = f.registry
     # ungrouped tools plus the user-facing CORE tools (get_time is core, so neither a group nor ungrouped: bot review on #2795);
     # build_block keeps only those the language file labels
     names = list(dict.fromkeys([*(reg.get("ungrouped") or []), *(reg.get("core") or [])]))
-    return [t for t in names if t != reg.get("activator", "") and (t != "web_search" or facts().web_on)]
+    return [t for t in names if t != reg.get("activator", "") and (t != "web_search" or f.web_on)]
 
 
 def canonical_asks(lang: str = "en") -> dict:
@@ -588,8 +607,8 @@ def _hedge(lx: dict, live: Live) -> str:
     return " ".join(parts)
 
 
-def _dark_phrases(lx: dict) -> list:
-    return [lx["dark"][k] for k, _ in facts().dark if k in (lx.get("dark") or {})]
+def _dark_phrases(lx: dict, f: Optional[Facts] = None) -> list:
+    return [lx["dark"][k] for k, _ in (f or facts()).dark if k in (lx.get("dark") or {})]
 
 
 def _surfaces(lx: dict) -> str:
@@ -607,8 +626,8 @@ def _alt_ok(uid: str, live: Live) -> bool:
     return bool(alt) and alt in groups() and _available(alt, live)
 
 
-def _memory_lines(lx: dict, limit: Optional[int] = None) -> str:
-    f = facts()
+def _memory_lines(lx: dict, limit: Optional[int] = None, f: Optional[Facts] = None) -> str:
+    f = f or facts()
     tail = lx["forget_tail"]["permanent"] if f.forget_days <= 0 else lx["forget_tail"]["bounded"].format(days=f.forget_days)
     lines = [lx["memory"][k].format(forget_tail=tail) for k in f.memory_rules if k in lx.get("memory", {})]
     return " ".join(lines[:limit] if limit else lines)
@@ -638,18 +657,19 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
     ung = lx.get("ungrouped") or {}
     # the brain's block never lists an ability that is switched off here (it is in the "not switched on" list instead):
     # "alarms" both offered and withheld would let the brain claim it (review on #2795)
-    off = {k for k, _st in facts().dark} if brain else set()
+    f = _brain_facts() if brain else facts()
+    off = {k for k, _st in f.dark} if brain else set()
     abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs and g not in off]
     # ungrouped tools that are ON in this process (web search is deliberately outside the groups): the block tells the brain
     # never to claim what is not listed, so an enabled one that is missing here would be denied (review on #2795)
     if brain:   # only the brain's block lists them: the self-model's own uses (and its block_chars log) stay as main's
-        abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped() if t in ung]
+        abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped(f) if t in ung]
     sec["abilities"] = f"{b['abilities']}: " + "; ".join(abilities) + "."
     sec["cannot"] = f"{b['cannot']}: {join_list(_unsupported_names(lx), lx)}."
-    dark = _dark_phrases(lx)
+    dark = _dark_phrases(lx, f)
     if dark:
         sec["dark"] = f"{b['dark']}: {join_list(dark, lx)}."
-    sec["memory"] = f"{b['memory']}: {_memory_lines(lx)}"
+    sec["memory"] = f"{b['memory']}: {_memory_lines(lx, f=f)}"
     sec["runs_on"] = f"{b['runs_on']}: {neutral()['hardware']}. {_models_line(lx)}."
     if live.accounts is not None:
         sec["who"] = f"{b['who']}: " + b["who_counts"].format(accounts=live.accounts, voice=live.voices or 0, face=live.faces or 0)
@@ -837,10 +857,15 @@ def brain_block() -> dict:
     """``{"version", "text"}`` for the Flue brain's always-present self block (``ZOE_CAPABILITY_BLOCK``, default off: ``text``
     is "" and the brain's prompt is unchanged). Built from THIS process's registry and flags, so what she says she can do is
     what this running service can do. Household-wide: nothing in it names a person. ``version`` is a content hash, so an
-    unchanged block is the same string and the brain keeps its cached copy."""
+    unchanged block is the same string and the brain keeps its cached copy; ``zoe_flue_client`` sends it with every turn, so a
+    sidecar holding another version re-reads the block before the turn. ``needs`` names what the SIDECAR must have switched on
+    for the text to be true (its environment is its own): without it the sidecar shows no block."""
     import hashlib
 
     from typed_env import flag
 
     text = build_block("en", cap=BRAIN_BLOCK_CHARS, brain=True) if flag("ZOE_CAPABILITY_BLOCK") else ""
-    return {"version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else "", "text": text}
+    if not text:
+        return {"version": "", "text": ""}
+    needs = ["writes"] + (["web_search"] if _brain_facts().web_on else [])
+    return {"version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], "text": text, "needs": needs}

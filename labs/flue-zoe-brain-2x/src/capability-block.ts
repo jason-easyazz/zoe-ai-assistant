@@ -12,8 +12,15 @@
  * a turn: `createApp` PREFETCHES at sidecar start (`prefetchCapability`), so the first wake warm and the first real turn
  * render the same prompt (a warm that bound '' and a turn that bound the block would throw the warmed prefix away). A
  * first fetch that fails (zoe-data still starting) leaves an empty entry that retries in `COLD_RETRY_MS`, not the full TTL.
+ *
+ * Never out of date (2027-01-02): zoe-data restarts with a flag changed while this process keeps running, and the timed
+ * refresh alone served the old block for the TTL PLUS the next turn, however many idle hours later. So zoe-data names the
+ * version it serves on every turn (`x-zoe-self-block`) and `capabilitySyncMiddleware` re-reads the block BEFORE a turn that
+ * names another one (normally nothing: one string compare). No answer in time => no block, never the old one.
  */
 import type { Context } from '@earendil-works/pi-ai';
+import type { MiddlewareHandler } from 'hono';
+import { allowWrites, webSearchToolEnabled } from './tools/zoe-tools.ts';
 
 /** The system-prompt suffix for a block body; '' for none (prompt unchanged). The body carries its own header line. */
 export function capabilitySuffix(text: string): string {
@@ -26,18 +33,28 @@ export function withCapabilityBlock(context: Context, suffix: string): Context {
   return suffix ? { ...context, systemPrompt: `${context.systemPrompt ?? ''}${suffix}` } : context;
 }
 
-interface Entry { version: string; suffix: string; freshUntil: number; fetched: boolean }
+/** `answered`: the LAST fetch got an answer. */
+interface Entry { version: string; suffix: string; freshUntil: number; answered: boolean }
 
 let entry: Entry | undefined;
 let inflight: Promise<void> | undefined;
 const bySignal = new WeakMap<AbortSignal, string>();
 let generation = 0;
+let syncHoldUntil = 0;  // after a failed sync: turns go without the block instead of each waiting again
 
 /** Test hook: drop the entry; a fetch still in flight from before must not land. */
 export function resetCapabilityCache(): void {
   generation += 1;
   entry = undefined;
   inflight = undefined;
+  syncHoldUntil = 0;
+}
+
+/** What the block says that only THIS process can make true (zoe-data cannot see our environment). */
+const PROVIDES: Record<string, () => boolean> = { writes: allowWrites, web_search: webSearchToolEnabled };
+
+function missingNeeds(needs: unknown): string[] {
+  return Array.isArray(needs) ? needs.map(String).filter((n) => !PROVIDES[n]?.()) : [];
 }
 
 /** On in THIS process too (as web search: the flag must be on in zoe-data AND the sidecar). Off (default): no fetch, no
@@ -56,27 +73,58 @@ export function refreshCapability(): Promise<void> {
 }
 
 async function fetchInto(started: number): Promise<void> {
-  let next = { version: entry?.version ?? '', suffix: entry?.suffix ?? '' };
+  let next: { version: string; suffix: string } | undefined;
   let fetched = false;
   try {
     const url = new URL('/api/system/self-block', process.env.ZOE_DATA_URL ?? 'http://127.0.0.1:8000');
     const token = process.env.ZOE_INTERNAL_TOKEN ?? '';
     const res = await fetch(url, { headers: token ? { 'X-Internal-Token': token } : {}, signal: AbortSignal.timeout(2000) });
     if (!res.ok) throw new Error(`status ${res.status}`);
-    const body = (await res.json()) as { version?: unknown; text?: unknown };
+    const body = (await res.json()) as { version?: unknown; text?: unknown; needs?: unknown };
     const version = typeof body.version === 'string' ? body.version : '';
     fetched = true;
     if (!entry || version !== entry.version) {
-      next = { version, suffix: capabilitySuffix(typeof body.text === 'string' ? body.text : '') };
+      const missing = missingNeeds(body.needs);
+      if (missing.length) console.warn(`CAPABILITY_BLOCK withheld: it claims what is off in this sidecar (${missing.join(',')})`);
+      next = { version, suffix: capabilitySuffix(typeof body.text === 'string' && !missing.length ? body.text : '') };
     }
   } catch (err) {
     console.warn(`CAPABILITY_BLOCK refresh failed (${String(err)}); keeping the last block`);
   }
   if (started !== generation) return;
   inflight = undefined;
+  if (fetched) syncHoldUntil = 0;
+  // Read the entry HERE, not when the fetch started: a sync that gave up meanwhile dropped it, and must not be undone.
+  next ??= { version: entry?.version ?? '', suffix: entry?.suffix ?? '' };
   const ttl = Number(process.env.ZOE_CAPABILITY_BLOCK_TTL_MS); // how fast a flag flip lands
-  const cold = !fetched && !entry?.fetched;                       // never had an answer: retry soon, not after the TTL
-  entry = { ...next, fetched: fetched || !!entry?.fetched, freshUntil: Date.now() + (cold ? COLD_RETRY_MS : ttl > 0 ? ttl : 300_000) };
+  const cold = !fetched && !next.version;                       // no block to keep: retry soon, not after the TTL
+  entry = { ...next, answered: fetched, freshUntil: Date.now() + (cold ? COLD_RETRY_MS : ttl > 0 ? ttl : 300_000) };
+}
+
+/** The longest a turn waits for a block that changed under it (loopback: a few ms; zoe-data has just sent us the turn). */
+export const CAPABILITY_SYNC_WAIT_MS = 1000;
+
+/** Before a turn: hold the block zoe-data serves NOW, or none. `want` = the version the turn named ('' = not named: no-op). */
+export async function syncCapability(want: string): Promise<void> {
+  if (!capabilityEnabled() || !want || entry?.version === want || Date.now() < syncHoldUntil) return;
+  const before = entry;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([refreshCapability(), new Promise<void>((r) => { timer = setTimeout(r, CAPABILITY_SYNC_WAIT_MS); })]);
+  clearTimeout(timer);
+  // A fetch that succeeded is the running service's own answer, even if the caller named another version (a replay harness
+  // in its own process). One that failed or timed out leaves the old block, which is known to be out of date: drop it.
+  if (entry && entry !== before && entry.answered) return;
+  syncHoldUntil = Date.now() + COLD_RETRY_MS;
+  entry = { version: '', suffix: '', answered: false, freshUntil: syncHoldUntil };
+  console.warn('CAPABILITY_BLOCK out of date and not re-read in time; this turn goes without it');
+}
+
+/** Mounted on the agent path after the auth gate; only a turn (not an abort or a read) is synced. */
+export function capabilitySyncMiddleware(): MiddlewareHandler {
+  return async (c, next) => {
+    if (c.req.method === 'POST' && !c.req.path.endsWith('/abort')) await syncCapability(c.req.header('x-zoe-self-block') ?? '');
+    return next();
+  };
 }
 
 /** How soon a sidecar that has never had an answer asks again (zoe-data still starting). */

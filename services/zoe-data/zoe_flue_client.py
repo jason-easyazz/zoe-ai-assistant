@@ -394,7 +394,28 @@ def _headers() -> dict[str, str]:
     token = _bearer_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    from typed_env import flag
+
+    if flag("ZOE_CAPABILITY_BLOCK"):
+        version = _self_block_version()
+        if version:
+            headers[_SELF_BLOCK_HEADER] = version
     return headers
+
+
+#: the "about me" block THIS process serves; a sidecar holding another one re-reads it before the turn (src/capability-block.ts)
+_SELF_BLOCK_HEADER = "x-zoe-self-block"
+
+
+def _self_block_version() -> str:
+    """Never raises: "" (no header) leaves the sidecar on its own timed refresh."""
+    try:
+        import self_model
+
+        return self_model.brain_block()["version"]
+    except Exception as exc:  # noqa: BLE001 - a turn is never broken by the self block
+        logger.warning("self-block version failed (non-fatal): %s", type(exc).__name__)
+        return ""
 
 
 # ── A1: abort the Flue turn when its consumer goes away (default OFF) ────────

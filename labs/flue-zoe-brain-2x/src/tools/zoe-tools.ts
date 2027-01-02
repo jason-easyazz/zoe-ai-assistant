@@ -157,7 +157,7 @@ const GUEST_IDENTITIES = new Set(['guest', 'anonymous', 'anon', 'unknown', 'none
 
 // Writes are off by default in the lab: every write tool becomes a DRY-RUN
 // unless explicitly enabled, so the parity harness can't mutate the real data.
-function allowWrites(): boolean {
+export function allowWrites(): boolean {
   return (process.env.ZOE_BRAIN_ALLOW_WRITES ?? 'false').toLowerCase() === 'true';
 }
 

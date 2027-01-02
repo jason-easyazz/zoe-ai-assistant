@@ -682,3 +682,138 @@ def test_a_request_about_the_persons_own_things_is_not_a_web_ask():
                  "are you able to look stuff up on the internet for me", "can you find my reminders on the internet"):
         q = sm.classify(text)
         assert q is not None and sm.classify_can_you(q.x, q.lang) == ("dark", "web_lookup"), text
+
+
+# ── switch-on proofs for ZOE_CAPABILITY_BLOCK (2027-01-02) ────────────────────────────────────────────────────────────
+
+def _brain_lines() -> dict:
+    return {ln.split(":")[0]: ln for ln in sm.brain_block()["text"].split("\n")}
+
+
+def _real_readers() -> dict:
+    """flag -> is the ability on, as the code BEHIND the flag decides it."""
+    import alarms
+    import ask_to_remember
+    import correction_apply
+    import memory_provenance
+    import memory_retire
+    import persona_layer
+    import research_evidence
+    import verify_on_challenge
+    from proactive import engine
+    from routers import face_id, telegram_media
+
+    return {"ZOE_WEB_SEARCH_TOOL": research_evidence.web_search_tool_enabled, "ZOE_PROACTIVE_SPOKEN": engine._spoken_enabled,
+            "ZOE_CORRECTION_APPLY": correction_apply.enabled, "ZOE_QUOTE_RETIRE": lambda: memory_retire.mode() == "enforce",
+            "ZOE_VERIFY_ON_CHALLENGE": verify_on_challenge.enabled, "ZOE_PERSONA_LAYER": persona_layer.enabled,
+            "ZOE_FACE_ID_ENABLED": face_id._enabled, "ZOE_TELEGRAM_MEDIA": telegram_media.media_enabled,
+            "ZOE_ALARMS": alarms.enabled, "ZOE_ASK_TO_REMEMBER": ask_to_remember.enabled,
+            "ZOE_MEMORY_PROVENANCE_ANSWERS": memory_provenance.enabled}
+
+
+def test_the_brain_block_says_on_exactly_when_the_code_behind_the_flag_is_on(monkeypatch):
+    """It said alarms were available with ZOE_ALARMS=1, which leaves alarms OFF (the reader wants the word "on")."""
+    readers = _real_readers()
+    specs = [*sm.neutral()["dark_flags"], *(r for r in sm.neutral()["memory_rules"] if r.get("flag"))]
+    # the one flag whose reader is an inline test in main.py's start-up: pinned by its source line
+    assert 'os.environ.get("ZOE_MUSIC_DISCOVERY", "off").lower() in ("on", "true", "1")' in \
+        (Path(sm.__file__).with_name("main.py")).read_text(encoding="utf-8")
+    readers["ZOE_MUSIC_DISCOVERY"] = lambda: sm.os.environ.get("ZOE_MUSIC_DISCOVERY", "off").lower() in ("on", "true", "1")
+    assert {s["flag"] for s in specs} == set(readers), "a new flag in self_model.json needs its real reader here"
+    wrong = []
+    for spec in specs:
+        for raw in (None, "", "0", "1", "true", "yes", "on", "ON", "off", "no", "false", "shadow", "enforce", "typo"):
+            if raw is None:
+                monkeypatch.delenv(spec["flag"], raising=False)
+            else:
+                monkeypatch.setenv(spec["flag"], raw)
+            if sm._reads_on(spec) != bool(readers[spec["flag"]]()):
+                wrong.append((spec["flag"], raw))
+        monkeypatch.delenv(spec["flag"], raising=False)
+    assert not wrong, wrong
+
+
+@pytest.mark.parametrize("raw", ["1", "true", "off", "on"])
+def test_alarms_are_offered_or_listed_as_off_never_both_or_neither(monkeypatch, raw):
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_ALARMS", raw)
+    sm.reset()
+    try:
+        lines, lx = _brain_lines(), sm.lex("en")
+    finally:
+        sm.reset()
+    offered = lx["groups"]["alarms"]["ask"] in lines[lx["block"]["abilities"]]
+    assert offered is (raw == "on")
+    assert (lx["dark"]["alarms"] in lines[lx["block"]["dark"]]) is (raw != "on")
+
+
+def test_the_brain_block_is_complete_or_absent_when_its_sources_are_missing_at_start(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    sm.reset()
+    try:
+        whole = sm.brain_block()
+        for g in sm.groups():                                  # complete: every tool group is offered or listed as off
+            assert sm.lex("en")["groups"][g]["ask"] in whole["text"] or g in dict(sm._brain_facts().dark), g
+        # a deploy deletes and regenerates the flag inventory: missing or half-written, the block is the same
+        for content in (None, '{"flags": {"prod": {"ZOE_ALA'):
+            inv = tmp_path / "inv.json"
+            if content is not None:
+                inv.write_text(content, encoding="utf-8")
+            monkeypatch.setattr(sm, "INVENTORY", inv)
+            sm.reset()
+            assert sm.brain_block() == whole
+        # the sidecar's sources half-written: the committed snapshot, the same block
+        half = tmp_path / "zoe-tools.ts"
+        half.write_text("", encoding="utf-8")
+        monkeypatch.setattr(sm, "ZOE_TOOLS_TS", half)
+        sm.reset()
+        assert sm.brain_block() == whole
+        # nothing readable at all: no block
+        monkeypatch.setattr(sm, "SNAPSHOT", tmp_path / "gone.json")
+        sm.reset()
+        assert sm.brain_block() == {"version": "", "text": ""}
+    finally:
+        monkeypatch.undo()
+        sm.reset()
+
+
+def test_the_brain_block_is_the_same_bytes_until_an_ability_changes(monkeypatch):
+    """Cache: who is asking, the clock, a service going down and an unrelated flag change nothing; an ability does."""
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "0")
+    sm.reset()
+    try:
+        first = sm.brain_block()
+        monkeypatch.setattr(sm, "_clock", lambda: 4102444800.0)
+        monkeypatch.setenv("NIGHT_DIR", "/nonexistent")
+        monkeypatch.setenv("ZOE_SELF_MODEL", "enforce")
+        sm._probe_cache["music"] = (1e12, "down")
+        sm._count_cache["x"] = (1e12, 7)
+        assert [sm.brain_block() for _ in range(5)] == [first] * 5
+        sm.reset()                                             # a restart with the same settings
+        assert sm.brain_block() == first and first["needs"] == ["writes"]
+        monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+        sm.reset()
+        changed = sm.brain_block()
+        assert changed["version"] != first["version"] and changed["needs"] == ["writes", "web_search"]
+        assert len(first["text"]) <= sm.BRAIN_BLOCK_CHARS and len(changed["text"]) <= sm.BRAIN_BLOCK_CHARS
+    finally:
+        sm.reset()
+
+
+def test_a_turn_names_the_block_version_and_flag_off_calls_nothing(monkeypatch):
+    import zoe_flue_client as flue
+
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    sm.reset()
+    assert flue._headers()["x-zoe-self-block"] == sm.brain_block()["version"] != ""
+
+    def boom():
+        raise RuntimeError("called")
+
+    monkeypatch.setattr(sm, "brain_block", boom)
+    assert "x-zoe-self-block" not in flue._headers()           # a failing self-model never breaks the turn
+    monkeypatch.setattr(flue, "_self_block_version", boom)
+    for off in (None, "0", ""):
+        monkeypatch.delenv("ZOE_CAPABILITY_BLOCK") if off is None else monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", off)
+        assert "x-zoe-self-block" not in flue._headers()
